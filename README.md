@@ -187,8 +187,7 @@ session, like those of `Query`.
   as in HQL: an author with two books that match comes twice; `select distinct a from TAuthor a
   join a.Books b where …` gives each author once (and `Count` counts them once).
 - `join fetch b.Author` (or `left join fetch`): the linked object is read with the row and put in
-  the property, the same object for the same row. Only for linked objects: for a list there are
-  `Need` and `LoadChildrenOf`.
+  the property, the same object for the same row.
 - `join fetch a.Books` (a list, many to many too): the authors come with their books. The list is
   read right after the rows, in one statement for all the authors found, so no author comes twice
   and a page is a page of authors. Without `left`, only the authors that have books.
