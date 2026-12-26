@@ -74,6 +74,8 @@ A unit of work (one web request, one job):
     Authors.FindFiltered(TOrmExample.Create(nil).WhereText('Name', ocStartsWith, 'Cal').OrderBy('Name'), Found);
     { a criterion or an order can go through a linked object: the table is joined (left join) }
     Books.FindFiltered(TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Calvino').OrderBy('Author.Name').OrderBy('Title'), Found);
+    { Fetch: each book comes with its author, read in the same statement (Hibernate's join fetch) }
+    Books.FindFiltered(TOrmExample.Create(nil).Fetch('Author').OrderBy('Title'), Found);
 
 Writes happen when you ask (`Flush`) and at the end of `Transact`, never by themselves when the
 unit of work ends.

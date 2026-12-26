@@ -712,6 +712,7 @@ procedure TPasbernateTests.AcrossLinks;
 var
   Found: TList<TObject>;
   Message: string;
+  Written: TBook;
 begin
   SeedAuthors();
   FBooks.Save(Book('Marcovaldo', 1, 150));
@@ -755,6 +756,42 @@ begin
   FBooks.Query(TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Morante'), Found);
   AssertEquals('La Storia', Names(Found));
   AssertTrue(FBooks.Find(3) = Found[0]);
+  { Fetch: the author comes with each book, in the same statement; no author, no object }
+  Found := TList<TObject>.Create();
+  FBooks.FindFiltered(TOrmExample.Create(nil).Fetch('Author').OrderBy('Title'), Found);
+  AssertEquals('Anonymous, Il barone rampante, La Storia, Marcovaldo', Names(Found));
+  AssertTrue(TBook(Found[0]).Author = nil);
+  AssertEquals('Calvino', TBook(Found[1]).Author.Name);
+  AssertEquals(1923, TBook(Found[1]).Author.Born.Year);
+  AssertTrue(Abs(TBook(Found[2]).Author.Rating - 4.8) < 0.0001);
+  AssertEquals('Morante', TBook(Found[2]).Author.Name);
+  { detached objects share nothing: two books, two authors }
+  AssertTrue(TBook(Found[1]).Author <> TBook(Found[3]).Author);
+  { with a criterion and an order on the same link: still one join; a page; the first }
+  Found := TList<TObject>.Create();
+  FBooks.FindSome(TOrmExample.Create(nil).Fetch('Author').WhereFloat('Author.Rating', ocGreater, 4.0).OrderBy('Author.Name')
+    .OrderByDescending('Pages'), 0, 2, Found);
+  AssertEquals('Il barone rampante, Marcovaldo', Names(Found));
+  AssertEquals('Calvino', TBook(Found[1]).Author.Name);
+  Written := TBook.Create();
+  AssertTrue(FBooks.FindFirst(TOrmExample.Create(nil).Fetch('Author').WhereText('Title', ocEqual, 'La Storia'), Written));
+  AssertEquals('Morante', Written.Author.Name);
+  { managed: the same author object for the two books, and it is the one the session gives }
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FBooks.Query(TOrmExample.Create(nil).Fetch('Author').WhereInteger('AuthorId', ocEqual, 1), Found);
+  AssertEquals(2, Found.Count);
+  AssertTrue(TBook(Found[0]).Author = TBook(Found[1]).Author);
+  AssertTrue(FAuthors.Find(1) = TBook(Found[0]).Author);
+  { a list is not fetched this way }
+  Message := '';
+  try
+    FAuthors.FindFiltered(TOrmExample.Create(nil).Fetch('Books'), TList<TObject>.Create());
+  except
+    on E: EOrmMapping do
+      Message := E.Fault + ': ' + E.Message;
+  end;
+  AssertEquals('no-reference-declared', Copy(Message, 0, 21));
   { what is refused }
   AssertEquals('path-too-deep: TBookDao: criterion: «Author.Books.Title» goes through more than one link: only one is followed',
     BookFault(TOrmExample.Create(nil).WhereText('Author.Books.Title', ocEqual, 'x')));

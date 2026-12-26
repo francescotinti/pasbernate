@@ -116,6 +116,7 @@ type
     FExcluded: TList<String>;
     FCriteria: TList<TOrmCriterion>;
     FOrders: TList<TOrmOrder>;
+    FFetches: TList<String>;
     function Add(const PropertyName: string; Compare: TOrmCompare; Kind: TOrmKind; const Value: TOrmValue): TOrmExample;
   public
     { Sample may be nil: only the added criteria apply. }
@@ -140,6 +141,10 @@ type
       paged results do not swap rows. }
     function OrderBy(const PropertyName: string): TOrmExample;
     function OrderByDescending(const PropertyName: string): TOrmExample;
+    { A linked object (Reference) to read together with each row, in the same statement: the
+      table is joined and the property is filled. Hibernate's join fetch. }
+    function Fetch(const LinkName: string): TOrmExample;
+    function Fetches: TList<String>;
     function Sample: TObject;
     function IsContains: Boolean;
     function IsStartsWith: Boolean;
@@ -162,7 +167,10 @@ type
   public
     Link: TOrmLink;
     Related: TOrmPlan;
+    RelatedClass: TOrmClass;
     Alias: string;
+    { the columns of the linked object are read too, each as alias_column }
+    Fetched: Boolean;
   end;
 
   { Where a property named in a criterion or in an order is: the column, its name as the
@@ -263,6 +271,10 @@ type
       (one link only), whose table the query then joins. }
     function TargetFor(Query: TOrmQuery; const PropertyName, What: string): TOrmTarget;
     function MainTarget(Query: TOrmQuery; Column: TOrmColumn): TOrmTarget;
+    { The join of the query for a link: the one already there, or a new one. }
+    function JoinFor(Query: TOrmQuery; Link: TOrmLink): TOrmJoin;
+    { The linked object of a fetched join, read from the current row: nil if the row has none. }
+    function Fetched(Join: TOrmJoin; Followed: Boolean): TObject;
     { ' from table', with the joins of the query. }
     function FromOf(Query: TOrmQuery): string;
     function Condition(Target: TOrmTarget; Compare: TOrmCompare; Kind: TOrmKind; const Value: TOrmValue;
@@ -786,6 +798,8 @@ begin
   Result := TOrmQuery.Create();
   Result.Joined := Pos('.', FirstProperty) >= 0;
   Wanted := Example;
+  if (Wanted <> nil) and (Wanted.Fetches().Count > 0) then
+    Result.Joined := True;
   if Wanted <> nil then
     for Index := 0 to Wanted.Criteria().Count - 1 do
       if Pos('.', Wanted.Criteria()[Index].PropertyName) >= 0 then
@@ -810,11 +824,10 @@ end;
 
 function TOrmDao.TargetFor(Query: TOrmQuery; const PropertyName, What: string): TOrmTarget;
 var
-  Dot, Index: Int;
+  Dot: Int;
   LinkName, Rest: string;
   Link: TOrmLink;
   Join: TOrmJoin;
-  RelatedClass: TOrmClass;
 begin
   Dot := Pos('.', PropertyName);
   if Dot < 0 then
@@ -828,24 +841,49 @@ begin
     raise OrmFault('path-no-link', [Title(), What, PropertyName, Plan().TypeName, LinkName]);
   if Link.IsList then
     raise OrmFault('path-through-list', [Title(), What, PropertyName, LinkName]);
-  Join := nil;
-  for Index := 0 to Query.Joins.Count - 1 do
-    if Query.Joins[Index].Link = Link then
-      Join := Query.Joins[Index];
-  if Join = nil then
-  begin
-    Join := TOrmJoin.Create();
-    Join.Link := Link;
-    Join.Related := RelatedPlan(Plan(), Link, RelatedClass);
-    Join.Alias := 't' + IntToStr(Query.Joins.Count + 1);
-    Query.Joins.Add(Join);
-  end;
+  Join := JoinFor(Query, Link);
   Result := TOrmTarget.Create();
   Result.Column := Join.Related.ColumnOf(Rest);
   if Result.Column = nil then
     raise OrmFault('no-column-for', [Title(), What, Join.Related.TypeName, Rest]);
   Result.SqlName := Join.Alias + '.' + Result.Column.Column;
   Result.TypeName := Join.Related.TypeName;
+end;
+
+function TOrmDao.JoinFor(Query: TOrmQuery; Link: TOrmLink): TOrmJoin;
+var
+  Index: Int;
+begin
+  for Index := 0 to Query.Joins.Count - 1 do
+    if Query.Joins[Index].Link = Link then
+      Exit(Query.Joins[Index]);
+  Result := TOrmJoin.Create();
+  Result.Link := Link;
+  Result.Related := RelatedPlan(Plan(), Link, Result.RelatedClass);
+  Result.Alias := 't' + IntToStr(Query.Joins.Count + 1);
+  Result.Fetched := False;
+  Query.Joins.Add(Result);
+end;
+
+function TOrmDao.Fetched(Join: TOrmJoin; Followed: Boolean): TObject;
+var
+  Index: Int;
+  Value: TOrmValue;
+  Column: TOrmColumn;
+begin
+  Result := nil;
+  if not Db().Read(Join.Alias + '_' + Join.Related.Key.Column, okInteger, Value) or (Value.IntValue = 0) then
+    Exit;
+  Result := Join.RelatedClass.NewObject();
+  for Index := 0 to Join.Related.Columns.Count - 1 do
+  begin
+    Column := Join.Related.Columns[Index];
+    if Db().Read(Join.Alias + '_' + Column.Column, Column.Prop.Kind, Value) then
+      OrmStore(Result, Column.Prop, Value);
+  end;
+  { a managed row receives the linked object the session manages }
+  if Followed then
+    Result := Adopt(Join.Related, Result);
 end;
 
 function TOrmDao.FromOf(Query: TOrmQuery): string;
@@ -1023,8 +1061,11 @@ var
   Index: Int;
   Sql, Selected, Conditions, Order: string;
   Query: TOrmQuery;
-  Entity: TObject;
+  Entity, Linked: TObject;
   Waiting: TOrmTracked;
+  Join: TOrmJoin;
+  OwnClass: TOrmClass;
+  Inner: Int;
 begin
   { inside a transaction a query for managed objects must find what has just changed:
     it is written first. Outside it is not: writing happens only when asked (Flush) }
@@ -1035,6 +1076,10 @@ begin
   { conditions and order first: they say which tables are joined }
   Conditions := WhereOf(Query, Example, Bound);
   Order := OrderOf(Query, Example, FirstProperty, FirstDescending);
+  if Example <> nil then
+    for Index := 0 to Example.Fetches().Count - 1 do
+      JoinFor(Query, LinkFor(Example.Fetches()[Index], 'Fetch', False)).Fetched := True;
+  OwnClass := OrmClassNamed(Plan().TypeName);
   Selected := Plan().ColumnList();
   if Query.Joined then
   begin
@@ -1044,6 +1089,14 @@ begin
       if Index > 0 then
         Selected := Selected + ', ';
       Selected := Selected + 't0.' + Plan().Columns[Index].Column;
+    end;
+    for Index := 0 to Query.Joins.Count - 1 do
+    begin
+      Join := Query.Joins[Index];
+      if Join.Fetched then
+        for Inner := 0 to Join.Related.Columns.Count - 1 do
+          Selected := Selected + ', ' + Join.Alias + '.' + Join.Related.Columns[Inner].Column + ' as ' + Join.Alias + '_'
+            + Join.Related.Columns[Inner].Column;
     end;
   end;
   Sql := 'select ' + Selected + FromOf(Query) + Conditions + Order;
@@ -1073,6 +1126,17 @@ begin
         end;
         Entity := Adopt(Plan(), Entity);
       end;
+      for Index := 0 to Query.Joins.Count - 1 do
+      begin
+        Join := Query.Joins[Index];
+        if not Join.Fetched then
+          Continue;
+        Linked := Fetched(Join, Followed);
+        { an object the session already had may have changed its link since: it keeps what it has }
+        if (Linked <> nil) and (OrmLoad(Entity, ColumnFor(Join.Link.By, Join.Link.Nested.Name).Prop).IntValue
+          = OrmLoad(Linked, Join.Related.Key.Prop).IntValue) then
+          OwnClass.SetChild(Entity, Join.Link.Nested.LowerName, Linked);
+      end;
       Into.Add(Entity);
       Db().Next();
     end;
@@ -1101,14 +1165,24 @@ function TOrmDao.FindFirst(Example: TOrmExample; Target: TObject): Boolean;
 var
   Found: TList<TObject>;
   Index: Int;
+  Link: TOrmLink;
 begin
   NeedSameClass(Target, 'FindFirst');
   Found := TList<TObject>.Create();
   Search(Example, '', False, 0, 1, Found, False);
   Result := Found.Count > 0;
-  if Result then
-    for Index := 0 to Plan().Columns.Count - 1 do
-      OrmStore(Target, Plan().Columns[Index].Prop, OrmLoad(Found[0], Plan().Columns[Index].Prop));
+  if not Result then
+    Exit;
+  for Index := 0 to Plan().Columns.Count - 1 do
+    OrmStore(Target, Plan().Columns[Index].Prop, OrmLoad(Found[0], Plan().Columns[Index].Prop));
+  { what was fetched with the row goes with it }
+  if Example <> nil then
+    for Index := 0 to Example.Fetches().Count - 1 do
+    begin
+      Link := LinkFor(Example.Fetches()[Index], 'Fetch', False);
+      OrmClassNamed(Plan().TypeName).SetChild(Target, Link.Nested.LowerName,
+        OrmClassNamed(Plan().TypeName).Child(Found[0], Link.Nested.LowerName));
+    end;
 end;
 
 function TOrmDao.CountFiltered(Example: TOrmExample): Int64;
@@ -1155,6 +1229,18 @@ begin
   FExcluded := TList<String>.Create();
   FCriteria := TList<TOrmCriterion>.Create();
   FOrders := TList<TOrmOrder>.Create();
+  FFetches := TList<String>.Create();
+end;
+
+function TOrmExample.Fetch(const LinkName: string): TOrmExample;
+begin
+  FFetches.Add(LinkName);
+  Result := Self;
+end;
+
+function TOrmExample.Fetches: TList<String>;
+begin
+  Result := FFetches;
 end;
 
 function TOrmExample.Contains: TOrmExample;
