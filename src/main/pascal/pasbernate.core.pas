@@ -223,6 +223,27 @@ type
 
   TOrmHql = class;
   THqlTable = class;
+  THqlPiece = class;
+
+  { A row of a query that selects values (select b.Title, count(*) …): the values in the order
+    they were selected, from 0. A value that is NULL reads as '', 0, false. }
+  TOrmRow = class
+  private
+    FNames: TList<String>;
+  public
+    Cells: TList<TOrmCount>;
+    constructor Create(Names: TList<String>);
+    function Count: Int;
+    { The position of the value named with "as" in the select; an error if there is none. }
+    function IndexOf(const Name: string): Int;
+    function IsNull(Index: Int): Boolean;
+    { A number in digits, a date as 2026-12-26, true and false as 1 and 0. }
+    function AsText(Index: Int): string;
+    function AsInteger(Index: Int): Int64;
+    function AsFloat(Index: Int): Float64;
+    function AsBoolean(Index: Int): Boolean;
+    function Value(Index: Int): TOrmValue;
+  end;
 
   { An object managed by the session: the row with that key, in that table. }
   TOrmTracked = class
@@ -338,6 +359,9 @@ type
     procedure ReadComposed(const Sql: string; Bound: TList<TOrmBound>; Fetches: TList<THqlTable>; Offset, Limit: Int64;
       Into: TList<TObject>);
     function CountComposed(const Sql: string; Bound: TList<TOrmBound>): Int64;
+    { The rows of a statement that selects values, each named col_0, col_1… }
+    procedure ReadValues(const Sql: string; Bound: TList<TOrmBound>; Columns: TList<THqlPiece>; Names: TList<String>;
+      Offset, Limit: Int64; Into: TList<TOrmRow>);
     function LinkFor(const PropertyName, What: string; IsList: Boolean): TOrmLink;
     procedure ReadRelated(Related: TOrmPlan; RelatedClass: TOrmClass; Match: TOrmColumn; Keys: TList<Int64>;
       const Order: string; Into: TList<TObject>);
@@ -506,7 +530,8 @@ type
 
     What the language has: "[select [distinct] alias] from Class [as] [alias]", joins
     ("[inner | left] join [fetch] alias.Link [[as] alias] [with condition]": a linked object or
-    a list, many to many too), "is [not] empty" and size() on a list, "where" with = <> != < <= > >=, [not] like,
+    a list, many to many too), "is [not] empty" and size() on a list, "select" of values with
+    count, sum, min, max, avg, "group by" and "having" (read with Rows), "where" with = <> != < <= > >=, [not] like,
     [not] in (…), [not] between … and …, is [not] null, and, or, not, parentheses, + - * /,
     the functions lower, upper, trim, length, coalesce; "order by" with asc and desc. A path with
     dots goes through linked objects (b.Author.Name): the linked table is joined with a left
@@ -524,6 +549,12 @@ type
     FTables: TList<THqlTable>;
     FBound: TList<TOrmBound>;
     FChecking: Boolean;
+    FNoAggregates: Boolean;
+    { what a query of values selects, and the names given with "as" }
+    FColumns: TList<THqlPiece>;
+    FNames: TList<String>;
+    { True if the query gives objects of its class: no select, or "select alias". }
+    function IsEntityQuery: Boolean;
     function Stop(const Fault: string; At: Int; const First, Second: string): EOrmMapping;
     function KindWord(Kind: TOrmKind): string;
     function Put(const Name: string; Kind: TOrmKind; const Value: TOrmValue): TOrmHql;
@@ -566,6 +597,10 @@ type
     function First: TObject;
     { How many rows the conditions find (order and paging do not count). }
     function Count: Int64;
+    { For a query that selects values ("select b.Title, b.Pages * 2 as double …", "select
+      a.Name, count(b) … group by a.Name"): its rows, added to Into; or the first one (nil if none). }
+    procedure Rows(Into: TList<TOrmRow>);
+    function FirstRow: TOrmRow;
   end;
 
 { The entity session of a database session: created the first time it is asked for. }
@@ -1518,6 +1553,119 @@ begin
   end;
 end;
 
+procedure TOrmDao.ReadValues(const Sql: string; Bound: TList<TOrmBound>; Columns: TList<THqlPiece>; Names: TList<String>;
+  Offset, Limit: Int64; Into: TList<TOrmRow>);
+var
+  Index: Int;
+  Whole: string;
+  Row: TOrmRow;
+  Cell: TOrmCount;
+  Value: TOrmValue;
+  Got: Boolean;
+begin
+  if Db().InTransaction(Plan().Database) then
+    Entities().Flush(Db(), Plan().Database);
+  Whole := Sql;
+  if Limit >= 0 then
+    Whole := Whole + ' limit :row_limit offset :row_offset';
+  try
+    Db().Prepare(Plan().Database, Whole);
+    for Index := 0 to Bound.Count - 1 do
+      BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
+    if Limit >= 0 then
+    begin
+      Db().ParamInteger('row_limit', Limit);
+      Db().ParamInteger('row_offset', Offset);
+    end;
+    while not Db().EOF() do
+    begin
+      Row := TOrmRow.Create(Names);
+      for Index := 0 to Columns.Count - 1 do
+      begin
+        Cell := TOrmCount.Create();
+        Cell.Kind := Columns[Index].Kind;
+        Cell.Count := 0;
+        if Columns[Index].Column <> nil then
+          Got := ReadColumn(Db(), 'col_' + IntToStr(Index), Columns[Index].Column, Value)
+        else
+          Got := Db().Read('col_' + IntToStr(Index), Columns[Index].Kind, Value);
+        Cell.IsNull := not Got;
+        if Got then
+          Cell.Value := Value;
+        Row.Cells.Add(Cell);
+      end;
+      Into.Add(Row);
+      Db().Next();
+    end;
+  except
+    on E: Exception do
+    begin
+      Db().Translate(E);
+      raise;
+    end;
+  end;
+end;
+
+constructor TOrmRow.Create(Names: TList<String>);
+begin
+  FNames := Names;
+  Cells := TList<TOrmCount>.Create();
+end;
+
+function TOrmRow.Count: Int;
+begin
+  Result := Cells.Count;
+end;
+
+function TOrmRow.IndexOf(const Name: string): Int;
+begin
+  Result := FNames.IndexOf(LowerCase(Name));
+  if (Result < 0) or (Name = '') then
+    raise OrmFault('hql-row-name', [Name]);
+end;
+
+function TOrmRow.IsNull(Index: Int): Boolean;
+begin
+  Result := Cells[Index].IsNull;
+end;
+
+function TOrmRow.AsText(Index: Int): string;
+begin
+  Result := Cells[Index].Text();
+end;
+
+function TOrmRow.AsInteger(Index: Int): Int64;
+begin
+  Result := 0;
+  if Cells[Index].IsNull then
+    Exit;
+  if Cells[Index].Kind = okFloat then
+    Result := Trunc(Cells[Index].Value.FloatValue)
+  else
+    Result := Cells[Index].Value.IntValue;
+end;
+
+function TOrmRow.AsFloat(Index: Int): Float64;
+begin
+  Result := 0;
+  if Cells[Index].IsNull then
+    Exit;
+  if Cells[Index].Kind = okFloat then
+    Result := Cells[Index].Value.FloatValue
+  else
+    Result := Cells[Index].Value.IntValue * 1.0;
+end;
+
+function TOrmRow.AsBoolean(Index: Int): Boolean;
+begin
+  Result := not Cells[Index].IsNull and (Cells[Index].Value.IntValue <> 0);
+end;
+
+function TOrmRow.Value(Index: Int): TOrmValue;
+begin
+  Result := Cells[Index].Value;
+end;
+
 function TOrmDao.CreateQueryFor(Statement: THqlStatement): TOrmHql;
 begin
   if LowerCase(Statement.EntityName) <> LowerCase(Plan().TypeName) then
@@ -1923,6 +2071,7 @@ var
   Left, Right, Reference: THqlPiece;
   Pieces: TList<THqlPiece>;
   Item: TOrmBound;
+  Inside: string;
 begin
   if Node.IsCondition() then
     raise Stop('hql-not-value', Node.Position, '', '');
@@ -1975,6 +2124,37 @@ begin
           Result.Kind := okOther
         else
           raise OrmFault('hql-param-missing', [Node.Text]);
+      end;
+    hnAggregate:
+      begin
+        if FNoAggregates then
+          raise Stop('hql-aggregate-where', Node.Position, Node.Text, '');
+        Inside := '*';
+        Result.Kind := okInteger;
+        if Node.Children.Count > 0 then
+        begin
+          { count(b), b being the alias of a class: its rows }
+          if (Node.Text = 'count') and (Node.Children[0].Kind = hnPath) and (Node.Children[0].Names.Count = 1) then
+            for Index := 0 to FTables.Count - 1 do
+              if (FTables[Index].Name <> '') and (FTables[Index].Name = LowerCase(Node.Children[0].Names[0])) then
+                Inside := FTables[Index].Alias + '.' + FTables[Index].Plan.Key.Column;
+          if Inside = '*' then
+          begin
+            Left := ValueOf(Node.Children[0]);
+            Inside := Written(Left, nil);
+            if ((Node.Text = 'sum') or (Node.Text = 'avg')) and not IsNumber(Left) then
+              raise Stop('hql-type', Left.Position, Node.Text, KindWord(Left.Kind));
+            if Node.Text <> 'count' then
+              Result.Kind := Left.Kind;
+            if (Node.Text = 'min') or (Node.Text = 'max') then
+              Result.Column := Left.Column;
+            if Node.Text = 'avg' then
+              Result.Kind := okFloat;
+          end;
+          if Node.Distinct then
+            Inside := 'distinct ' + Inside;
+        end;
+        Result.Sql := Node.Text + '(' + Inside + ')';
       end;
     hnNegate:
       begin
@@ -2180,17 +2360,36 @@ begin
   end;
 end;
 
+function TOrmHql.IsEntityQuery: Boolean;
+var
+  Only: THqlNode;
+begin
+  if FStatement.Selected.Count = 0 then
+    Exit(True);
+  Result := False;
+  if (FStatement.Selected.Count = 1) and (FStatement.Selected[0].Name = '') then
+  begin
+    Only := FStatement.Selected[0].Value;
+    Result := (Only.Kind = hnPath) and (Only.Names.Count = 1) and (FStatement.Alias <> '')
+      and (LowerCase(Only.Names[0]) = FStatement.Alias);
+  end;
+end;
+
 function TOrmHql.Translated(Counting: Boolean): string;
 var
-  Index: Int;
+  Index, Inner, Named: Int;
   Main, Table: THqlTable;
-  Conditions, Order, Selected, From, Extra: string;
+  Conditions, Order, Selected, From, Extra, Grouping, One: string;
   Piece: THqlPiece;
-  Inner: Int;
+  Entities: Boolean;
+  Sorted: THqlNode;
 begin
   Extra := '';
+  Entities := IsEntityQuery();
   FTables := TList<THqlTable>.Create();
   FBound := TList<TOrmBound>.Create();
+  FColumns := TList<THqlPiece>.Create();
+  FNames := TList<String>.Create();
   Main := THqlTable.Create();
   Main.Alias := 't0';
   Main.Name := FStatement.Alias;
@@ -2201,36 +2400,79 @@ begin
   Main.JoinSql := '';
   Main.Fetched := False;
   FTables.Add(Main);
-  { "select b from TBook b": until there is more, what is selected is the class of the query }
-  if (FStatement.Selected <> '') and (FStatement.Selected <> FStatement.Alias) then
-    raise Stop('hql-select-alias', FStatement.SelectedPosition, FStatement.Alias, '');
+  { joins and "where" look at the rows one by one: count, sum and the like have no place there }
+  FNoAggregates := True;
   for Index := 0 to FStatement.Joins.Count - 1 do
     JoinOf(FStatement.Joins[Index]);
   Conditions := '';
   if FStatement.Where <> nil then
     Conditions := ' where ' + ConditionOf(FStatement.Where);
+  FNoAggregates := False;
+  Grouping := '';
+  for Index := 0 to FStatement.Groups.Count - 1 do
+  begin
+    Piece := ValueOf(FStatement.Groups[Index]);
+    if Piece.IsValue then
+      raise Stop('hql-type', Piece.Position, '«group by»', KindWord(Piece.Kind));
+    if Index > 0 then
+      Grouping := Grouping + ', ';
+    Grouping := Grouping + Piece.Sql;
+  end;
+  if Grouping <> '' then
+    Grouping := ' group by ' + Grouping;
+  if FStatement.Having <> nil then
+    Grouping := Grouping + ' having ' + ConditionOf(FStatement.Having);
+  Selected := '';
+  if not Entities then
+    for Index := 0 to FStatement.Selected.Count - 1 do
+    begin
+      Piece := ValueOf(FStatement.Selected[Index].Value);
+      if Index > 0 then
+        Selected := Selected + ', ';
+      Selected := Selected + Written(Piece, nil) + ' as col_' + IntToStr(Index);
+      FColumns.Add(Piece);
+      FNames.Add(FStatement.Selected[Index].Name);
+    end;
   Order := '';
   if not Counting then
   begin
     for Index := 0 to FStatement.Orders.Count - 1 do
     begin
-      Piece := ValueOf(FStatement.Orders[Index].Value);
-      if Piece.IsValue then
-        raise Stop('hql-type', Piece.Position, '«order by»', KindWord(Piece.Kind));
-      if FStatement.Distinct then
-      begin
-        { with distinct a database wants what orders the rows among what is selected }
-        Extra := Extra + ', ' + Piece.Sql + ' as ord_' + IntToStr(Index);
-        Order := Order + 'ord_' + IntToStr(Index);
-      end
+      Sorted := FStatement.Orders[Index].Value;
+      Named := -1;
+      { a name given with "as" in the select can order the rows }
+      if not Entities and (Sorted.Kind = hnPath) and (Sorted.Names.Count = 1) then
+        Named := FNames.IndexOf(LowerCase(Sorted.Names[0]));
+      if Named >= 0 then
+        One := 'col_' + IntToStr(Named)
       else
-        Order := Order + Piece.Sql;
+      begin
+        Piece := ValueOf(Sorted);
+        if Piece.IsValue then
+          raise Stop('hql-type', Piece.Position, '«order by»', KindWord(Piece.Kind));
+        One := Piece.Sql;
+        if Entities and FStatement.Distinct then
+        begin
+          { with distinct a database wants what orders the rows among what is selected }
+          Extra := Extra + ', ' + Piece.Sql + ' as ord_' + IntToStr(Index);
+          One := 'ord_' + IntToStr(Index);
+        end;
+      end;
       if FStatement.Orders[Index].Descending then
-        Order := Order + ' desc';
-      Order := Order + ', ';
+        One := One + ' desc';
+      if Order <> '' then
+        Order := Order + ', ';
+      Order := Order + One;
     end;
     { the key last: rows that are equal for the order asked always come in the same sequence }
-    Order := ' order by ' + Order + 't0.' + Main.Plan.Key.Column;
+    if Entities and (Grouping = '') then
+    begin
+      if Order <> '' then
+        Order := Order + ', ';
+      Order := Order + 't0.' + Main.Plan.Key.Column;
+    end;
+    if Order <> '' then
+      Order := ' order by ' + Order;
   end;
   From := ' from ' + Main.Plan.Table + ' t0';
   for Index := 1 to FTables.Count - 1 do
@@ -2239,24 +2481,26 @@ begin
     Exit('select count(distinct t0.' + Main.Plan.Key.Column + ') as row_count' + From + Conditions);
   if Counting then
     Exit('select count(*) as row_count' + From + Conditions);
-  Selected := '';
+  if Entities then
+  begin
+    for Index := 0 to Main.Plan.Columns.Count - 1 do
+    begin
+      if Index > 0 then
+        Selected := Selected + ', ';
+      Selected := Selected + 't0.' + Main.Plan.Columns[Index].Column;
+    end;
+    for Index := 1 to FTables.Count - 1 do
+    begin
+      Table := FTables[Index];
+      if Table.Fetched then
+        for Inner := 0 to Table.Plan.Columns.Count - 1 do
+          Selected := Selected + ', ' + Table.Alias + '.' + Table.Plan.Columns[Inner].Column + ' as ' + Table.Alias + '_'
+            + Table.Plan.Columns[Inner].Column;
+    end;
+  end;
   if FStatement.Distinct then
-    Selected := 'distinct ';
-  for Index := 0 to Main.Plan.Columns.Count - 1 do
-  begin
-    if Index > 0 then
-      Selected := Selected + ', ';
-    Selected := Selected + 't0.' + Main.Plan.Columns[Index].Column;
-  end;
-  for Index := 1 to FTables.Count - 1 do
-  begin
-    Table := FTables[Index];
-    if Table.Fetched then
-      for Inner := 0 to Table.Plan.Columns.Count - 1 do
-        Selected := Selected + ', ' + Table.Alias + '.' + Table.Plan.Columns[Inner].Column + ' as ' + Table.Alias + '_'
-          + Table.Plan.Columns[Inner].Column;
-  end;
-  Result := 'select ' + Selected + Extra + From + Conditions + Order;
+    Selected := 'distinct ' + Selected;
+  Result := 'select ' + Selected + Extra + From + Conditions + Grouping + Order;
 end;
 
 procedure TOrmHql.Check;
@@ -2269,10 +2513,42 @@ begin
   end;
 end;
 
+procedure TOrmHql.Rows(Into: TList<TOrmRow>);
+var
+  Sql: string;
+begin
+  if IsEntityQuery() then
+    raise OrmFault('hql-not-values', [FDao.Title()]);
+  Sql := Translated(False);
+  if (FMax < 0) and (FFirst = 0) then
+    FDao.ReadValues(Sql, FBound, FColumns, FNames, 0, -1, Into)
+  else if FMax < 0 then
+    FDao.ReadValues(Sql, FBound, FColumns, FNames, FFirst, 4611686018427387904, Into)
+  else
+    FDao.ReadValues(Sql, FBound, FColumns, FNames, FFirst, FMax, Into);
+end;
+
+function TOrmHql.FirstRow: TOrmRow;
+var
+  Found: TList<TOrmRow>;
+  Sql: string;
+begin
+  Result := nil;
+  if IsEntityQuery() then
+    raise OrmFault('hql-not-values', [FDao.Title()]);
+  Found := TList<TOrmRow>.Create();
+  Sql := Translated(False);
+  FDao.ReadValues(Sql, FBound, FColumns, FNames, FFirst, 1, Found);
+  if Found.Count > 0 then
+    Result := Found[0];
+end;
+
 procedure TOrmHql.List(Into: TList<TObject>);
 var
   Sql: string;
 begin
+  if not IsEntityQuery() then
+    raise OrmFault('hql-not-entities', [FDao.Title()]);
   Sql := Translated(False);
   if (FMax < 0) and (FFirst = 0) then
     FDao.ReadComposed(Sql, FBound, Fetches(), 0, -1, Into)
@@ -2288,6 +2564,8 @@ var
   Sql: string;
 begin
   Result := nil;
+  if not IsEntityQuery() then
+    raise OrmFault('hql-not-entities', [FDao.Title()]);
   Found := TList<TObject>.Create();
   Sql := Translated(False);
   FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, 1, Found);
@@ -2299,6 +2577,8 @@ function TOrmHql.Count: Int64;
 var
   Sql: string;
 begin
+  if not IsEntityQuery() or (FStatement.Groups.Count > 0) or (FStatement.Having <> nil) then
+    raise OrmFault('hql-count-grouped', [FDao.Title()]);
   Sql := Translated(True);
   Result := FDao.CountComposed(Sql, FBound);
 end;

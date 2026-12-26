@@ -35,7 +35,7 @@ so that the code reads familiar.
 | transaction commit flushes | `Database.Transact('main', @Work)`: flush, commit; an exception rolls back and clears the session |
 | reflection, proxies, bytecode enhancement | none: Blaise has no reflection. Each class has a **descriptor** (`TOrmClass`) that lists its properties and reads and writes them |
 
-Not there yet: transparent lazy loading (there is `Need`, below), the rest of the query language (`select` of values, aggregates, `group by`), schema generation, composite keys,
+Not there yet: transparent lazy loading (there is `Need`, below), schema generation, composite keys,
 inheritance. The key is one integer.
 
 ## A first look
@@ -191,6 +191,18 @@ session, like those of `Query`.
   `Need` and `LoadChildrenOf`.
 - Lists with no join: `a.Books is empty`, `a.Books is not empty`, `size(a.Books) >= 2` (also in
   `order by`).
+- Values instead of objects: `select b.Title, b.Pages * 2 as twice from TBook b`, read with
+  `Rows(Into)` or `FirstRow()` as `TOrmRow` (`AsText(0)`, `AsInteger(Row.IndexOf('twice'))`,
+  `AsFloat`, `AsBoolean`, `IsNull`). A name given with `as` can be used in `order by`.
+- `count(*)`, `count(b)`, `count(distinct …)`, `sum`, `min`, `max`, `avg`; `group by` and `having`:
+
+      select a.Name, count(b), max(b.Pages) as longest
+      from TAuthor a left join a.Books b
+      group by a.Name having count(b) > 0 order by longest desc
+
+  As in SQL (and in HQL) whatever is selected without count and the like must be in the `group by`:
+  the database says so, not the library. `Count()`, `List` and `First` are for queries that give
+  objects.
 - `order by` with `asc` and `desc`; the key is always added last, so equal rows keep one sequence.
 - A path with dots goes through linked objects, any number of them (`b.Author.Country.Name`).
   `id` is the key whatever its name, and `b.Author.id` needs no join.
@@ -213,6 +225,8 @@ Where it differs from HQL, on purpose:
 | `right join`, `full join` | not there |
 | `join fetch` of a collection | not there: `Need`, `LoadChildrenOf` |
 | `elements()`, `indices()`, `member of` | not there: `is empty`, `size()`, or a join |
+| `select new …`, a result of `Object[]` with entities inside | values only, as `TOrmRow`; or the objects of the class of the query |
+| subqueries, `update`, `delete`, several classes after `from`, polymorphic queries | not there |
 | `like` and the case of letters | as the database does (MySQL ignores case) |
 
 `HqlParse` (unit `pasbernate.hql`) reads a text into a tree once; `Dao.CreateQueryFor(tree)` makes
@@ -285,7 +299,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (21 tests)
+    ./build.sh            # compiles and runs the tests: OK (22 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

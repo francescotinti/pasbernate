@@ -2,6 +2,7 @@
 
     from TBook b where b.Author.Name = :name and (b.Pages > 100 or b.Title like 'Il %') order by b.Title
     select distinct a from TAuthor a join a.Books b where b.Pages > 100
+    select a.Name, count(b), max(b.Pages) as longest from TAuthor a left join a.Books b group by a.Name having count(b) > 0
 
   This unit only reads the text and builds its tree (HqlParse): it knows nothing of classes,
   tables or databases. Whoever translates the tree into SQL is the DAO (pasbernate.core), which
@@ -19,7 +20,7 @@ uses
 type
   THqlNodeKind = (
     { values }
-    hnPath, hnInteger, hnFloat, hnText, hnBoolean, hnNull, hnParam, hnFunction, hnNegate, hnArithmetic,
+    hnPath, hnInteger, hnFloat, hnText, hnBoolean, hnNull, hnParam, hnFunction, hnAggregate, hnNegate, hnArithmetic,
     { conditions }
     hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsEmpty, hnAnd, hnOr, hnNot);
 
@@ -28,6 +29,7 @@ type
     hnInteger     IntValue          hnFloat  FloatValue      hnText  Text
     hnBoolean     IntValue (0, 1)   hnParam  Text (the name, lowercase)
     hnFunction    Text (the name, lowercase), Children (the arguments)
+    hnAggregate   Text (count, sum, min, max, avg), Children[0] (none for count of all), Distinct
     hnNegate      Children[0]
     hnArithmetic  Text (+ - * /), Children[0], Children[1]
     hnCompare     Text (= <> < <= > >=), Children[0], Children[1]
@@ -47,6 +49,7 @@ type
     IntValue: Int64;
     FloatValue: Float64;
     Negated: Boolean;
+    Distinct: Boolean;
     Children: TList<THqlNode>;
     constructor Create(NodeKind: THqlNodeKind; At: Int);
     { True for the kinds that are a condition (true or false), not a value. }
@@ -57,6 +60,13 @@ type
   public
     Value: THqlNode;
     Descending: Boolean;
+  end;
+
+  { One thing selected: a value and, after "as", its name (lowercase; '' if none). }
+  THqlSelected = class
+  public
+    Value: THqlNode;
+    Name: string;
   end;
 
   { A join written in the query: "[inner | left [outer]] join [fetch] path [[as] alias] [with condition]". }
@@ -80,10 +90,12 @@ type
   THqlStatement = class
   public
     Source: string;
-    { "select [distinct] alias": the alias in lowercase ('' if there is no select) and where }
-    Selected: string;
-    SelectedPosition: Int;
+    { what comes after "select" (empty if there is no select), and whether "distinct" was written }
+    Selected: TList<THqlSelected>;
     Distinct: Boolean;
+    { "group by" and "having": empty, nil if they are not there }
+    Groups: TList<THqlNode>;
+    Having: THqlNode;
     Joins: TList<THqlJoin>;
     { the class after "from", as written, and where; the alias in lowercase ('' if none) }
     EntityName, Alias: string;
@@ -157,6 +169,7 @@ begin
   IntValue := 0;
   FloatValue := 0;
   Negated := False;
+  Distinct := False;
   Children := TList<THqlNode>.Create();
 end;
 
@@ -589,6 +602,21 @@ begin
         end
         else if Token.Lower = 'null' then
           Result := THqlNode.Create(hnNull, Token.Position)
+        else if IsSymbol('(') and ((Token.Lower = 'count') or (Token.Lower = 'sum') or (Token.Lower = 'min') or (Token.Lower = 'max')
+          or (Token.Lower = 'avg')) then
+        begin
+          Take();
+          Result := THqlNode.Create(hnAggregate, Token.Position);
+          Result.Text := Token.Lower;
+          if (Token.Lower = 'count') and IsSymbol('*') then
+            Take()
+          else
+          begin
+            Result.Distinct := AcceptWord('distinct');
+            Result.Children.Add(ParseSum());
+          end;
+          NeedSymbol(')');
+        end
         else if IsSymbol('(') then
         begin
           Take();
@@ -637,6 +665,7 @@ function THqlParser.Parse(const Source: string): THqlStatement;
 var
   Item: THqlOrder;
   Joined: THqlJoin;
+  Chosen: THqlSelected;
 begin
   FSource := Source;
   FNext := 0;
@@ -647,18 +676,27 @@ begin
   FStatement.Orders := TList<THqlOrder>.Create();
   FStatement.Params := TList<String>.Create();
   Result := FStatement;
-  FStatement.Selected := '';
-  FStatement.SelectedPosition := 0;
+  FStatement.Selected := TList<THqlSelected>.Create();
   FStatement.Distinct := False;
+  FStatement.Groups := TList<THqlNode>.Create();
+  FStatement.Having := nil;
   FStatement.Joins := TList<THqlJoin>.Create();
   Tokenize();
   if AcceptWord('select') then
   begin
     Result.Distinct := AcceptWord('distinct');
-    if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
-      raise Stopped(OrmFaultText('hql-word-alias', ['']));
-    Result.SelectedPosition := Peek().Position;
-    Result.Selected := Take().Lower;
+    repeat
+      Chosen := THqlSelected.Create();
+      Chosen.Value := ParseSum();
+      Chosen.Name := '';
+      if AcceptWord('as') then
+      begin
+        if Peek().Kind <> htWord then
+          raise Stopped(OrmFaultText('hql-word-alias', ['']));
+        Chosen.Name := Take().Lower;
+      end;
+      Result.Selected.Add(Chosen);
+    until not AcceptSymbol(',');
   end;
   NeedWord('from');
   if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
@@ -713,6 +751,15 @@ begin
   end;
   if AcceptWord('where') then
     Result.Where := ParseOr();
+  if AcceptWord('group') then
+  begin
+    NeedWord('by');
+    repeat
+      Result.Groups.Add(ParseSum());
+    until not AcceptSymbol(',');
+  end;
+  if AcceptWord('having') then
+    Result.Having := ParseOr();
   if AcceptWord('order') then
   begin
     NeedWord('by');

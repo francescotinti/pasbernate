@@ -122,6 +122,8 @@ type
     function QueryFault(const Text: string): string;
     function FaultCode(Dao: TOrmDao; const Text: string): string;
     procedure QueryJoins;
+    procedure QueryValues;
+    function Table(Query: TOrmHql): string;
     function Titles(Books: TList<TBook>): string;
     function Refused(const What: string; Given: TBook): string;
     function StaleOf(Books: TOrmDao; Given: TBook; Managed: Boolean): string;
@@ -148,6 +150,7 @@ type
     procedure NeedOnSqlite;
     procedure QueryLanguageOnSqlite;
     procedure QueryJoinsOnSqlite;
+    procedure QueryValuesOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -1612,6 +1615,8 @@ begin
   QueryLanguage();
   Open(Address);
   QueryJoins();
+  Open(Address);
+  QueryValues();
   Run('drop table pb_books');
   Run('drop table pb_authors');
   Run('drop table pb_favourites');
@@ -1675,6 +1680,125 @@ procedure TPasbernateTests.NeedOnSqlite;
 begin
   Open(FFolder + '/need.sqlite');
   NeedLoadsTogether();
+end;
+
+procedure TPasbernateTests.QueryValuesOnSqlite;
+begin
+  Open(FFolder + '/values.sqlite');
+  QueryValues();
+end;
+
+{ The rows of a query of values: the values of each row joined by a colon, a bar after each row. }
+function TPasbernateTests.Table(Query: TOrmHql): string;
+var
+  Found: TList<TOrmRow>;
+  Index, Inner: Int;
+begin
+  Found := TList<TOrmRow>.Create();
+  Query.Rows(Found);
+  Result := '';
+  for Index := 0 to Found.Count - 1 do
+  begin
+    for Inner := 0 to Found[Index].Count() - 1 do
+    begin
+      if Inner > 0 then
+        Result := Result + ':';
+      if Found[Index].IsNull(Inner) then
+        Result := Result + 'null'
+      else
+        Result := Result + Found[Index].AsText(Inner);
+    end;
+    Result := Result + '|';
+  end;
+end;
+
+{ The query language: values instead of objects, count and the like, groups. }
+procedure TPasbernateTests.QueryValues;
+var
+  Row: TOrmRow;
+  Found: TList<TObject>;
+  Rows: TList<TOrmRow>;
+  Message: string;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  NewUnitOfWork();
+  { properties and expressions; a name given with "as" orders the rows and finds the value }
+  AssertEquals('La storia:60|Il visconte:40|Il barone:20|', Table(FBooks.CreateQuery(
+    'select b.Title, b.Pages * 2 as twice from TBook b where b.Pages >= 10 order by twice desc')));
+  Row := FBooks.CreateQuery('select b.Title, b.Pages * 2 as twice from TBook b where b.Pages >= 10 order by twice desc').FirstRow();
+  AssertEquals(60, Int(Row.AsInteger(Row.IndexOf('Twice'))));
+  AssertEquals('Il visconte:40|Il barone:20|', Table(FBooks.CreateQuery(
+    'select b.Title, b.Pages * 2 as twice from TBook b order by twice desc').SetFirst(1).SetMax(2)));
+  AssertEquals('Il barone:Calvino|Anonimo:null|', Table(FBooks.CreateQuery(
+    'select b.Title, b.Author.Name from TBook b where b.Pages <= 10 order by b.Pages desc')));
+  { count, sum, min, max, avg over all the rows }
+  AssertEquals(4, Int(FBooks.CreateQuery('select count(*) from TBook').FirstRow().AsInteger(0)));
+  Row := FBooks.CreateQuery('select count(b), sum(b.Pages), min(b.Pages), max(b.Pages), avg(b.Pages) from TBook b where b.Pages > :none')
+    .SetInteger('none', 0).FirstRow();
+  AssertEquals('4 65 5 30', IntToStr(Row.AsInteger(0)) + ' ' + IntToStr(Row.AsInteger(1)) + ' ' + IntToStr(Row.AsInteger(2)) + ' '
+    + IntToStr(Row.AsInteger(3)));
+  AssertTrue(Abs(Row.AsFloat(4) - 16.25) < 0.001);
+  Row := FAuthors.CreateQuery('select min(a.Name), max(a.Born), max(a.Rating), count(a.Born), count(distinct a.Active) from TAuthor a').FirstRow();
+  AssertEquals('Buzzati 1923-03-09 3 1', Row.AsText(0) + ' ' + Row.AsText(1) + ' ' + Row.AsText(3) + ' ' + Row.AsText(4));
+  AssertTrue(Abs(Row.AsFloat(2) - 4.8) < 0.001);
+  Row := FAuthors.CreateQuery('select a.Name, a.Active, a.Rating from TAuthor a where a.id = 1').FirstRow();
+  AssertTrue(Row.AsBoolean(1));
+  AssertEquals(4, Int(Row.AsInteger(2)));
+  { groups: authors with how many books and the longest; who has none has no longest }
+  AssertEquals('Buzzati:0:null|Calandra:0:null|Calvino:2:20|Morante:1:30|', Table(FAuthors.CreateQuery(
+    'select a.Name, count(b), max(b.Pages) as longest from TAuthor a left join a.Books b group by a.Name order by a.Name')));
+  AssertEquals('Calvino:30|Morante:30|', Table(FAuthors.CreateQuery(
+    'select a.Name, sum(b.Pages) as pages from TAuthor a join a.Books b group by a.Name having sum(b.Pages) >= :least order by pages desc, a.Name')
+    .SetInteger('least', 30)));
+  AssertEquals('Morante:1|Calvino:2|', Table(FAuthors.CreateQuery(
+    'select a.Name, count(b) from TAuthor a join a.Books b group by a.Name order by count(b), a.Name')));
+  { distinct values }
+  AssertEquals('0|1|2|', Table(FBooks.CreateQuery('select distinct b.AuthorId from TBook b order by b.AuthorId')));
+  AssertEquals('3|', Table(FBooks.CreateQuery('select count(distinct b.AuthorId) from TBook b')));
+  { objects, grouped: who has more than one book }
+  AssertEquals('Calvino', Writers(FAuthors.CreateQuery(
+    'select a from TAuthor a join a.Books b group by a.id, a.Name, a.Note, a.Born, a.Active, a.Rating having count(b) > 1')));
+  { no row at all }
+  AssertTrue(FBooks.CreateQuery('select b.Title from TBook b where b.Pages > 1000').FirstRow() = nil);
+  { what is refused }
+  AssertEquals('hql-aggregate-where', FaultCode(FBooks, 'from TBook b where count(b) > 1'));
+  AssertEquals('hql-type', FaultCode(FBooks, 'select sum(b.Title) from TBook b'));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'select sum(*) from TBook b'));
+  Found := TList<TObject>.Create();
+  Rows := TList<TOrmRow>.Create();
+  Message := '';
+  try
+    FBooks.CreateQuery('select b.Title from TBook b').List(Found);
+  except
+    on E: EOrmMapping do
+      Message := E.Fault;
+  end;
+  AssertEquals('hql-not-entities', Message);
+  try
+    FBooks.CreateQuery('select b from TBook b').Rows(Rows);
+  except
+    on E: EOrmMapping do
+      Message := E.Fault;
+  end;
+  AssertEquals('hql-not-values', Message);
+  try
+    FBooks.CreateQuery('select count(*) from TBook b').Count();
+  except
+    on E: EOrmMapping do
+      Message := E.Fault;
+  end;
+  AssertEquals('hql-count-grouped', Message);
+  try
+    FBooks.CreateQuery('select b.Title from TBook b').FirstRow().IndexOf('pages');
+  except
+    on E: EOrmMapping do
+      Message := E.Message;
+  end;
+  AssertEquals('the row has no value named «pages»', Message);
 end;
 
 procedure TPasbernateTests.QueryJoinsOnSqlite;
@@ -1758,7 +1882,8 @@ begin
   AssertEquals('hql-alias-twice', FaultCode(FAuthors, 'from TAuthor a join a.Books a'));
   AssertEquals('hql-join-value', FaultCode(FBooks, 'from TBook b join b.Title t'));
   AssertEquals('hql-no-property', FaultCode(FBooks, 'from TBook b join b.Writer w'));
-  AssertEquals('hql-select-alias', FaultCode(FBooks, 'select x from TBook b'));
+  AssertEquals('hql-no-property', FaultCode(FBooks, 'select x from TBook b'));
+  AssertEquals('hql-entity-path', FaultCode(FAuthors, 'select b from TAuthor a join a.Books b'));
   AssertEquals('hql-with-path', FaultCode(FAuthors, 'from TAuthor a join a.Books b with b.Author.Name = ''x'''));
   AssertEquals('hql-not-list', FaultCode(FBooks, 'from TBook b where b.Author is empty'));
   AssertEquals('hql-through-list', FaultCode(FAuthors, 'from TAuthor a where a.Books.Title = ''x'''));
