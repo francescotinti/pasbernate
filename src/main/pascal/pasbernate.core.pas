@@ -157,6 +157,33 @@ type
     Value: TOrmValue;
   end;
 
+  { A linked object a query goes through: its table is joined (left join) under an alias. }
+  TOrmJoin = class
+  public
+    Link: TOrmLink;
+    Related: TOrmPlan;
+    Alias: string;
+  end;
+
+  { Where a property named in a criterion or in an order is: the column, its name as the
+    statement writes it (with the alias, when the query joins) and the class it belongs to. }
+  TOrmTarget = class
+  public
+    Column: TOrmColumn;
+    SqlName, TypeName: string;
+  end;
+
+  { What a query joins. Joined is decided before composing: with no join the statement names
+    the columns alone, as it always did. }
+  TOrmQuery = class
+  public
+    Joined: Boolean;
+    Joins: TList<TOrmJoin>;
+    constructor Create;
+    { 't0.' when the query joins, '' otherwise. }
+    function MainPrefix: string;
+  end;
+
   { An object managed by the session: the row with that key, in that table. }
   TOrmTracked = class
   public
@@ -230,11 +257,20 @@ type
     function Adopt(Source: TOrmPlan; Row: TObject): TObject;
     procedure BindValue(const Param: string; Kind: TOrmKind; const Value: TOrmValue; const What: string);
     function ColumnFor(const PropertyName, What: string): TOrmColumn;
-    function Condition(Column: TOrmColumn; Compare: TOrmCompare; Kind: TOrmKind; const Value: TOrmValue;
+    { The query for an example and an order: it joins if one of the names goes through a link. }
+    function QueryFor(Example: TOrmExample; const FirstProperty: string): TOrmQuery;
+    { Where PropertyName is: a property of the class, or 'Link.Property' through a linked object
+      (one link only), whose table the query then joins. }
+    function TargetFor(Query: TOrmQuery; const PropertyName, What: string): TOrmTarget;
+    function MainTarget(Query: TOrmQuery; Column: TOrmColumn): TOrmTarget;
+    { ' from table', with the joins of the query. }
+    function FromOf(Query: TOrmQuery): string;
+    function Condition(Target: TOrmTarget; Compare: TOrmCompare; Kind: TOrmKind; const Value: TOrmValue;
       IgnoreCase: Boolean; Bound: TList<TOrmBound>): string;
-    function WhereOf(Example: TOrmExample; Bound: TList<TOrmBound>): string;
-    function OrderOf(Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean): string;
-    procedure Search(Example: TOrmExample; const Order: string; Offset, Limit: Int64; Into: TList<TObject>; Followed: Boolean);
+    function WhereOf(Query: TOrmQuery; Example: TOrmExample; Bound: TList<TOrmBound>): string;
+    function OrderOf(Query: TOrmQuery; Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean): string;
+    procedure Search(Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean; Offset, Limit: Int64;
+      Into: TList<TObject>; Followed: Boolean);
     procedure Bind(const Param: string; Entity: TObject; Column: TOrmColumn);
     procedure Fill(Target: TObject);
     procedure FillWith(Source: TOrmPlan; Target: TObject);
@@ -728,27 +764,128 @@ end;
   like: the % and _ signs inside the searched text would remain wildcards, and the escape clause
   does not accept a parameter everywhere. Each database has its own function that tells where a
   text is inside another. }
-function TOrmDao.Condition(Column: TOrmColumn; Compare: TOrmCompare; Kind: TOrmKind; const Value: TOrmValue;
+constructor TOrmQuery.Create;
+begin
+  Joined := False;
+  Joins := TList<TOrmJoin>.Create();
+end;
+
+function TOrmQuery.MainPrefix: string;
+begin
+  if Joined then
+    Result := 't0.'
+  else
+    Result := '';
+end;
+
+function TOrmDao.QueryFor(Example: TOrmExample; const FirstProperty: string): TOrmQuery;
+var
+  Index: Int;
+  Wanted: TOrmExample;
+begin
+  Result := TOrmQuery.Create();
+  Result.Joined := Pos('.', FirstProperty) >= 0;
+  Wanted := Example;
+  if Wanted <> nil then
+    for Index := 0 to Wanted.Criteria().Count - 1 do
+      if Pos('.', Wanted.Criteria()[Index].PropertyName) >= 0 then
+        Result.Joined := True;
+  if (Wanted = nil) or (Wanted.Orders().Count = 0) then
+  begin
+    Wanted := TOrmExample.Create(nil);
+    DefaultOrder(Wanted);
+  end;
+  for Index := 0 to Wanted.Orders().Count - 1 do
+    if Pos('.', Wanted.Orders()[Index].PropertyName) >= 0 then
+      Result.Joined := True;
+end;
+
+function TOrmDao.MainTarget(Query: TOrmQuery; Column: TOrmColumn): TOrmTarget;
+begin
+  Result := TOrmTarget.Create();
+  Result.Column := Column;
+  Result.SqlName := Query.MainPrefix() + Column.Column;
+  Result.TypeName := Plan().TypeName;
+end;
+
+function TOrmDao.TargetFor(Query: TOrmQuery; const PropertyName, What: string): TOrmTarget;
+var
+  Dot, Index: Int;
+  LinkName, Rest: string;
+  Link: TOrmLink;
+  Join: TOrmJoin;
+  RelatedClass: TOrmClass;
+begin
+  Dot := Pos('.', PropertyName);
+  if Dot < 0 then
+    Exit(MainTarget(Query, ColumnFor(PropertyName, What)));
+  LinkName := Copy(PropertyName, 0, Dot);
+  Rest := Copy(PropertyName, Dot + 1, Length(PropertyName) - Dot - 1);
+  if Pos('.', Rest) >= 0 then
+    raise OrmFault('path-too-deep', [Title(), What, PropertyName]);
+  Link := Plan().LinkOf(LinkName);
+  if Link = nil then
+    raise OrmFault('path-no-link', [Title(), What, PropertyName, Plan().TypeName, LinkName]);
+  if Link.IsList then
+    raise OrmFault('path-through-list', [Title(), What, PropertyName, LinkName]);
+  Join := nil;
+  for Index := 0 to Query.Joins.Count - 1 do
+    if Query.Joins[Index].Link = Link then
+      Join := Query.Joins[Index];
+  if Join = nil then
+  begin
+    Join := TOrmJoin.Create();
+    Join.Link := Link;
+    Join.Related := RelatedPlan(Plan(), Link, RelatedClass);
+    Join.Alias := 't' + IntToStr(Query.Joins.Count + 1);
+    Query.Joins.Add(Join);
+  end;
+  Result := TOrmTarget.Create();
+  Result.Column := Join.Related.ColumnOf(Rest);
+  if Result.Column = nil then
+    raise OrmFault('no-column-for', [Title(), What, Join.Related.TypeName, Rest]);
+  Result.SqlName := Join.Alias + '.' + Result.Column.Column;
+  Result.TypeName := Join.Related.TypeName;
+end;
+
+function TOrmDao.FromOf(Query: TOrmQuery): string;
+var
+  Index: Int;
+  Join: TOrmJoin;
+begin
+  Result := ' from ' + Plan().Table;
+  if not Query.Joined then
+    Exit;
+  Result := Result + ' t0';
+  for Index := 0 to Query.Joins.Count - 1 do
+  begin
+    Join := Query.Joins[Index];
+    Result := Result + ' left join ' + Join.Related.Table + ' ' + Join.Alias + ' on ' + Join.Alias + '.' + Join.Related.Key.Column
+      + ' = t0.' + ColumnFor(Join.Link.By, Join.Link.Nested.Name).Column;
+  end;
+end;
+
+function TOrmDao.Condition(Target: TOrmTarget; Compare: TOrmCompare; Kind: TOrmKind; const Value: TOrmValue;
   IgnoreCase: Boolean; Bound: TList<TOrmBound>): string;
 var
   Item: TOrmBound;
   Left, Right, Found: string;
 begin
   if Compare = ocIsNull then
-    Exit(Column.Column + ' is null');
+    Exit(Target.SqlName + ' is null');
   if Compare = ocIsNotNull then
-    Exit(Column.Column + ' is not null');
-  if Kind <> Column.Prop.Kind then
-    raise OrmFault('criterion-type', [Title(), Column.Prop.Name, Plan().TypeName]);
+    Exit(Target.SqlName + ' is not null');
+  if Kind <> Target.Column.Prop.Kind then
+    raise OrmFault('criterion-type', [Title(), Target.Column.Prop.Name, Target.TypeName]);
   if ((Compare = ocContains) or (Compare = ocStartsWith)) and (Kind <> okText) then
-    raise OrmFault('text-only-compare', [Title(), Column.Prop.Name, Plan().TypeName]);
+    raise OrmFault('text-only-compare', [Title(), Target.Column.Prop.Name, Target.TypeName]);
   Item := TOrmBound.Create();
   Item.Param := 'w' + IntToStr(Bound.Count);
-  Item.What := Plan().TypeName + '.' + Column.Prop.Name;
+  Item.What := Target.TypeName + '.' + Target.Column.Prop.Name;
   Item.Kind := Kind;
   Item.Value := Value;
   Bound.Add(Item);
-  Left := Column.Column;
+  Left := Target.SqlName;
   Right := ':' + Item.Param;
   if IgnoreCase and (Kind = okText) then
   begin
@@ -779,7 +916,7 @@ begin
 end;
 
 { ' where …' or ''. }
-function TOrmDao.WhereOf(Example: TOrmExample; Bound: TList<TOrmBound>): string;
+function TOrmDao.WhereOf(Query: TOrmQuery; Example: TOrmExample; Bound: TList<TOrmBound>): string;
 var
   Index: Int;
   Column: TOrmColumn;
@@ -797,10 +934,10 @@ begin
   begin
     NeedSameClass(Example.Sample(), 'FindFiltered');
     for Index := 0 to Example.Criteria().Count - 1 do
-      ColumnFor(Example.Criteria()[Index].PropertyName, OrmFaultText('word-criterion', ['']));
+      TargetFor(Query, Example.Criteria()[Index].PropertyName, OrmFaultText('word-criterion', ['']));
     if KeyOf(Example.Sample()) <> 0 then
       { an example with the key searches for that row: the rest of the example does not count }
-      Parts.Add(Condition(Plan().Key, ocEqual, okInteger, OrmInteger(KeyOf(Example.Sample())), False, Bound))
+      Parts.Add(Condition(MainTarget(Query, Plan().Key), ocEqual, okInteger, OrmInteger(KeyOf(Example.Sample())), False, Bound))
     else
       for Index := 0 to Plan().Columns.Count - 1 do
       begin
@@ -826,13 +963,13 @@ begin
           Counts := False;
         end;
         if Counts then
-          Parts.Add(Condition(Column, Compare, Column.Prop.Kind, Value, Example.IsIgnoreCase(), Bound));
+          Parts.Add(Condition(MainTarget(Query, Column), Compare, Column.Prop.Kind, Value, Example.IsIgnoreCase(), Bound));
       end;
   end;
   for Index := 0 to Example.Criteria().Count - 1 do
   begin
     Criterion := Example.Criteria()[Index];
-    Parts.Add(Condition(ColumnFor(Criterion.PropertyName, OrmFaultText('word-criterion', [''])), Criterion.Compare, Criterion.Kind, Criterion.Value,
+    Parts.Add(Condition(TargetFor(Query, Criterion.PropertyName, OrmFaultText('word-criterion', [''])), Criterion.Compare, Criterion.Kind, Criterion.Value,
       Example.IsIgnoreCase(), Bound));
   end;
   for Index := 0 to Parts.Count - 1 do
@@ -844,21 +981,20 @@ end;
 
 { ' order by …': first the column asked for from outside (a table), then the order of the example
   or that of the DAO, the key last. }
-function TOrmDao.OrderOf(Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean): string;
+function TOrmDao.OrderOf(Query: TOrmQuery; Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean): string;
 var
   Index: Int;
   Wanted: TOrmExample;
-  Column: TOrmColumn;
   Seen: TList<String>;
 
-  procedure Append(Found: TOrmColumn; Descending: Boolean);
+  procedure Append(Found: TOrmTarget; Descending: Boolean);
   begin
-    if Seen.IndexOf(Found.Column) >= 0 then
+    if Seen.IndexOf(Found.SqlName) >= 0 then
       Exit;
-    Seen.Add(Found.Column);
+    Seen.Add(Found.SqlName);
     if Result <> '' then
       Result := Result + ', ';
-    Result := Result + Found.Column;
+    Result := Result + Found.SqlName;
     if Descending then
       Result := Result + ' desc';
   end;
@@ -867,7 +1003,7 @@ begin
   Result := '';
   Seen := TList<String>.Create();
   if FirstProperty <> '' then
-    Append(ColumnFor(FirstProperty, 'ordinamento'), FirstDescending);
+    Append(TargetFor(Query, FirstProperty, OrmFaultText('word-order', [''])), FirstDescending);
   Wanted := Example;
   if (Wanted = nil) or (Wanted.Orders().Count = 0) then
   begin
@@ -875,20 +1011,18 @@ begin
     DefaultOrder(Wanted);
   end;
   for Index := 0 to Wanted.Orders().Count - 1 do
-  begin
-    Column := ColumnFor(Wanted.Orders()[Index].PropertyName, 'ordinamento');
-    Append(Column, Wanted.Orders()[Index].Descending);
-  end;
-  Append(Plan().Key, False);
+    Append(TargetFor(Query, Wanted.Orders()[Index].PropertyName, OrmFaultText('word-order', [''])), Wanted.Orders()[Index].Descending);
+  Append(MainTarget(Query, Plan().Key), False);
   Result := ' order by ' + Result;
 end;
 
-{ Limit < 0: no limit. }
-procedure TOrmDao.Search(Example: TOrmExample; const Order: string; Offset, Limit: Int64; Into: TList<TObject>; Followed: Boolean);
+procedure TOrmDao.Search(Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean; Offset, Limit: Int64;
+  Into: TList<TObject>; Followed: Boolean);
 var
   Bound: TList<TOrmBound>;
   Index: Int;
-  Sql: string;
+  Sql, Selected, Conditions, Order: string;
+  Query: TOrmQuery;
   Entity: TObject;
   Waiting: TOrmTracked;
 begin
@@ -897,7 +1031,22 @@ begin
   if Followed and Db().InTransaction(Plan().Database) then
     Entities().Flush(Db(), Plan().Database);
   Bound := TList<TOrmBound>.Create();
-  Sql := 'select ' + Plan().ColumnList() + ' from ' + Plan().Table + WhereOf(Example, Bound) + Order;
+  Query := QueryFor(Example, FirstProperty);
+  { conditions and order first: they say which tables are joined }
+  Conditions := WhereOf(Query, Example, Bound);
+  Order := OrderOf(Query, Example, FirstProperty, FirstDescending);
+  Selected := Plan().ColumnList();
+  if Query.Joined then
+  begin
+    Selected := '';
+    for Index := 0 to Plan().Columns.Count - 1 do
+    begin
+      if Index > 0 then
+        Selected := Selected + ', ';
+      Selected := Selected + 't0.' + Plan().Columns[Index].Column;
+    end;
+  end;
+  Sql := 'select ' + Selected + FromOf(Query) + Conditions + Order;
   if Limit >= 0 then
     Sql := Sql + ' limit :row_limit offset :row_offset';
   try
@@ -938,14 +1087,14 @@ end;
 
 procedure TOrmDao.FindFiltered(Example: TOrmExample; Into: TList<TObject>);
 begin
-  Search(Example, OrderOf(Example, '', False), 0, -1, Into, False);
+  Search(Example, '', False, 0, -1, Into, False);
 end;
 
 procedure TOrmDao.FindSome(Example: TOrmExample; Offset, Limit: Int64; Into: TList<TObject>);
 begin
   if (Offset < 0) or (Limit < 0) then
     raise OrmFault('negative-range', [Title()]);
-  Search(Example, OrderOf(Example, '', False), Offset, Limit, Into, False);
+  Search(Example, '', False, Offset, Limit, Into, False);
 end;
 
 function TOrmDao.FindFirst(Example: TOrmExample; Target: TObject): Boolean;
@@ -955,7 +1104,7 @@ var
 begin
   NeedSameClass(Target, 'FindFirst');
   Found := TList<TObject>.Create();
-  Search(Example, OrderOf(Example, '', False), 0, 1, Found, False);
+  Search(Example, '', False, 0, 1, Found, False);
   Result := Found.Count > 0;
   if Result then
     for Index := 0 to Plan().Columns.Count - 1 do
@@ -966,11 +1115,20 @@ function TOrmDao.CountFiltered(Example: TOrmExample): Int64;
 var
   Bound: TList<TOrmBound>;
   Index: Int;
+  Query: TOrmQuery;
+  Conditions: string;
 begin
   Result := 0;
   Bound := TList<TOrmBound>.Create();
+  { the order does not count here: only the criteria can ask for a join }
+  Query := TOrmQuery.Create();
+  if Example <> nil then
+    for Index := 0 to Example.Criteria().Count - 1 do
+      if Pos('.', Example.Criteria()[Index].PropertyName) >= 0 then
+        Query.Joined := True;
+  Conditions := WhereOf(Query, Example, Bound);
   try
-    Db().Prepare(Plan().Database, 'select count(*) as row_count from ' + Plan().Table + WhereOf(Example, Bound));
+    Db().Prepare(Plan().Database, 'select count(*) as row_count' + FromOf(Query) + Conditions);
     for Index := 0 to Bound.Count - 1 do
       BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
     Result := Db().FieldInt('row_count');
@@ -986,7 +1144,7 @@ end;
 procedure TOrmDao.FindSorted(Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean; Offset, Limit: Int64;
   Into: TList<TObject>);
 begin
-  Search(Example, OrderOf(Example, FirstProperty, FirstDescending), Offset, Limit, Into, False);
+  Search(Example, FirstProperty, FirstDescending, Offset, Limit, Into, False);
 end;
 
 { ---------- TOrmExample ---------- }
@@ -1790,7 +1948,7 @@ end;
 
 procedure TOrmDao.Query(Example: TOrmExample; Into: TList<TObject>);
 begin
-  Search(Example, OrderOf(Example, '', False), 0, -1, Into, True);
+  Search(Example, '', False, 0, -1, Into, True);
 end;
 
 procedure TOrmDao.QuerySome(Example: TOrmExample; Offset, Limit: Int64; Into: TList<TObject>);
@@ -1799,7 +1957,7 @@ begin
     Limit := 0;
   if Offset < 0 then
     Offset := 0;
-  Search(Example, OrderOf(Example, '', False), Offset, Limit, Into, True);
+  Search(Example, '', False, Offset, Limit, Into, True);
 end;
 
 function TOrmDao.QueryFirst(Example: TOrmExample): TObject;
@@ -1808,7 +1966,7 @@ var
 begin
   Result := nil;
   Found := TList<TObject>.Create();
-  Search(Example, OrderOf(Example, '', False), 0, 1, Found, True);
+  Search(Example, '', False, 0, 1, Found, True);
   if Found.Count > 0 then
     Result := Found[0];
 end;

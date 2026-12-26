@@ -24,7 +24,7 @@ so that the code reads familiar.
 | `hbm.xml` / annotations | a `TOrmMapping`: `Table`, `Key`, `Column`, `Skip`, `EmptyIsNull`, `OnlyListed`; given by the class, or by the program at start-up (`OrmDeclareMapping`) |
 | `many-to-one`, `one-to-many` | `Mapping.Reference('Author', 'AuthorId')`, `Mapping.Children('Books', 'AuthorId', 'Title')` |
 | `cascade`, `orphanRemoval` | `Mapping.Cascade('Books', 'save' or 'all')`, `Mapping.DeleteOrphans('Books')` |
-| `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`… |
+| `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`…; `'Author.Name'` goes through a `Reference` (one link, a left join: Hibernate's alias on an association) |
 | `FlushMode.AUTO` | inside a transaction a query for managed objects flushes first |
 | transaction commit flushes | `Database.Transact('main', @Work)`: flush, commit; an exception rolls back and clears the session |
 | reflection, proxies, bytecode enhancement | none: Blaise has no reflection. Each class has a **descriptor** (`TOrmClass`) that lists its properties and reads and writes them |
@@ -72,6 +72,8 @@ A unit of work (one web request, one job):
 
     Found := TList<TObject>.Create();
     Authors.FindFiltered(TOrmExample.Create(nil).WhereText('Name', ocStartsWith, 'Cal').OrderBy('Name'), Found);
+    { a criterion or an order can go through a linked object: the table is joined (left join) }
+    Books.FindFiltered(TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Calvino').OrderBy('Author.Name').OrderBy('Title'), Found);
 
 Writes happen when you ask (`Flush`) and at the end of `Transact`, never by themselves when the
 unit of work ends.
@@ -132,7 +134,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (14 tests)
+    ./build.sh            # compiles and runs the tests: OK (15 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

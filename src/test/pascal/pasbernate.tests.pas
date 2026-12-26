@@ -106,6 +106,8 @@ type
     procedure Crud;
     procedure ByExample;
     procedure Links;
+    procedure AcrossLinks;
+    function BookFault(Example: TOrmExample): string;
     procedure Session;
     procedure Cascade;
     procedure OnServer(const Address: string);
@@ -122,6 +124,7 @@ type
     procedure CrudOnSqlite;
     procedure ByExampleOnSqlite;
     procedure LinksOnSqlite;
+    procedure AcrossLinksOnSqlite;
     procedure SessionOnSqlite;
     procedure CascadeOnSqlite;
     procedure OnPostgres;
@@ -693,6 +696,85 @@ begin
   AssertEquals(0, TAuthor(Found[2]).Books.Count);
 end;
 
+function TPasbernateTests.BookFault(Example: TOrmExample): string;
+begin
+  Result := '';
+  try
+    FBooks.FindFiltered(Example, TList<TObject>.Create());
+  except
+    on E: EOrmMapping do
+      Result := E.Fault + ': ' + E.Message;
+  end;
+end;
+
+{ Criteria and order through a linked object: 'Author.Name' joins the table of the authors. }
+procedure TPasbernateTests.AcrossLinks;
+var
+  Found: TList<TObject>;
+  Message: string;
+begin
+  SeedAuthors();
+  FBooks.Save(Book('Marcovaldo', 1, 150));
+  FBooks.Save(Book('Il barone rampante', 1, 280));
+  FBooks.Save(Book('La Storia', 2, 660));
+  FBooks.Save(Book('Anonymous', 0, 10));
+  Found := TList<TObject>.Create();
+  FBooks.FindFiltered(TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Calvino').OrderBy('Title'), Found);
+  AssertEquals('Il barone rampante, Marcovaldo', Names(Found));
+  { the objects found are whole books, as without the join }
+  AssertEquals(280, Int(TBook(Found[0]).Pages));
+  AssertEquals(1, Int(TBook(Found[0]).AuthorId));
+  AssertTrue(TBook(Found[0]).Author = nil);
+  { a criterion of the book and one of the author together }
+  Found := TList<TObject>.Create();
+  FBooks.FindFiltered(TOrmExample.Create(nil).WhereInteger('Pages', ocGreater, 200).WhereFloat('Author.Rating', ocLess, 4.6), Found);
+  AssertEquals('Il barone rampante', Names(Found));
+  { the options of the example hold for the linked column too }
+  Found := TList<TObject>.Create();
+  FBooks.FindFiltered(TOrmExample.Create(nil).IgnoreCase().WhereText('Author.Name', ocStartsWith, 'cal'), Found);
+  AssertEquals('Marcovaldo, Il barone rampante', Names(Found));
+  { a left join: the book with no author is there, and can be asked for }
+  Found := TList<TObject>.Create();
+  FBooks.FindFiltered(TOrmExample.Create(nil).WhereNull('Author.Name'), Found);
+  AssertEquals('Anonymous', Names(Found));
+  AssertEquals(3, Int(FBooks.CountFiltered(TOrmExample.Create(nil).WhereNotNull('Author.Name'))));
+  AssertEquals(1, Int(FBooks.CountFiltered(TOrmExample.Create(nil).WhereFloat('Author.Rating', ocGreater, 4.6))));
+  { the order through the link, then a column of the book; two names, one join }
+  Found := TList<TObject>.Create();
+  FBooks.FindFiltered(TOrmExample.Create(nil).WhereNotNull('Author.Born').OrderByDescending('Author.Name').OrderBy('Title'), Found);
+  AssertEquals('La Storia, Il barone rampante, Marcovaldo', Names(Found));
+  { only the order asks for the join; a page, and the order given from outside (a table) }
+  Found := TList<TObject>.Create();
+  FBooks.FindSorted(TOrmExample.Create(nil).WhereInteger('AuthorId', ocGreater, 0), 'Author.Name', True, 0, 2, Found);
+  AssertEquals('La Storia, Marcovaldo', Names(Found));
+  Found := TList<TObject>.Create();
+  FBooks.FindSome(TOrmExample.Create(nil).WhereInteger('AuthorId', ocGreater, 0).OrderBy('Author.Rating').OrderByDescending('Pages'), 1, 2, Found);
+  AssertEquals('Marcovaldo, La Storia', Names(Found));
+  { managed objects too }
+  Found := TList<TObject>.Create();
+  FBooks.Query(TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Morante'), Found);
+  AssertEquals('La Storia', Names(Found));
+  AssertTrue(FBooks.Find(3) = Found[0]);
+  { what is refused }
+  AssertEquals('path-too-deep: TBookDao: criterion: «Author.Books.Title» goes through more than one link: only one is followed',
+    BookFault(TOrmExample.Create(nil).WhereText('Author.Books.Title', ocEqual, 'x')));
+  AssertEquals('path-no-link: TBookDao: criterion: «Writer.Name»: the class TBook has no linked object «Writer» (declare it with Reference)',
+    BookFault(TOrmExample.Create(nil).WhereText('Writer.Name', ocEqual, 'x')));
+  AssertEquals('no-column-for: TBookDao: order: the class TAuthor has no column for the property «Surname»',
+    BookFault(TOrmExample.Create(nil).OrderBy('Author.Surname')));
+  AssertEquals('criterion-type: TBookDao: the criterion on the property «Rating» of TAuthor has a value of another type',
+    BookFault(TOrmExample.Create(nil).WhereText('Author.Rating', ocEqual, 'x')));
+  Message := '';
+  try
+    FAuthors.FindFiltered(TOrmExample.Create(nil).WhereText('Books.Title', ocEqual, 'x'), TList<TObject>.Create());
+  except
+    on E: EOrmMapping do
+      Message := E.Fault + ': ' + E.Message;
+  end;
+  AssertEquals('path-through-list: TAuthorDao: criterion: «Books.Title» goes through the list «Books»: only a linked object (Reference) can be crossed',
+    Message);
+end;
+
 procedure TPasbernateTests.RenameWork;
 begin
   FWorkAuthor.Name := 'Italo Calvino';
@@ -830,6 +912,8 @@ begin
   Open(Address);
   Links();
   Open(Address);
+  AcrossLinks();
+  Open(Address);
   Session();
   Open(Address);
   Cascade();
@@ -853,6 +937,12 @@ procedure TPasbernateTests.LinksOnSqlite;
 begin
   Open(FFolder + '/links.sqlite');
   Links();
+end;
+
+procedure TPasbernateTests.AcrossLinksOnSqlite;
+begin
+  Open(FFolder + '/across.sqlite');
+  AcrossLinks();
 end;
 
 procedure TPasbernateTests.SessionOnSqlite;

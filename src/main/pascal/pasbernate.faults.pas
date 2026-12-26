@@ -151,6 +151,9 @@ initialization
   GEnglish.Add('no-connection', 'there is no database connection named «%1»');
   GEnglish.Add('no-statement', 'no statement has been prepared');
   GEnglish.Add('to-remove', 'to remove');
+  GEnglish.Add('path-too-deep', '%1: %2: «%3» goes through more than one link: only one is followed');
+  GEnglish.Add('path-no-link', '%1: %2: «%3»: the class %4 has no linked object «%5» (declare it with Reference)');
+  GEnglish.Add('path-through-list', '%1: %2: «%3» goes through the list «%4»: only a linked object (Reference) can be crossed');
   GEnglish.Add('word-criterion', 'criterion');
   GEnglish.Add('word-order', 'order');
 
