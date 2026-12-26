@@ -713,6 +713,8 @@ var
   Found: TList<TObject>;
   Message: string;
   Written: TBook;
+  Counts: TList<TOrmCount>;
+  Index: Int;
 begin
   SeedAuthors();
   FBooks.Save(Book('Marcovaldo', 1, 150));
@@ -783,6 +785,61 @@ begin
   AssertEquals(2, Found.Count);
   AssertTrue(TBook(Found[0]).Author = TBook(Found[1]).Author);
   AssertTrue(FAuthors.Find(1) = TBook(Found[0]).Author);
+  { "or": a group of alternatives is one condition among the others }
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FBooks.FindFiltered(TOrmExample.Create(nil).WhereInteger('Pages', ocGreater, 100)
+    .AnyOf(TOrmExample.Create(nil).WhereText('Title', ocStartsWith, 'Marco').WhereText('Author.Name', ocEqual, 'Morante')).OrderBy('Title'), Found);
+  AssertEquals('La Storia, Marcovaldo', Names(Found));
+  { two groups; the case of a group; an empty group adds nothing }
+  Found := TList<TObject>.Create();
+  FBooks.FindFiltered(TOrmExample.Create(nil)
+    .AnyOf(TOrmExample.Create(nil).IgnoreCase().WhereText('Title', ocContains, 'STORIA').WhereText('Title', ocContains, 'BARONE'))
+    .AnyOf(TOrmExample.Create(nil).WhereInteger('Pages', ocLess, 300).WhereNull('Author.Name'))
+    .AnyOf(TOrmExample.Create(nil)), Found);
+  AssertEquals('Il barone rampante', Names(Found));
+  AssertEquals(3, Int(FBooks.CountFiltered(TOrmExample.Create(nil)
+    .AnyOf(TOrmExample.Create(nil).WhereInteger('Pages', ocLess, 100).WhereText('Author.Name', ocEqual, 'Calvino')))));
+  AssertEquals('group-only-criteria: TBookDao: a group of alternatives (AnyOf) carries criteria only: no sample, order, Fetch or group inside',
+    BookFault(TOrmExample.Create(nil).AnyOf(TOrmExample.Create(nil).OrderBy('Title'))));
+  { projections: how many books for each author, the books with no author first }
+  Counts := TList<TOrmCount>.Create();
+  FBooks.CountBy(nil, 'Author.Name', Counts);
+  Message := '';
+  for Index := 0 to Counts.Count - 1 do
+    if Counts[Index].IsNull then
+      Message := Message + '(none)=' + IntToStr(Counts[Index].Count) + ';'
+    else
+      Message := Message + Counts[Index].Text() + '=' + IntToStr(Counts[Index].Count) + ';';
+  AssertEquals('(none)=1;Calvino=2;Morante=1;', Message);
+  Counts := TList<TOrmCount>.Create();
+  FBooks.CountBy(TOrmExample.Create(nil).WhereInteger('Pages', ocGreater, 100), 'AuthorId', Counts);
+  AssertEquals(2, Counts.Count);
+  AssertEquals('1=2', Counts[0].Text() + '=' + IntToStr(Counts[0].Count));
+  AssertEquals('2=1', Counts[1].Text() + '=' + IntToStr(Counts[1].Count));
+  { sums: all, some, none }
+  AssertEquals(1100, Int(FBooks.SumOf(nil, 'Pages')));
+  AssertEquals(430, Int(FBooks.SumOf(TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Calvino'), 'Pages')));
+  AssertEquals(0, Int(FBooks.SumOf(TOrmExample.Create(nil).WhereInteger('Pages', ocGreater, 9000), 'Pages')));
+  AssertTrue(Abs(FAuthors.SumFloatOf(TOrmExample.Create(nil).WhereNotNull('Born'), 'Rating') - 13.4) < 0.0001);
+  AssertTrue(Abs(FBooks.SumFloatOf(nil, 'Author.Rating') - 13.8) < 0.0001);
+  AssertTrue(Abs(FBooks.SumFloatOf(nil, 'Pages') - 1100) < 0.0001);
+  Message := '';
+  try
+    FBooks.SumOf(nil, 'Title');
+  except
+    on E: EOrmMapping do
+      Message := E.Fault + ': ' + E.Message;
+  end;
+  AssertEquals('sum-not-number: TBookDao.SumOf: the property «Title» of TBook is not a number of the kind asked for', Message);
+  Message := '';
+  try
+    FAuthors.SumOf(nil, 'Rating');
+  except
+    on E: EOrmMapping do
+      Message := E.Fault;
+  end;
+  AssertEquals('sum-not-number', Message);
   { a list is not fetched this way }
   Message := '';
   try

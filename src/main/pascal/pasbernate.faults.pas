@@ -154,6 +154,9 @@ initialization
   GEnglish.Add('path-too-deep', '%1: %2: «%3» goes through more than one link: only one is followed');
   GEnglish.Add('path-no-link', '%1: %2: «%3»: the class %4 has no linked object «%5» (declare it with Reference)');
   GEnglish.Add('path-through-list', '%1: %2: «%3» goes through the list «%4»: only a linked object (Reference) can be crossed');
+  GEnglish.Add('group-only-criteria', '%1: a group of alternatives (AnyOf) carries criteria only: no sample, order, Fetch or group inside');
+  GEnglish.Add('sum-not-number', '%1.%2: the property «%3» of %4 is not a number of the kind asked for');
+  GEnglish.Add('word-group', 'grouping');
   GEnglish.Add('word-criterion', 'criterion');
   GEnglish.Add('word-order', 'order');
 

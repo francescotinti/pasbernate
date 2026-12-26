@@ -117,6 +117,7 @@ type
     FCriteria: TList<TOrmCriterion>;
     FOrders: TList<TOrmOrder>;
     FFetches: TList<String>;
+    FGroups: TList<TOrmExample>;
     function Add(const PropertyName: string; Compare: TOrmCompare; Kind: TOrmKind; const Value: TOrmValue): TOrmExample;
   public
     { Sample may be nil: only the added criteria apply. }
@@ -145,6 +146,13 @@ type
       table is joined and the property is filled. Hibernate's join fetch. }
     function Fetch(const LinkName: string): TOrmExample;
     function Fetches: TList<String>;
+    { A group of alternatives: at least one of the criteria of Alternatives must hold ("or"); the
+      group as a whole is one more condition, in "and" with the rest. Alternatives carries criteria
+      only (and IgnoreCase, for its own texts); with no criteria it adds no condition. }
+    function AnyOf(Alternatives: TOrmExample): TOrmExample;
+    function Groups: TList<TOrmExample>;
+    { True if a criterion, here or in a group, goes through a link. }
+    function NamesLinks: Boolean;
     function Sample: TObject;
     function IsContains: Boolean;
     function IsStartsWith: Boolean;
@@ -152,6 +160,19 @@ type
     function IsExcluded(const PropertyName: string): Boolean;
     function Criteria: TList<TOrmCriterion>;
     function Orders: TList<TOrmOrder>;
+  end;
+
+  { One row of CountBy: a value of the property (IsNull: the rows where it has none) and how many
+    rows have it. }
+  TOrmCount = class
+  public
+    IsNull: Boolean;
+    Kind: TOrmKind;
+    Value: TOrmValue;
+    Count: Int64;
+    { The value as a text: a number in digits, a date as 2026-12-26, true and false as 1 and 0;
+      '' when IsNull. }
+    function Text: string;
   end;
 
   { A value to bind to a parameter of the composed statement. }
@@ -273,6 +294,8 @@ type
     function MainTarget(Query: TOrmQuery; Column: TOrmColumn): TOrmTarget;
     { The join of the query for a link: the one already there, or a new one. }
     function JoinFor(Query: TOrmQuery; Link: TOrmLink): TOrmJoin;
+    { The one value of «select Expression(column) as row_value» over the rows of the example. }
+    function Aggregate(Example: TOrmExample; const PropertyName, Operation, What: string; Kind: TOrmKind; out Value: TOrmValue): Boolean;
     { The linked object of a fetched join, read from the current row: nil if the row has none. }
     function Fetched(Join: TOrmJoin; Followed: Boolean): TObject;
     { ' from table', with the joins of the query. }
@@ -342,6 +365,14 @@ type
     { The first one, into Target. False, and Target stays as it is, if there is none. }
     function FindFirst(Example: TOrmExample; Target: TObject): Boolean;
     function CountFiltered(Example: TOrmExample): Int64;
+    { Projections: what the rows of an example add up to, without reading them.
+      CountBy: how many rows for each value of a property (or of 'Link.Property'), the rows
+      without a value first, then in the order of the value.
+      SumOf: the sum of an integer property; SumFloatOf: of a number, integer or not. Zero when
+      no row is found. }
+    procedure CountBy(Example: TOrmExample; const PropertyName: string; Into: TList<TOrmCount>);
+    function SumOf(Example: TOrmExample; const PropertyName: string): Int64;
+    function SumFloatOf(Example: TOrmExample; const PropertyName: string): Float64;
     { Like FindSome, but before any other order comes the property FirstProperty ('' if none):
       it is the order chosen by whoever is looking at a paged table. }
     procedure FindSorted(Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean; Offset, Limit: Int64;
@@ -800,10 +831,8 @@ begin
   Wanted := Example;
   if (Wanted <> nil) and (Wanted.Fetches().Count > 0) then
     Result.Joined := True;
-  if Wanted <> nil then
-    for Index := 0 to Wanted.Criteria().Count - 1 do
-      if Pos('.', Wanted.Criteria()[Index].PropertyName) >= 0 then
-        Result.Joined := True;
+  if (Wanted <> nil) and Wanted.NamesLinks() then
+    Result.Joined := True;
   if (Wanted = nil) or (Wanted.Orders().Count = 0) then
   begin
     Wanted := TOrmExample.Create(nil);
@@ -963,6 +992,9 @@ var
   Compare: TOrmCompare;
   Parts: TList<String>;
   Criterion: TOrmCriterion;
+  Group: TOrmExample;
+  Alternatives: string;
+  Inner: Int;
 begin
   Result := '';
   if Example = nil then
@@ -1009,6 +1041,23 @@ begin
     Criterion := Example.Criteria()[Index];
     Parts.Add(Condition(TargetFor(Query, Criterion.PropertyName, OrmFaultText('word-criterion', [''])), Criterion.Compare, Criterion.Kind, Criterion.Value,
       Example.IsIgnoreCase(), Bound));
+  end;
+  for Index := 0 to Example.Groups().Count - 1 do
+  begin
+    Group := Example.Groups()[Index];
+    if (Group.Sample() <> nil) or (Group.Orders().Count > 0) or (Group.Fetches().Count > 0) or (Group.Groups().Count > 0) then
+      raise OrmFault('group-only-criteria', [Title()]);
+    Alternatives := '';
+    for Inner := 0 to Group.Criteria().Count - 1 do
+    begin
+      Criterion := Group.Criteria()[Inner];
+      if Alternatives <> '' then
+        Alternatives := Alternatives + ' or ';
+      Alternatives := Alternatives + Condition(TargetFor(Query, Criterion.PropertyName, OrmFaultText('word-criterion', [''])),
+        Criterion.Compare, Criterion.Kind, Criterion.Value, Example.IsIgnoreCase() or Group.IsIgnoreCase(), Bound);
+    end;
+    if Alternatives <> '' then
+      Parts.Add('(' + Alternatives + ')');
   end;
   for Index := 0 to Parts.Count - 1 do
     if Index = 0 then
@@ -1196,10 +1245,7 @@ begin
   Bound := TList<TOrmBound>.Create();
   { the order does not count here: only the criteria can ask for a join }
   Query := TOrmQuery.Create();
-  if Example <> nil then
-    for Index := 0 to Example.Criteria().Count - 1 do
-      if Pos('.', Example.Criteria()[Index].PropertyName) >= 0 then
-        Query.Joined := True;
+  Query.Joined := (Example <> nil) and Example.NamesLinks();
   Conditions := WhereOf(Query, Example, Bound);
   try
     Db().Prepare(Plan().Database, 'select count(*) as row_count' + FromOf(Query) + Conditions);
@@ -1213,6 +1259,93 @@ begin
       raise;
     end;
   end;
+end;
+
+procedure TOrmDao.CountBy(Example: TOrmExample; const PropertyName: string; Into: TList<TOrmCount>);
+var
+  Bound: TList<TOrmBound>;
+  Index: Int;
+  Query: TOrmQuery;
+  Conditions: string;
+  Target: TOrmTarget;
+  Row: TOrmCount;
+begin
+  Bound := TList<TOrmBound>.Create();
+  Query := TOrmQuery.Create();
+  Query.Joined := ((Example <> nil) and Example.NamesLinks()) or (Pos('.', PropertyName) >= 0);
+  Conditions := WhereOf(Query, Example, Bound);
+  Target := TargetFor(Query, PropertyName, OrmFaultText('word-group', ['']));
+  try
+    { the rows without a value first, on every database }
+    Db().Prepare(Plan().Database, 'select ' + Target.SqlName + ' as group_value, count(*) as row_count' + FromOf(Query) + Conditions
+      + ' group by ' + Target.SqlName + ' order by case when ' + Target.SqlName + ' is null then 0 else 1 end, ' + Target.SqlName);
+    for Index := 0 to Bound.Count - 1 do
+      BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
+    while not Db().EOF() do
+    begin
+      Row := TOrmCount.Create();
+      Row.Kind := Target.Column.Prop.Kind;
+      Row.IsNull := not Db().Read('group_value', Row.Kind, Row.Value);
+      Row.Count := Db().FieldInt('row_count');
+      Into.Add(Row);
+      Db().Next();
+    end;
+  except
+    on E: Exception do
+    begin
+      Db().Translate(E);
+      raise;
+    end;
+  end;
+end;
+
+function TOrmDao.Aggregate(Example: TOrmExample; const PropertyName, Operation, What: string; Kind: TOrmKind; out Value: TOrmValue): Boolean;
+var
+  Bound: TList<TOrmBound>;
+  Index: Int;
+  Query: TOrmQuery;
+  Conditions: string;
+  Target: TOrmTarget;
+begin
+  Result := False;
+  Bound := TList<TOrmBound>.Create();
+  Query := TOrmQuery.Create();
+  Query.Joined := ((Example <> nil) and Example.NamesLinks()) or (Pos('.', PropertyName) >= 0);
+  Conditions := WhereOf(Query, Example, Bound);
+  Target := TargetFor(Query, PropertyName, What);
+  if (Target.Column.Prop.Kind <> okInteger) and ((Kind = okInteger) or (Target.Column.Prop.Kind <> okFloat)) then
+    raise OrmFault('sum-not-number', [Title(), What, Target.Column.Prop.Name, Target.TypeName]);
+  try
+    Db().Prepare(Plan().Database, 'select ' + Operation + '(' + Target.SqlName + ') as row_value' + FromOf(Query) + Conditions);
+    for Index := 0 to Bound.Count - 1 do
+      BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
+    if not Db().EOF() then
+      Result := Db().Read('row_value', Kind, Value);
+  except
+    on E: Exception do
+    begin
+      Db().Translate(E);
+      raise;
+    end;
+  end;
+end;
+
+function TOrmDao.SumOf(Example: TOrmExample; const PropertyName: string): Int64;
+var
+  Value: TOrmValue;
+begin
+  Result := 0;
+  if Aggregate(Example, PropertyName, 'sum', 'SumOf', okInteger, Value) then
+    Result := Value.IntValue;
+end;
+
+function TOrmDao.SumFloatOf(Example: TOrmExample; const PropertyName: string): Float64;
+var
+  Value: TOrmValue;
+begin
+  Result := 0;
+  if Aggregate(Example, PropertyName, 'sum', 'SumFloatOf', okFloat, Value) then
+    Result := Value.FloatValue;
 end;
 
 procedure TOrmDao.FindSorted(Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean; Offset, Limit: Int64;
@@ -1230,6 +1363,7 @@ begin
   FCriteria := TList<TOrmCriterion>.Create();
   FOrders := TList<TOrmOrder>.Create();
   FFetches := TList<String>.Create();
+  FGroups := TList<TOrmExample>.Create();
 end;
 
 function TOrmExample.Fetch(const LinkName: string): TOrmExample;
@@ -1241,6 +1375,46 @@ end;
 function TOrmExample.Fetches: TList<String>;
 begin
   Result := FFetches;
+end;
+
+function TOrmExample.AnyOf(Alternatives: TOrmExample): TOrmExample;
+begin
+  if Alternatives <> nil then
+    FGroups.Add(Alternatives);
+  Result := Self;
+end;
+
+function TOrmExample.Groups: TList<TOrmExample>;
+begin
+  Result := FGroups;
+end;
+
+function TOrmExample.NamesLinks: Boolean;
+var
+  Index: Int;
+begin
+  Result := False;
+  for Index := 0 to FCriteria.Count - 1 do
+    if Pos('.', FCriteria[Index].PropertyName) >= 0 then
+      Result := True;
+  for Index := 0 to FGroups.Count - 1 do
+    if FGroups[Index].NamesLinks() then
+      Result := True;
+end;
+
+function TOrmCount.Text: string;
+begin
+  Result := '';
+  if IsNull then
+    Exit;
+  case Kind of
+    okInteger, okBoolean: Result := IntToStr(Value.IntValue);
+    okFloat: Result := FloatToStr(Value.FloatValue);
+    okText: Result := Value.Text;
+    okDate: Result := Value.Date.ToString();
+    okTime: Result := Value.Time.ToString();
+    okDateTime: Result := Value.DateTime.ToString();
+  end;
 end;
 
 function TOrmExample.Contains: TOrmExample;

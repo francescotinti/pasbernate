@@ -24,6 +24,7 @@ so that the code reads familiar.
 | `hbm.xml` / annotations | a `TOrmMapping`: `Table`, `Key`, `Column`, `Skip`, `EmptyIsNull`, `OnlyListed`; given by the class, or by the program at start-up (`OrmDeclareMapping`) |
 | `many-to-one`, `one-to-many` | `Mapping.Reference('Author', 'AuthorId')`, `Mapping.Children('Books', 'AuthorId', 'Title')` |
 | `cascade`, `orphanRemoval` | `Mapping.Cascade('Books', 'save' or 'all')`, `Mapping.DeleteOrphans('Books')` |
+| `Disjunction`, `Projections` | `AnyOf(group)`; `CountBy`, `SumOf`, `SumFloatOf`, `CountFiltered` |
 | `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`…; `'Author.Name'` goes through a `Reference` (one link, a left join: Hibernate's alias on an association) |
 | `FlushMode.AUTO` | inside a transaction a query for managed objects flushes first |
 | transaction commit flushes | `Database.Transact('main', @Work)`: flush, commit; an exception rolls back and clears the session |
@@ -76,6 +77,12 @@ A unit of work (one web request, one job):
     Books.FindFiltered(TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Calvino').OrderBy('Author.Name').OrderBy('Title'), Found);
     { Fetch: each book comes with its author, read in the same statement (Hibernate's join fetch) }
     Books.FindFiltered(TOrmExample.Create(nil).Fetch('Author').OrderBy('Title'), Found);
+    { "or": a group of alternatives is one more condition (Hibernate's disjunction) }
+    Books.FindFiltered(TOrmExample.Create(nil).WhereInteger('Pages', ocGreater, 100)
+      .AnyOf(TOrmExample.Create(nil).WhereText('Title', ocContains, 'storia').WhereText('Author.Name', ocContains, 'storia')), Found);
+    { projections: counts for each value, sums, without reading the rows }
+    Books.CountBy(nil, 'Author.Name', Counts);        { TList<TOrmCount>: Text(), Count, IsNull }
+    Pages := Books.SumOf(nil, 'Pages');
 
 Writes happen when you ask (`Flush`) and at the end of `Transact`, never by themselves when the
 unit of work ends.
