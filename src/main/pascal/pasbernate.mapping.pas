@@ -51,8 +51,10 @@ type
     { A property and its column; without ColumnName the column has the name given by the rule
       (useful to list the property when OnlyListed applies). }
     { The property that counts the writes of the row: an integer. Every write of the row (Update,
-      Flush, Remove) asks that the row still has the number the object carries, and adds one; if
-      someone else wrote in the meantime the write fails as "stale". It is Hibernate's @Version. }
+      Flush, Remove) asks that the row still has the number that was read, and adds one; if
+      someone else wrote in the meantime the write fails as "stale". The number read is the one in
+      the object for a detached object, the one the session read for a managed one (a number
+      written by hand there is ignored). It is Hibernate's @Version. }
     procedure Version(const PropertyName: string);
     { '' if no version is declared. }
     function VersionName: string;

@@ -1060,23 +1060,34 @@ begin
   AssertEquals('TBook: the row with id = 2 was written by someone else after it was read (it had version 8)',
     StaleOf(FBooks, Mine, True));
   AssertEquals(1, Int(Number('select count(*) from pb_books where title = ''Managed''')));
-  { the version of a form: the object says what it read, and that is what is asked }
+  { a managed object: the version is the one the session read; a number written by hand in the
+    object is ignored, as in Hibernate }
   NewUnitOfWork();
   Mine := TBook(FBooks.Require(2));
   Mine.Pages := 8;
-  Mine.Title := 'From an old form';
-  AssertTrue(StaleOf(FBooks, Mine, True) <> '');
-  Mine.Pages := 20;
+  Mine.Title := 'Version by hand';
   AssertEquals(1, FBooks.Flush());
   AssertEquals(21, Int(Mine.Pages));
+  AssertEquals(1, Int(Number('select count(*) from pb_books where title = ''Version by hand'' and pages = 21')));
+  { a detached object carries its version: that is how a web form says what it had read }
+  Theirs := TBook.Create();
+  AssertTrue(FBooks.Get(2, Theirs));
+  Theirs.Pages := 20;
+  AssertTrue(StaleOf(FBooks, Theirs, False) <> '');
   { removing asks for the version too; a row already gone is not an error }
   Run('update pb_books set pages = 30 where id = 2');
   FBooks.Remove(Mine);
   AssertTrue(StaleOf(FBooks, Mine, True) <> '');
   AssertEquals(1, Int(Number('select count(*) from pb_books where id = 2')));
-  Mine.Pages := 30;
+  NewUnitOfWork();
+  Mine := TBook(FBooks.Require(2));
+  FBooks.Remove(Mine);
   AssertEquals(1, FBooks.Flush());
   AssertEquals(0, Int(Number('select count(*) from pb_books where id = 2')));
+  Mine := TBook(FBooks.Require(1));
+  Run('delete from pb_books where id = 1');
+  FBooks.Remove(Mine);
+  AssertEquals(1, FBooks.Flush());
   { a version that cannot be one }
   GVersion := 'Title';
   NewUnitOfWork();

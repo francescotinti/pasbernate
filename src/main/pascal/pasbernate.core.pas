@@ -224,6 +224,9 @@ type
     { the value of each column of the plan when the object was last read or written, as text:
       what Flush compares }
     Snapshot: TList<String>;
+    { the version of the row when the session last read or wrote it (classes with a version): what
+      a write asks for, whatever the object says now }
+    ReadVersion: Int64;
     { to be deleted from the database at the next Flush }
     Removed: Boolean;
     { no longer managed: its slot in the list stays, empty }
@@ -1848,6 +1851,8 @@ procedure TOrmSession.Remember(Found: TOrmTracked);
 var
   Index: Int;
 begin
+  if Found.Plan.Version <> nil then
+    Found.ReadVersion := OrmLoad(Found.Entity, Found.Plan.Version.Prop).IntValue;
   Found.Snapshot := TList<String>.Create();
   for Index := 0 to Found.Plan.Columns.Count - 1 do
     Found.Snapshot.Add(ValueText(Found.Plan.Columns[Index].Prop.Kind, OrmLoad(Found.Entity, Found.Plan.Columns[Index].Prop),
@@ -1862,7 +1867,7 @@ begin
   Result := TList<Int>.Create();
   for Index := 0 to Found.Plan.Columns.Count - 1 do
   begin
-    { the version is not a change to write: it is what the object says it has read }
+    { the version is the session's business: a number written by hand in a managed object is ignored }
     if Found.Plan.Columns[Index] = Found.Plan.Version then
       Continue;
     if ValueText(Found.Plan.Columns[Index].Prop.Kind, OrmLoad(Found.Entity, Found.Plan.Columns[Index].Prop),
@@ -1894,8 +1899,8 @@ begin
   Condition := Found.Plan.Key.Column + ' = :k';
   if Found.Plan.Version <> nil then
   begin
-    { the row is written only if it still has the version the object read, and takes the next one }
-    ReadVersion := OrmLoad(Found.Entity, Found.Plan.Version.Prop).IntValue;
+    { the row is written only if it still has the version the session read, and takes the next one }
+    ReadVersion := Found.ReadVersion;
     if Pairs <> '' then
       Pairs := Pairs + ', ';
     Pairs := Pairs + Found.Plan.Version.Column + ' = :vnext';
@@ -1923,15 +1928,18 @@ begin
       Db.Stale(OrmFaultText('row-stale', [Found.Plan.TypeName, Found.Plan.Key.Column, IntToStr(Found.Key), IntToStr(ReadVersion)]));
   end;
   if Found.Plan.Version <> nil then
+  begin
     OrmStore(Found.Entity, Found.Plan.Version.Prop, OrmInteger(ReadVersion + 1));
+    Found.ReadVersion := ReadVersion + 1;
+  end;
 end;
 
-{ The row goes only if it still has the version the object read; a row already gone is not an error. }
+{ The row goes only if it still has the version the session read; a row already gone is not an error. }
 procedure TOrmSession.RemoveVersioned(Db: TOrmDatabase; Found: TOrmTracked);
 var
   ReadVersion: Int64;
 begin
-  ReadVersion := OrmLoad(Found.Entity, Found.Plan.Version.Prop).IntValue;
+  ReadVersion := Found.ReadVersion;
   Db.Prepare(Found.Plan.Database, 'delete from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k and '
     + Found.Plan.Version.Column + ' = :vread');
   Db.ParamInteger('k', Found.Key);

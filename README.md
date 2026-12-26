@@ -24,7 +24,7 @@ so that the code reads familiar.
 | `hbm.xml` / annotations | a `TOrmMapping`: `Table`, `Key`, `Column`, `Skip`, `EmptyIsNull`, `OnlyListed`; given by the class, or by the program at start-up (`OrmDeclareMapping`) |
 | `many-to-one`, `one-to-many` | `Mapping.Reference('Author', 'AuthorId')`, `Mapping.Children('Books', 'AuthorId', 'Title')` |
 | `cascade`, `orphanRemoval` | `Mapping.Cascade('Books', 'save' or 'all')`, `Mapping.DeleteOrphans('Books')` |
-| `@Version` (optimistic locking) | `Mapping.Version('Version')`: every write asks for the version the object read and stores the next; a row written by someone else in the meantime raises the host's "stale" error (`EOrmStale`) |
+| `@Version` (optimistic locking) | `Mapping.Version('Version')`: every write asks for the version that was read and stores the next; a row written by someone else in the meantime raises the host's "stale" error (`EOrmStale`) |
 | `Disjunction`, `Projections` | `AnyOf(group)`; `CountBy`, `SumOf`, `SumFloatOf`, `CountFiltered` |
 | `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`…; `'Author.Name'` goes through a `Reference` (one link, a left join: Hibernate's alias on an association) |
 | `FlushMode.AUTO` | inside a transaction a query for managed objects flushes first |
@@ -106,12 +106,18 @@ unit of work ends.
     Books.Update(Book);          { update … set …, version = 4 where id = 7 and version = 3; Book.Version = 4 }
 
 If the row no longer has version 3 the write raises `EOrmStale` (with `TOrmBasedb`; a host with its
-own port chooses the class in `Stale`) and nothing is written. The version asked for is the one
-**in the object**, for a managed object too: a web form that carries the version in a hidden field
-copies it into the object, and `Flush` refuses if the row moved on since the form was shown.
+own port chooses the class in `Stale`) and nothing is written. As in Hibernate:
+
+- a **detached** object (`Get`, `Load`, `Update`) carries its version: the one in the object is
+  asked for. That is how a web form says what it had read: the version travels in a hidden field
+  and goes back into the object before `Update`;
+- a **managed** object (`Find`, `Require`, `Query`, then `Flush`) has the version the session read:
+  a number written by hand into the property is ignored, and overwritten at the next write.
+
 `Remove` asks for the version as well; a row already gone is not an error. `Delete(Key)`, which
-has no object, does not ask. A row that does not exist is still `False` from `Update` and "no
-longer there" from `Flush`: stale means it exists with another version.
+has no object, does not ask (like a bulk delete in Hibernate). A row that does not exist is still
+`False` from `Update` and "no longer there" from `Flush`: stale means it exists with another
+version.
 
 ## The descriptor
 
