@@ -1917,7 +1917,31 @@ begin
   AssertEquals(2, Found.Count);
   AssertEquals('Il visconte by Calvino', TBook(Found[0]).Title + ' by ' + TBook(Found[0]).Author.Name);
   { what is refused }
-  AssertEquals('hql-fetch-list', FaultCode(FAuthors, 'from TAuthor a join fetch a.Books'));
+  { fetch of a list: read right after the rows, once for all; no author twice, pages are whole }
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FAuthors.CreateQuery('from TAuthor a left join fetch a.Books order by a.Name').List(Found);
+  AssertEquals(4, Found.Count);
+  AssertEquals('Calvino 2', TAuthor(Found[2]).Name + ' ' + IntToStr(TAuthor(Found[2]).Books.Count));
+  AssertEquals('Morante 1', TAuthor(Found[3]).Name + ' ' + IntToStr(TAuthor(Found[3]).Books.Count));
+  AssertTrue((TAuthor(Found[0]).Books = nil) or (TAuthor(Found[0]).Books.Count = 0));
+  { asked for again, nothing is read: the list is there }
+  AssertEquals(0, FAuthors.Need(Found[2], 'Books'));
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FAuthors.CreateQuery('from TAuthor a join fetch a.Books order by a.Name desc').List(Found);
+  AssertEquals(2, Found.Count);
+  AssertEquals('Morante 1', TAuthor(Found[0]).Name + ' ' + IntToStr(TAuthor(Found[0]).Books.Count));
+  AssertEquals(2, Int(FAuthors.CreateQuery('from TAuthor a join fetch a.Books').Count()));
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FAuthors.CreateQuery('from TAuthor a join fetch a.Books order by a.Name').SetMax(1).List(Found);
+  AssertEquals(1, Found.Count);
+  AssertEquals('Calvino 2', TAuthor(Found[0]).Name + ' ' + IntToStr(TAuthor(Found[0]).Books.Count));
+  NewUnitOfWork();
+  AssertEquals(2, TAuthor(FAuthors.CreateQuery('from TAuthor a left join fetch a.Books where a.id = 1').First()).Books.Count);
+  AssertEquals('hql-fetch-list', FaultCode(FAuthors, 'from TAuthor a join fetch a.Books b with b.Pages > 1'));
+  AssertEquals('hql-fetch-list', FaultCode(FBooks, 'from TBook b join fetch b.Author w join fetch w.Books'));
   AssertEquals('hql-alias-twice', FaultCode(FAuthors, 'from TAuthor a join a.Books a'));
   AssertEquals('hql-join-value', FaultCode(FBooks, 'from TBook b join b.Title t'));
   AssertEquals('hql-no-property', FaultCode(FBooks, 'from TBook b join b.Writer w'));

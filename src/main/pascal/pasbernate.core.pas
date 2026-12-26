@@ -557,6 +557,10 @@ type
     FBound: TList<TOrmBound>;
     FChecking: Boolean;
     FNoAggregates: Boolean;
+    { the lists asked with "join fetch", and the conditions of those asked without "left" }
+    FListFetches: TList<String>;
+    FFetchConditions: string;
+    procedure ReadLists(Found: TList<TObject>);
     { what a query of values selects, and the names given with "as" }
     FColumns: TList<THqlPiece>;
     FNames: TList<String>;
@@ -1947,10 +1951,25 @@ begin
     for Index := 0 to FTables.Count - 1 do
       if FTables[Index].Name = Join.Alias then
         raise Stop('hql-alias-twice', Join.AliasPosition, Join.Alias, '');
+  if Join.Fetch and Link.IsList then
+  begin
+    { a list is not read with the rows: one row per item would give the object several times and
+      cut the pages in the middle of a list. It is read right after, once for all the objects
+      found (as Need does); "join" without "left" keeps only who has items }
+    if (Owner <> FTables[0]) or (Join.Extra <> nil) then
+      raise Stop('hql-fetch-list', Join.Path.Position, Link.Nested.Name, '');
+    if FListFetches.IndexOf(Link.Nested.LowerName) < 0 then
+      FListFetches.Add(Link.Nested.LowerName);
+    if Join.Inner then
+    begin
+      if FFetchConditions <> '' then
+        FFetchConditions := FFetchConditions + ' and ';
+      FFetchConditions := FFetchConditions + 'exists ' + ItemsOf(Join.Path, '1');
+    end;
+    Exit;
+  end;
   if Join.Fetch then
   begin
-    if Link.IsList then
-      raise Stop('hql-fetch-list', Join.Path.Position, Link.Nested.Name, '');
     if (Owner <> FTables[0]) and not Owner.Fetched then
       raise Stop('hql-fetch-parent', Join.Path.Position, '', '');
   end;
@@ -2456,11 +2475,19 @@ begin
   FTables.Add(Main);
   { joins and "where" look at the rows one by one: count, sum and the like have no place there }
   FNoAggregates := True;
+  FListFetches := TList<String>.Create();
+  FFetchConditions := '';
   for Index := 0 to FStatement.Joins.Count - 1 do
     JoinOf(FStatement.Joins[Index]);
-  Conditions := '';
+  Conditions := FFetchConditions;
   if FStatement.Where <> nil then
-    Conditions := ' where ' + ConditionOf(FStatement.Where);
+  begin
+    if Conditions <> '' then
+      Conditions := Conditions + ' and ';
+    Conditions := Conditions + '(' + ConditionOf(FStatement.Where) + ')';
+  end;
+  if Conditions <> '' then
+    Conditions := ' where ' + Conditions;
   FNoAggregates := False;
   Grouping := '';
   for Index := 0 to FStatement.Groups.Count - 1 do
@@ -2599,19 +2626,35 @@ begin
     Result := Found[0];
 end;
 
+procedure TOrmHql.ReadLists(Found: TList<TObject>);
+var
+  Index, Inner: Int;
+begin
+  { the first call reads the list for all the objects of this search that lack it; the others find it done }
+  for Index := 0 to FListFetches.Count - 1 do
+    for Inner := 0 to Found.Count - 1 do
+      FDao.Need(Found[Inner], FListFetches[Index]);
+end;
+
 procedure TOrmHql.List(Into: TList<TObject>);
 var
   Sql: string;
+  Found: TList<TObject>;
+  Index: Int;
 begin
   if not IsEntityQuery() then
     raise OrmFault('hql-not-entities', [FTitle]);
   Sql := Translated(False);
+  Found := TList<TObject>.Create();
   if (FMax < 0) and (FFirst = 0) then
-    FDao.ReadComposed(Sql, FBound, Fetches(), 0, -1, Into)
+    FDao.ReadComposed(Sql, FBound, Fetches(), 0, -1, Found)
   else if FMax < 0 then
-    FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, 4611686018427387904, Into)
+    FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, 4611686018427387904, Found)
   else
-    FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, FMax, Into);
+    FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, FMax, Found);
+  ReadLists(Found);
+  for Index := 0 to Found.Count - 1 do
+    Into.Add(Found[Index]);
 end;
 
 function TOrmHql.First: TObject;
@@ -2625,6 +2668,7 @@ begin
   Found := TList<TObject>.Create();
   Sql := Translated(False);
   FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, 1, Found);
+  ReadLists(Found);
   if Found.Count > 0 then
     Result := Found[0];
 end;

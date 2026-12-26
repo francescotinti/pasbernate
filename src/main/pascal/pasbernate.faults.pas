@@ -189,7 +189,7 @@ initialization
   GEnglish.Add('hql-arguments', 'query, column %1: %2 takes %3');
   GEnglish.Add('hql-alias-twice', 'query, column %1: the alias «%2» is already taken');
   GEnglish.Add('hql-join-value', 'query, column %1: «%2» is not a linked object or a list: it cannot be joined');
-  GEnglish.Add('hql-fetch-list', 'query, column %1: «%2» is a list: «join fetch» reads linked objects only (for a list there are Need and LoadChildrenOf)');
+  GEnglish.Add('hql-fetch-list', 'query, column %1: the list «%2» is fetched only from the class of the query, and without «with»');
   GEnglish.Add('hql-fetch-parent', 'query, column %1: «join fetch» starts from the class of the query or from an object fetched before');
   GEnglish.Add('hql-with-path', 'query, column %1: the condition after «with» names only properties of the classes already joined');
   GEnglish.Add('hql-not-list', 'query, column %1: a list is expected here (alias.List)');

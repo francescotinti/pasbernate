@@ -189,6 +189,9 @@ session, like those of `Query`.
 - `join fetch b.Author` (or `left join fetch`): the linked object is read with the row and put in
   the property, the same object for the same row. Only for linked objects: for a list there are
   `Need` and `LoadChildrenOf`.
+- `join fetch a.Books` (a list, many to many too): the authors come with their books. The list is
+  read right after the rows, in one statement for all the authors found, so no author comes twice
+  and a page is a page of authors. Without `left`, only the authors that have books.
 - Lists with no join: `a.Books is empty`, `a.Books is not empty`, `size(a.Books) >= 2` (also in
   `order by`).
 - Values instead of objects: `select b.Title, b.Pages * 2 as twice from TBook b`, read with
@@ -223,7 +226,7 @@ Where it differs from HQL, on purpose:
 | `true` and `false` need a substitution in the configuration | they are there, also for a Boolean stored as two texts |
 | positional parameters `?` | named only |
 | `right join`, `full join` | not there |
-| `join fetch` of a collection | not there: `Need`, `LoadChildrenOf` |
+| `join fetch` of a collection: one statement, the owner once per item unless `distinct`, pages cut in memory | `join fetch a.Books` reads the list right after the rows, once for all the objects found: two statements, each owner once, pages whole. Only from the class of the query, without `with`; the alias of a fetched list cannot be used |
 | `elements()`, `indices()`, `member of` | not there: `is empty`, `size()`, or a join |
 | `select new …`, a result of `Object[]` with entities inside | values only, as `TOrmRow`; or the objects of the class of the query |
 | subqueries, `update`, `delete`, several classes after `from`, polymorphic queries | not there |
