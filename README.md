@@ -35,7 +35,7 @@ so that the code reads familiar.
 | transaction commit flushes | `Database.Transact('main', @Work)`: flush, commit; an exception rolls back and clears the session |
 | reflection, proxies, bytecode enhancement | none: Blaise has no reflection. Each class has a **descriptor** (`TOrmClass`) that lists its properties and reads and writes them |
 
-Not there yet: transparent lazy loading (there is `Need`, below), the rest of the query language (joins, `select`, aggregates: only `from`, `where` and `order by` so far), schema generation, composite keys,
+Not there yet: transparent lazy loading (there is `Need`, below), the rest of the query language (`select` of values, aggregates, `group by`), schema generation, composite keys,
 inheritance. The key is one integer.
 
 ## A first look
@@ -177,10 +177,20 @@ session, like those of `Query`.
     Longest := TBook(Query.First());                // the first one, or nil
 
 - `from Class`, with an alias or without (`from TBook`, `from TBook b`, `from TBook as b`): the
-  class is the one of the DAO. Without an alias the properties are named alone.
+  class is the one of the DAO. Without an alias the properties are named alone. `select b` (or
+  `select distinct b`) may come first.
 - `where`: `= <> != < <= > >=`, `[not] like`, `[not] in (…)`, `[not] between … and …`,
   `is [not] null`, `and`, `or`, `not`, parentheses, `+ - * /`, and the functions `lower`,
   `upper`, `trim`, `length`, `coalesce`.
+- Joins written in the query: `[inner | left [outer]] join alias.Link [[as] alias] [with condition]`,
+  for a linked object or for a list (many to many too). A joined list gives **one row per item**,
+  as in HQL: an author with two books that match comes twice; `select distinct a from TAuthor a
+  join a.Books b where …` gives each author once (and `Count` counts them once).
+- `join fetch b.Author` (or `left join fetch`): the linked object is read with the row and put in
+  the property, the same object for the same row. Only for linked objects: for a list there are
+  `Need` and `LoadChildrenOf`.
+- Lists with no join: `a.Books is empty`, `a.Books is not empty`, `size(a.Books) >= 2` (also in
+  `order by`).
 - `order by` with `asc` and `desc`; the key is always added last, so equal rows keep one sequence.
 - A path with dots goes through linked objects, any number of them (`b.Author.Country.Name`).
   `id` is the key whatever its name, and `b.Author.id` needs no join.
@@ -200,6 +210,9 @@ Where it differs from HQL, on purpose:
 | `b.author.name` is an inner join: a book with no author is dropped | a left join: the book stays (in a condition the result is the same, in an `order by` no row is lost) |
 | `true` and `false` need a substitution in the configuration | they are there, also for a Boolean stored as two texts |
 | positional parameters `?` | named only |
+| `right join`, `full join` | not there |
+| `join fetch` of a collection | not there: `Need`, `LoadChildrenOf` |
+| `elements()`, `indices()`, `member of` | not there: `is empty`, `size()`, or a join |
 | `like` and the case of letters | as the database does (MySQL ignores case) |
 
 `HqlParse` (unit `pasbernate.hql`) reads a text into a tree once; `Dao.CreateQueryFor(tree)` makes
@@ -272,7 +285,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (20 tests)
+    ./build.sh            # compiles and runs the tests: OK (21 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

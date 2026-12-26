@@ -1,6 +1,7 @@
 { The query language: a text about classes and properties, in the manner of Hibernate's HQL.
 
     from TBook b where b.Author.Name = :name and (b.Pages > 100 or b.Title like 'Il %') order by b.Title
+    select distinct a from TAuthor a join a.Books b where b.Pages > 100
 
   This unit only reads the text and builds its tree (HqlParse): it knows nothing of classes,
   tables or databases. Whoever translates the tree into SQL is the DAO (pasbernate.core), which
@@ -20,7 +21,7 @@ type
     { values }
     hnPath, hnInteger, hnFloat, hnText, hnBoolean, hnNull, hnParam, hnFunction, hnNegate, hnArithmetic,
     { conditions }
-    hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnAnd, hnOr, hnNot);
+    hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsEmpty, hnAnd, hnOr, hnNot);
 
   { A node of the tree. Which fields count depends on the kind:
     hnPath        Names (b, Author, Name)
@@ -34,6 +35,7 @@ type
     hnIn          Children[0] and then the values of the list, Negated
     hnBetween     Children[0], Children[1] (low), Children[2] (high), Negated
     hnIsNull      Children[0], Negated
+    hnIsEmpty     Children[0] (the path of a list), Negated
     hnAnd, hnOr   Children[0], Children[1]       hnNot  Children[0] }
   THqlNode = class
   public
@@ -57,10 +59,32 @@ type
     Descending: Boolean;
   end;
 
+  { A join written in the query: "[inner | left [outer]] join [fetch] path [[as] alias] [with condition]". }
+  THqlJoin = class
+  public
+    Position: Int;
+    { the linked object or the list to join: b.Author, a.Books }
+    Path: THqlNode;
+    { lowercase; '' if none }
+    Alias: string;
+    AliasPosition: Int;
+    { inner: a row with nothing to join is dropped; otherwise (left) it stays }
+    Inner: Boolean;
+    { the linked object is read too, into the property of its owner }
+    Fetch: Boolean;
+    { one more condition for the join; nil if none }
+    Extra: THqlNode;
+  end;
+
   { A query, read. }
   THqlStatement = class
   public
     Source: string;
+    { "select [distinct] alias": the alias in lowercase ('' if there is no select) and where }
+    Selected: string;
+    SelectedPosition: Int;
+    Distinct: Boolean;
+    Joins: TList<THqlJoin>;
     { the class after "from", as written, and where; the alias in lowercase ('' if none) }
     EntityName, Alias: string;
     ClassPosition: Int;
@@ -139,7 +163,7 @@ end;
 function THqlNode.IsCondition: Boolean;
 begin
   Result := (Kind = hnCompare) or (Kind = hnLike) or (Kind = hnIn) or (Kind = hnBetween) or (Kind = hnIsNull)
-    or (Kind = hnAnd) or (Kind = hnOr) or (Kind = hnNot);
+    or (Kind = hnIsEmpty) or (Kind = hnAnd) or (Kind = hnOr) or (Kind = hnNot);
 end;
 
 function IsLetter(Sign: Byte): Boolean;
@@ -434,7 +458,10 @@ begin
     Result := THqlNode.Create(hnIsNull, At);
     Result.Children.Add(Left);
     Result.Negated := AcceptWord('not');
-    NeedWord('null');
+    if AcceptWord('empty') then
+      Result.Kind := hnIsEmpty
+    else
+      NeedWord('null');
     Exit;
   end;
   Negated := IsWord('not') and (IsWordAfter('like') or IsWordAfter('in') or IsWordAfter('between'));
@@ -609,6 +636,7 @@ end;
 function THqlParser.Parse(const Source: string): THqlStatement;
 var
   Item: THqlOrder;
+  Joined: THqlJoin;
 begin
   FSource := Source;
   FNext := 0;
@@ -619,7 +647,19 @@ begin
   FStatement.Orders := TList<THqlOrder>.Create();
   FStatement.Params := TList<String>.Create();
   Result := FStatement;
+  FStatement.Selected := '';
+  FStatement.SelectedPosition := 0;
+  FStatement.Distinct := False;
+  FStatement.Joins := TList<THqlJoin>.Create();
   Tokenize();
+  if AcceptWord('select') then
+  begin
+    Result.Distinct := AcceptWord('distinct');
+    if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
+      raise Stopped(OrmFaultText('hql-word-alias', ['']));
+    Result.SelectedPosition := Peek().Position;
+    Result.Selected := Take().Lower;
+  end;
   NeedWord('from');
   if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
     raise Stopped(OrmFaultText('hql-word-class', ['']));
@@ -633,6 +673,44 @@ begin
   end
   else if (Peek().Kind = htWord) and not IsReserved(Peek().Lower) then
     Result.Alias := Take().Lower;
+  while IsWord('join') or IsWord('inner') or IsWord('left') do
+  begin
+    Joined := THqlJoin.Create();
+    Joined.Position := Peek().Position;
+    Joined.Inner := True;
+    Joined.Alias := '';
+    Joined.AliasPosition := 0;
+    Joined.Extra := nil;
+    if AcceptWord('left') then
+    begin
+      Joined.Inner := False;
+      AcceptWord('outer');
+    end
+    else
+      AcceptWord('inner');
+    NeedWord('join');
+    Joined.Fetch := AcceptWord('fetch');
+    if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
+      raise Stopped(OrmFaultText('hql-word-name', ['']));
+    Joined.Path := ParsePrimary();
+    if Joined.Path.Kind <> hnPath then
+      raise StoppedAt(Joined.Path.Position, OrmFaultText('hql-word-name', ['']), '«' + Joined.Path.Text + '»');
+    if AcceptWord('as') then
+    begin
+      if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
+        raise Stopped(OrmFaultText('hql-word-alias', ['']));
+      Joined.AliasPosition := Peek().Position;
+      Joined.Alias := Take().Lower;
+    end
+    else if (Peek().Kind = htWord) and not IsReserved(Peek().Lower) then
+    begin
+      Joined.AliasPosition := Peek().Position;
+      Joined.Alias := Take().Lower;
+    end;
+    if AcceptWord('with') then
+      Joined.Extra := ParseOr();
+    Result.Joins.Add(Joined);
+  end;
   if AcceptWord('where') then
     Result.Where := ParseOr();
   if AcceptWord('order') then

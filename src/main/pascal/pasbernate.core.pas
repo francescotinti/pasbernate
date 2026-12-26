@@ -222,6 +222,7 @@ type
   end;
 
   TOrmHql = class;
+  THqlTable = class;
 
   { An object managed by the session: the row with that key, in that table. }
   TOrmTracked = class
@@ -334,7 +335,8 @@ type
     procedure FillWith(Source: TOrmPlan; Target: TObject);
     { What a written query asks of the DAO: the rows of a composed statement as managed objects
       (Limit -1: all of them), and the number a counting statement gives. }
-    procedure ReadComposed(const Sql: string; Bound: TList<TOrmBound>; Offset, Limit: Int64; Into: TList<TObject>);
+    procedure ReadComposed(const Sql: string; Bound: TList<TOrmBound>; Fetches: TList<THqlTable>; Offset, Limit: Int64;
+      Into: TList<TObject>);
     function CountComposed(const Sql: string; Bound: TList<TOrmBound>): Int64;
     function LinkFor(const PropertyName, What: string; IsList: Boolean): TOrmLink;
     procedure ReadRelated(Related: TOrmPlan; RelatedClass: TOrmClass; Match: TOrmColumn; Keys: TList<Int64>;
@@ -473,10 +475,17 @@ type
   { A table of a written query: the one of the class, or one reached through a link. }
   THqlTable = class
   public
-    Alias, Path: string;
+    { Alias: the one of the SQL (t0, t1); Name: the one of the query, lowercase ('' if none);
+      Path: what an implicit path looks for (the alias of the owner, a dot, the link) }
+    Alias, Name, Path: string;
     Plan: TOrmPlan;
+    RelatedClass: TOrmClass;
     Parent: THqlTable;
     Link: TOrmLink;
+    { ' left join table t1 on …' ('' for the class of the query) }
+    JoinSql: string;
+    { its columns are read too, each as alias_column, into an object given to its owner }
+    Fetched: Boolean;
   end;
 
   { A translated piece of a written query. A plain column carries its Column; a literal or a
@@ -495,7 +504,9 @@ type
     TOrmDao.CreateQuery. The Set… methods return the query itself, so that they can be chained;
     a name the query does not have is an error.
 
-    What the language has: "from Class [as] [alias]", "where" with = <> != < <= > >=, [not] like,
+    What the language has: "[select [distinct] alias] from Class [as] [alias]", joins
+    ("[inner | left] join [fetch] alias.Link [[as] alias] [with condition]": a linked object or
+    a list, many to many too), "is [not] empty" and size() on a list, "where" with = <> != < <= > >=, [not] like,
     [not] in (…), [not] between … and …, is [not] null, and, or, not, parentheses, + - * /,
     the functions lower, upper, trim, length, coalesce; "order by" with asc and desc. A path with
     dots goes through linked objects (b.Author.Name): the linked table is joined with a left
@@ -517,6 +528,14 @@ type
     function KindWord(Kind: TOrmKind): string;
     function Put(const Name: string; Kind: TOrmKind; const Value: TOrmValue): TOrmHql;
     function TableFor(Parent: THqlTable; Link: TOrmLink): THqlTable;
+    { The table a path starts from, and the index of the first name to resolve in it. }
+    function StartOf(Node: THqlNode; out Index: Int): THqlTable;
+    { A path that ends at a link (an object or a list): its owner and the link. }
+    procedure LinkAt(Node: THqlNode; out Owner: THqlTable; out Link: TOrmLink);
+    { '(select What from the items of the list of this owner)'. }
+    function ItemsOf(Node: THqlNode; const What: string): string;
+    procedure JoinOf(Join: THqlJoin);
+    function Fetches: TList<THqlTable>;
     function PathOf(Node: THqlNode): THqlPiece;
     function ValueOf(Node: THqlNode): THqlPiece;
     { The SQL of a piece: a value is bound here, as Against wants it (nil: as it is). }
@@ -1396,10 +1415,15 @@ begin
   end;
 end;
 
-procedure TOrmDao.ReadComposed(const Sql: string; Bound: TList<TOrmBound>; Offset, Limit: Int64; Into: TList<TObject>);
+procedure TOrmDao.ReadComposed(const Sql: string; Bound: TList<TOrmBound>; Fetches: TList<THqlTable>; Offset, Limit: Int64;
+  Into: TList<TObject>);
 var
-  Index: Int;
-  Entity: TObject;
+  Index, Inner: Int;
+  Entity, Linked, Owner: TObject;
+  Read: TList<TObject>;
+  Table: THqlTable;
+  Value: TOrmValue;
+  Column: TOrmColumn;
   Waiting: TOrmTracked;
   Together: TList<TOrmTracked>;
   Whole: string;
@@ -1435,6 +1459,32 @@ begin
       Waiting := Entities().Find(Plan().TypeName, KeyOf(Entity));
       Waiting.Batch := Together;
       Together.Add(Waiting);
+      { the linked objects of the fetched joins: each to its owner, the row or one read before }
+      Read := TList<TObject>.Create();
+      for Index := 0 to Fetches.Count - 1 do
+      begin
+        Table := Fetches[Index];
+        Linked := nil;
+        if Db().Read(Table.Alias + '_' + Table.Plan.Key.Column, okInteger, Value) and (Value.IntValue <> 0) then
+        begin
+          Linked := Table.RelatedClass.NewObject();
+          for Inner := 0 to Table.Plan.Columns.Count - 1 do
+          begin
+            Column := Table.Plan.Columns[Inner];
+            if ReadColumn(Db(), Table.Alias + '_' + Column.Column, Column, Value) then
+              OrmStore(Linked, Column.Prop, Value);
+          end;
+          Linked := Adopt(Table.Plan, Linked);
+        end;
+        Read.Add(Linked);
+        Owner := Entity;
+        if Fetches.IndexOf(Table.Parent) >= 0 then
+          Owner := Read[Fetches.IndexOf(Table.Parent)];
+        { an object the session already had may have changed its link since: it keeps what it has }
+        if (Owner <> nil) and (Linked <> nil) and (OrmLoad(Owner, Table.Parent.Plan.ColumnOf(Table.Link.By).Prop).IntValue
+          = OrmLoad(Linked, Table.Plan.Key.Prop).IntValue) then
+          OrmClassNamed(Table.Parent.Plan.TypeName).SetChild(Owner, Table.Link.Nested.LowerName, Linked);
+      end;
       Into.Add(Entity);
       Db().Next();
     end;
@@ -1608,11 +1658,152 @@ begin
       Exit(FTables[Index]);
   Result := THqlTable.Create();
   Result.Path := Path;
+  Result.Name := '';
   Result.Alias := 't' + IntToStr(FTables.Count);
   Result.Plan := RelatedPlan(Parent.Plan, Link, RelatedClass);
+  Result.RelatedClass := RelatedClass;
   Result.Parent := Parent;
   Result.Link := Link;
+  Result.Fetched := False;
+  { a path with dots never loses a row: a left join }
+  Result.JoinSql := ' left join ' + Result.Plan.Table + ' ' + Result.Alias + ' on ' + Result.Alias + '.' + Result.Plan.Key.Column
+    + ' = ' + Parent.Alias + '.' + Parent.Plan.ColumnOf(Link.By).Column;
   FTables.Add(Result);
+end;
+
+function TOrmHql.StartOf(Node: THqlNode; out Index: Int): THqlTable;
+var
+  Each: Int;
+  First: string;
+begin
+  Result := FTables[0];
+  Index := 0;
+  First := LowerCase(Node.Names[0]);
+  for Each := 0 to FTables.Count - 1 do
+    if (FTables[Each].Name <> '') and (FTables[Each].Name = First) then
+    begin
+      Result := FTables[Each];
+      Index := 1;
+    end;
+end;
+
+procedure TOrmHql.LinkAt(Node: THqlNode; out Owner: THqlTable; out Link: TOrmLink);
+var
+  Index: Int;
+begin
+  Owner := StartOf(Node, Index);
+  if Index >= Node.Names.Count then
+    raise Stop('hql-join-value', Node.Position, Node.Names[0], '');
+  while True do
+  begin
+    Link := Owner.Plan.LinkOf(Node.Names[Index]);
+    if Link = nil then
+    begin
+      if Owner.Plan.ColumnOf(Node.Names[Index]) <> nil then
+        raise Stop('hql-join-value', Node.Position, Node.Names[Index], '');
+      raise Stop('hql-no-property', Node.Position, Owner.Plan.TypeName, Node.Names[Index]);
+    end;
+    if Index = Node.Names.Count - 1 then
+      Exit;
+    if Link.IsList then
+      raise Stop('hql-through-list', Node.Position, Node.Names[Index], '');
+    Owner := TableFor(Owner, Link);
+    Index := Index + 1;
+  end;
+end;
+
+function TOrmHql.ItemsOf(Node: THqlNode; const What: string): string;
+var
+  Owner: THqlTable;
+  Link: TOrmLink;
+  Related: TOrmPlan;
+  RelatedClass: TOrmClass;
+begin
+  if Node.Kind <> hnPath then
+    raise Stop('hql-not-list', Node.Position, '', '');
+  LinkAt(Node, Owner, Link);
+  if not Link.IsList then
+    raise Stop('hql-not-list', Node.Position, Link.Nested.Name, '');
+  if Link.Through <> '' then
+    Exit('(select ' + What + ' from ' + Link.Through + ' e where e.' + Link.OwnColumn + ' = ' + Owner.Alias + '.'
+      + Owner.Plan.Key.Column + ')');
+  Related := RelatedPlan(Owner.Plan, Link, RelatedClass);
+  Result := '(select ' + What + ' from ' + Related.Table + ' e where e.' + Related.ColumnOf(Link.By).Column + ' = ' + Owner.Alias
+    + '.' + Owner.Plan.Key.Column + ')';
+end;
+
+{ A join written in the query: a linked object, or the items of a list (one row per item). }
+procedure TOrmHql.JoinOf(Join: THqlJoin);
+var
+  Owner, Table: THqlTable;
+  Link: TOrmLink;
+  Index, Before: Int;
+  Word, Middle, Path: string;
+begin
+  LinkAt(Join.Path, Owner, Link);
+  if Join.Alias <> '' then
+    for Index := 0 to FTables.Count - 1 do
+      if FTables[Index].Name = Join.Alias then
+        raise Stop('hql-alias-twice', Join.AliasPosition, Join.Alias, '');
+  if Join.Fetch then
+  begin
+    if Link.IsList then
+      raise Stop('hql-fetch-list', Join.Path.Position, Link.Nested.Name, '');
+    if (Owner <> FTables[0]) and not Owner.Fetched then
+      raise Stop('hql-fetch-parent', Join.Path.Position, '', '');
+  end;
+  if Join.Inner then
+    Word := ' join '
+  else
+    Word := ' left join ';
+  Table := THqlTable.Create();
+  Table.Name := Join.Alias;
+  Table.Alias := 't' + IntToStr(FTables.Count);
+  Table.Plan := RelatedPlan(Owner.Plan, Link, Table.RelatedClass);
+  Table.Parent := Owner;
+  Table.Link := Link;
+  Table.Fetched := Join.Fetch;
+  Table.Path := '';
+  if not Link.IsList then
+  begin
+    { a path with dots through the same link finds this table, if it is the first for that link }
+    Path := Owner.Alias + '.' + Link.Nested.LowerName;
+    Table.Path := Path;
+    for Index := 0 to FTables.Count - 1 do
+      if FTables[Index].Path = Path then
+        Table.Path := '';
+    Table.JoinSql := Word + Table.Plan.Table + ' ' + Table.Alias + ' on ' + Table.Alias + '.' + Table.Plan.Key.Column + ' = '
+      + Owner.Alias + '.' + Owner.Plan.ColumnOf(Link.By).Column;
+  end
+  else if Link.Through = '' then
+    Table.JoinSql := Word + Table.Plan.Table + ' ' + Table.Alias + ' on ' + Table.Alias + '.' + Table.Plan.ColumnOf(Link.By).Column
+      + ' = ' + Owner.Alias + '.' + Owner.Plan.Key.Column
+  else
+  begin
+    Middle := Table.Alias + 'j';
+    Table.JoinSql := Word + Link.Through + ' ' + Middle + ' on ' + Middle + '.' + Link.OwnColumn + ' = ' + Owner.Alias + '.'
+      + Owner.Plan.Key.Column + Word + Table.Plan.Table + ' ' + Table.Alias + ' on ' + Table.Alias + '.' + Table.Plan.Key.Column
+      + ' = ' + Middle + '.' + Link.OtherColumn;
+  end;
+  FTables.Add(Table);
+  if Join.Extra <> nil then
+  begin
+    Before := FTables.Count;
+    Table.JoinSql := Table.JoinSql + ' and (' + ConditionOf(Join.Extra) + ')';
+    { a table joined after this one cannot be named in the condition of this join }
+    if FTables.Count <> Before then
+      raise Stop('hql-with-path', Join.Extra.Position, '', '');
+  end;
+end;
+
+function TOrmHql.Fetches: TList<THqlTable>;
+var
+  Index: Int;
+begin
+  Result := TList<THqlTable>.Create();
+  for Index := 0 to FTables.Count - 1 do
+    if FTables[Index].Fetched then
+      Result.Add(FTables[Index]);
 end;
 
 { b.Title, Title, b.Author.Name, b.Author.Country.Name, b.id, b.Author.id. }
@@ -1629,14 +1820,9 @@ begin
   Result := THqlPiece.Create();
   Result.Position := Node.Position;
   Result.IsValue := False;
-  Current := FTables[0];
-  Index := 0;
-  if (FStatement.Alias <> '') and (LowerCase(Node.Names[0]) = FStatement.Alias) then
-  begin
-    if Node.Names.Count = 1 then
-      raise Stop('hql-entity-path', Node.Position, Node.Names[0], '');
-    Index := 1;
-  end;
+  Current := StartOf(Node, Index);
+  if Index >= Node.Names.Count then
+    raise Stop('hql-entity-path', Node.Position, Node.Names[0], '');
   while True do
   begin
     Name := Node.Names[Index];
@@ -1814,6 +2000,15 @@ begin
       end;
     hnFunction:
       begin
+        if Node.Text = 'size' then
+        begin
+          { how many items a list has }
+          if Node.Children.Count <> 1 then
+            raise Stop('hql-not-list', Node.Position, '', '');
+          Result.Kind := okInteger;
+          Result.Sql := ItemsOf(Node.Children[0], 'count(*)');
+          Exit;
+        end;
         Pieces := TList<THqlPiece>.Create();
         for Index := 0 to Node.Children.Count - 1 do
           Pieces.Add(ValueOf(Node.Children[Index]));
@@ -1967,6 +2162,12 @@ begin
           Result := Result + ' not';
         Result := Result + ' between ' + Written(Right, Left) + ' and ' + Written(High, Left);
       end;
+    hnIsEmpty:
+      begin
+        Result := 'exists ' + ItemsOf(Node.Children[0], '1');
+        if not Node.Negated then
+          Result := 'not ' + Result;
+      end;
     hnIsNull:
       begin
         Left := ValueOf(Node.Children[0]);
@@ -1983,18 +2184,28 @@ function TOrmHql.Translated(Counting: Boolean): string;
 var
   Index: Int;
   Main, Table: THqlTable;
-  Conditions, Order, Selected, From: string;
+  Conditions, Order, Selected, From, Extra: string;
   Piece: THqlPiece;
+  Inner: Int;
 begin
+  Extra := '';
   FTables := TList<THqlTable>.Create();
   FBound := TList<TOrmBound>.Create();
   Main := THqlTable.Create();
   Main.Alias := 't0';
+  Main.Name := FStatement.Alias;
   Main.Path := '';
   Main.Plan := FDao.Plan();
   Main.Parent := nil;
   Main.Link := nil;
+  Main.JoinSql := '';
+  Main.Fetched := False;
   FTables.Add(Main);
+  { "select b from TBook b": until there is more, what is selected is the class of the query }
+  if (FStatement.Selected <> '') and (FStatement.Selected <> FStatement.Alias) then
+    raise Stop('hql-select-alias', FStatement.SelectedPosition, FStatement.Alias, '');
+  for Index := 0 to FStatement.Joins.Count - 1 do
+    JoinOf(FStatement.Joins[Index]);
   Conditions := '';
   if FStatement.Where <> nil then
     Conditions := ' where ' + ConditionOf(FStatement.Where);
@@ -2006,7 +2217,14 @@ begin
       Piece := ValueOf(FStatement.Orders[Index].Value);
       if Piece.IsValue then
         raise Stop('hql-type', Piece.Position, '«order by»', KindWord(Piece.Kind));
-      Order := Order + Piece.Sql;
+      if FStatement.Distinct then
+      begin
+        { with distinct a database wants what orders the rows among what is selected }
+        Extra := Extra + ', ' + Piece.Sql + ' as ord_' + IntToStr(Index);
+        Order := Order + 'ord_' + IntToStr(Index);
+      end
+      else
+        Order := Order + Piece.Sql;
       if FStatement.Orders[Index].Descending then
         Order := Order + ' desc';
       Order := Order + ', ';
@@ -2016,21 +2234,29 @@ begin
   end;
   From := ' from ' + Main.Plan.Table + ' t0';
   for Index := 1 to FTables.Count - 1 do
-  begin
-    Table := FTables[Index];
-    From := From + ' left join ' + Table.Plan.Table + ' ' + Table.Alias + ' on ' + Table.Alias + '.' + Table.Plan.Key.Column
-      + ' = ' + Table.Parent.Alias + '.' + Table.Parent.Plan.ColumnOf(Table.Link.By).Column;
-  end;
+    From := From + FTables[Index].JoinSql;
+  if Counting and FStatement.Distinct then
+    Exit('select count(distinct t0.' + Main.Plan.Key.Column + ') as row_count' + From + Conditions);
   if Counting then
     Exit('select count(*) as row_count' + From + Conditions);
   Selected := '';
+  if FStatement.Distinct then
+    Selected := 'distinct ';
   for Index := 0 to Main.Plan.Columns.Count - 1 do
   begin
     if Index > 0 then
       Selected := Selected + ', ';
     Selected := Selected + 't0.' + Main.Plan.Columns[Index].Column;
   end;
-  Result := 'select ' + Selected + From + Conditions + Order;
+  for Index := 1 to FTables.Count - 1 do
+  begin
+    Table := FTables[Index];
+    if Table.Fetched then
+      for Inner := 0 to Table.Plan.Columns.Count - 1 do
+        Selected := Selected + ', ' + Table.Alias + '.' + Table.Plan.Columns[Inner].Column + ' as ' + Table.Alias + '_'
+          + Table.Plan.Columns[Inner].Column;
+  end;
+  Result := 'select ' + Selected + Extra + From + Conditions + Order;
 end;
 
 procedure TOrmHql.Check;
@@ -2049,11 +2275,11 @@ var
 begin
   Sql := Translated(False);
   if (FMax < 0) and (FFirst = 0) then
-    FDao.ReadComposed(Sql, FBound, 0, -1, Into)
+    FDao.ReadComposed(Sql, FBound, Fetches(), 0, -1, Into)
   else if FMax < 0 then
-    FDao.ReadComposed(Sql, FBound, FFirst, 4611686018427387904, Into)
+    FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, 4611686018427387904, Into)
   else
-    FDao.ReadComposed(Sql, FBound, FFirst, FMax, Into);
+    FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, FMax, Into);
 end;
 
 function TOrmHql.First: TObject;
@@ -2064,7 +2290,7 @@ begin
   Result := nil;
   Found := TList<TObject>.Create();
   Sql := Translated(False);
-  FDao.ReadComposed(Sql, FBound, FFirst, 1, Found);
+  FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, 1, Found);
   if Found.Count > 0 then
     Result := Found[0];
 end;

@@ -120,6 +120,8 @@ type
     function Shelf(Query: TOrmHql): string;
     function Writers(Query: TOrmHql): string;
     function QueryFault(const Text: string): string;
+    function FaultCode(Dao: TOrmDao; const Text: string): string;
+    procedure QueryJoins;
     function Titles(Books: TList<TBook>): string;
     function Refused(const What: string; Given: TBook): string;
     function StaleOf(Books: TOrmDao; Given: TBook; Managed: Boolean): string;
@@ -145,6 +147,7 @@ type
     procedure ManyToManyOnSqlite;
     procedure NeedOnSqlite;
     procedure QueryLanguageOnSqlite;
+    procedure QueryJoinsOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -1192,7 +1195,7 @@ begin
   { what does not hold is said with the column }
   AssertEquals('hql-syntax: query, column 17: expected a value (a property, a number, a text, a parameter), found the end of the query',
     QueryFault('from TBook where'));
-  AssertEquals('hql-syntax: query, column 1: expected «from», found «select»', QueryFault('select b from TBook b'));
+  AssertEquals('hql-syntax: query, column 1: expected «from», found «update»', QueryFault('update TBook set Pages = 1'));
   AssertEquals('hql-syntax: query, column 25: expected the end of the query, found «)»', QueryFault('from TBook where id = 1 )'));
   AssertEquals('hql-syntax: query, column 24: expected the closing quote, found the end of the query', QueryFault('from TBook where Title=''x'));
   AssertEquals('hql-wrong-class: TBookDao.CreateQuery: the query is about TAuthor, this DAO is about TBook', QueryFault('from TAuthor'));
@@ -1205,7 +1208,7 @@ begin
   AssertEquals('hql-entity-path: query, column 20: «Author» is a linked object, not a value: name one of its properties',
     QueryFault('from TBook b where b.Author = 1'));
   AssertEquals('hql-null-compare: query, column 28: null is tested with «is null» and «is not null»', QueryFault('from TBook b where b.Pages = null'));
-  AssertEquals('hql-unknown-function: query, column 20: unknown function «foo» (there are lower, upper, trim, length, coalesce)',
+  AssertEquals('hql-unknown-function: query, column 20: unknown function «foo» (there are lower, upper, trim, length, coalesce, size)',
     QueryFault('from TBook b where foo(b.Title) = 1'));
   Message := '';
   try
@@ -1607,6 +1610,8 @@ begin
   NeedLoadsTogether();
   Open(Address);
   QueryLanguage();
+  Open(Address);
+  QueryJoins();
   Run('drop table pb_books');
   Run('drop table pb_authors');
   Run('drop table pb_favourites');
@@ -1670,6 +1675,94 @@ procedure TPasbernateTests.NeedOnSqlite;
 begin
   Open(FFolder + '/need.sqlite');
   NeedLoadsTogether();
+end;
+
+procedure TPasbernateTests.QueryJoinsOnSqlite;
+begin
+  Open(FFolder + '/joins.sqlite');
+  QueryJoins();
+end;
+
+function TPasbernateTests.FaultCode(Dao: TOrmDao; const Text: string): string;
+begin
+  Result := '';
+  try
+    Dao.CreateQuery(Text);
+  except
+    on E: EOrmMapping do
+      Result := E.Fault;
+  end;
+end;
+
+{ The query language: joins written in the query, lists, distinct, fetch. }
+procedure TPasbernateTests.QueryJoins;
+var
+  Found: TList<TObject>;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (3, 1)');
+  NewUnitOfWork();
+  { a list joined: one row per item, as in HQL; distinct gives each author once }
+  AssertEquals('Calvino, Calvino, Morante', Writers(FAuthors.CreateQuery('select a from TAuthor a join a.Books b where b.Pages >= 10')));
+  AssertEquals('Morante, Calvino', Writers(FAuthors.CreateQuery(
+    'select distinct a from TAuthor a inner join a.Books as b where b.Pages >= 10 order by a.Name desc')));
+  AssertEquals(3, Int(FAuthors.CreateQuery('select a from TAuthor a join a.Books b where b.Pages >= 10').Count()));
+  AssertEquals(2, Int(FAuthors.CreateQuery('select distinct a from TAuthor a join a.Books b where b.Pages >= 10').Count()));
+  AssertEquals('Calvino', Writers(FAuthors.CreateQuery('select distinct a from TAuthor a join a.Books b order by a.Rating').SetMax(1)));
+  { a left join keeps who has nothing to join; "with" adds a condition to the join }
+  AssertEquals('Buzzati, Calandra', Writers(FAuthors.CreateQuery(
+    'select distinct a from TAuthor a left outer join a.Books b with b.Pages > 15 where b.id is null')));
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery('from TAuthor a join a.Books b with b.Pages > :least').SetInteger('least', 25)));
+  { many to many, and from the joined item onward }
+  AssertEquals('Morante, Buzzati', Writers(FAuthors.CreateQuery(
+    'select distinct a from TAuthor a join a.Favourites f where f.Title = ''Il barone''')));
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery('from TAuthor a join a.Favourites f where f.Author.Name = ''Morante''')));
+  AssertEquals('Morante, Morante, Buzzati', Writers(FAuthors.CreateQuery('from TAuthor a join a.Favourites f')));
+  AssertEquals('Calvino, Morante, Morante, Buzzati, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a left join a.Favourites f')));
+  { two joins of the same list, each with its alias }
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a join a.Favourites one join a.Favourites two where one.Title = ''Il barone'' and two.Title = ''La storia''')));
+  { empty lists and their size, with no join }
+  AssertEquals('Buzzati, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a where a.Books is empty')));
+  AssertEquals('Morante, Buzzati', Writers(FAuthors.CreateQuery('from TAuthor a where a.Favourites is not empty')));
+  AssertEquals('Calvino', Writers(FAuthors.CreateQuery('from TAuthor a where size(a.Books) >= 2')));
+  AssertEquals('Calvino, Morante, Buzzati, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a order by size(a.Books) desc, a.Name')));
+  AssertEquals('Il barone, Il visconte', Shelf(FBooks.CreateQuery('from TBook b where size(b.Author.Books) = 2')));
+  { a linked object joined: inner drops the book with no author, left keeps it }
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b join b.Author a where a.Rating > 4.6')));
+  AssertEquals(3, Int(FBooks.CreateQuery('from TBook b join b.Author a').Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b left join b.Author a').Count()));
+  { fetch: the linked object arrives with the row, the same one for the same author }
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FBooks.CreateQuery('from TBook b left join fetch b.Author order by b.id').List(Found);
+  AssertEquals(4, Found.Count);
+  AssertEquals('Calvino', TBook(Found[0]).Author.Name);
+  AssertTrue(TBook(Found[0]).Author = TBook(Found[1]).Author);
+  AssertEquals('Morante', TBook(Found[2]).Author.Name);
+  AssertTrue(TBook(Found[3]).Author = nil);
+  AssertTrue(TBook(Found[0]).Author = FAuthors.Find(1));
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FBooks.CreateQuery('from TBook b join fetch b.Author where b.Author.Name = ''Calvino'' order by b.Pages desc').List(Found);
+  AssertEquals(2, Found.Count);
+  AssertEquals('Il visconte by Calvino', TBook(Found[0]).Title + ' by ' + TBook(Found[0]).Author.Name);
+  { what is refused }
+  AssertEquals('hql-fetch-list', FaultCode(FAuthors, 'from TAuthor a join fetch a.Books'));
+  AssertEquals('hql-alias-twice', FaultCode(FAuthors, 'from TAuthor a join a.Books a'));
+  AssertEquals('hql-join-value', FaultCode(FBooks, 'from TBook b join b.Title t'));
+  AssertEquals('hql-no-property', FaultCode(FBooks, 'from TBook b join b.Writer w'));
+  AssertEquals('hql-select-alias', FaultCode(FBooks, 'select x from TBook b'));
+  AssertEquals('hql-with-path', FaultCode(FAuthors, 'from TAuthor a join a.Books b with b.Author.Name = ''x'''));
+  AssertEquals('hql-not-list', FaultCode(FBooks, 'from TBook b where b.Author is empty'));
+  AssertEquals('hql-through-list', FaultCode(FAuthors, 'from TAuthor a where a.Books.Title = ''x'''));
+  AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a join where a.id = 1'));
 end;
 
 procedure TPasbernateTests.QueryLanguageOnSqlite;
