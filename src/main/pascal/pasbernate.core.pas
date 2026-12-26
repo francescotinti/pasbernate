@@ -331,6 +331,17 @@ type
     function Flush: Int;
   end;
 
+  { A DAO for a described class, without writing a class for it:
+    Authors := TOrmEntityDao.CreateFor(Database, 'TAuthor'). }
+  TOrmEntityDao = class(TOrmDao)
+  private
+    FTypeName: string;
+  protected
+    function NewEntity: TObject; override;
+  public
+    constructor CreateFor(Database: TOrmDatabase; const TypeName: string);
+  end;
+
 { The entity session of a database session: created the first time it is asked for. }
 function OrmSessionOf(Db: TOrmDatabase): TOrmSession;
 
@@ -531,6 +542,22 @@ begin
     raise OrmFault('key-nullable', [Title, Result.Key.Prop.Name]);
   if Result.Key.Prop.Kind <> okInteger then
     raise OrmFault('key-not-integer', [Title, Result.Key.Prop.Name]);
+end;
+
+constructor TOrmEntityDao.CreateFor(Database: TOrmDatabase; const TypeName: string);
+begin
+  inherited Create(Database);
+  FTypeName := TypeName;
+end;
+
+function TOrmEntityDao.NewEntity: TObject;
+var
+  Described: TOrmClass;
+begin
+  Described := OrmClassNamed(FTypeName);
+  if Described = nil then
+    raise Exception.Create(OrmFaultText('not-described', [FTypeName]));
+  Result := Described.NewObject();
 end;
 
 constructor TOrmDao.Create(Database: TOrmDatabase);

@@ -138,32 +138,6 @@ var
   GOrphans: Boolean;
   GKeyName: string;
 
-procedure AddProperty(Owner: TOrmClass; const Name: string; Kind: TOrmKind);
-var
-  Added: TOrmProperty;
-begin
-  Added := TOrmProperty.Create();
-  Added.Name := Name;
-  Added.LowerName := LowerCase(Name);
-  Added.Kind := Kind;
-  Added.Writable := True;
-  Added.Owner := Owner;
-  Owner.Properties.Add(Added);
-end;
-
-procedure AddNested(Owner: TOrmClass; const Name, TypeName: string; IsList: Boolean);
-var
-  Added: TOrmNested;
-begin
-  Added := TOrmNested.Create();
-  Added.Name := Name;
-  Added.LowerName := LowerCase(Name);
-  Added.TypeName := TypeName;
-  Added.IsList := IsList;
-  Added.Writable := True;
-  Owner.Nested.Add(Added);
-end;
-
 constructor TAuthor.Create;
 begin
   Books := TList<TBook>.Create();
@@ -173,15 +147,14 @@ end;
 
 constructor TAuthorClass.Create;
 begin
-  Properties := TList<TOrmProperty>.Create();
-  Nested := TList<TOrmNested>.Create();
-  AddProperty(Self, 'Id', okInteger);
-  AddProperty(Self, 'Name', okText);
-  AddProperty(Self, 'Note', okText);
-  AddProperty(Self, 'Born', okDate);
-  AddProperty(Self, 'Active', okBoolean);
-  AddProperty(Self, 'Rating', okFloat);
-  AddNested(Self, 'Books', 'TBook', True);
+  inherited Create();
+  AddProperty('Id', okInteger, True, False);
+  AddProperty('Name', okText, True, False);
+  AddProperty('Note', okText, True, False);
+  AddProperty('Born', okDate, True, False);
+  AddProperty('Active', okBoolean, True, False);
+  AddProperty('Rating', okFloat, True, False);
+  AddNested('Books', 'TBook', True, True, False);
 end;
 
 function TAuthorClass.TypeName: string;
@@ -274,13 +247,12 @@ end;
 
 constructor TBookClass.Create;
 begin
-  Properties := TList<TOrmProperty>.Create();
-  Nested := TList<TOrmNested>.Create();
-  AddProperty(Self, 'Id', okInteger);
-  AddProperty(Self, 'Title', okText);
-  AddProperty(Self, 'AuthorId', okInteger);
-  AddProperty(Self, 'Pages', okInteger);
-  AddNested(Self, 'Author', 'TAuthor', False);
+  inherited Create();
+  AddProperty('Id', okInteger, True, False);
+  AddProperty('Title', okText, True, False);
+  AddProperty('AuthorId', okInteger, True, False);
+  AddProperty('Pages', okInteger, True, False);
+  AddNested('Author', 'TAuthor', False, True, False);
 end;
 
 function TBookClass.TypeName: string;
@@ -360,7 +332,10 @@ begin
   if LowerCase(TypeName) = 'tauthor' then
     Result := Authors
   else if LowerCase(TypeName) = 'tbook' then
-    Result := Books;
+    Result := Books
+  else
+    { the classes described by the generator (shelf.orm) }
+    Result := OrmClasses().Find(TypeName);
 end;
 
 function TAuthorDao.NewEntity: TObject;

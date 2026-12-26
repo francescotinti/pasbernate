@@ -58,6 +58,11 @@ type
   public
     Properties: TList<TOrmProperty>;
     Nested: TList<TOrmNested>;
+    { Creates the two lists, empty. }
+    constructor Create;
+    { For whoever writes a descriptor: one more property, one more linked object or list. }
+    procedure AddProperty(const Name: string; Kind: TOrmKind; Writable, Hidden: Boolean);
+    procedure AddNested(const Name, TypeName: string; IsList, Writable, Hidden: Boolean);
     function TypeName: string; virtual; abstract;
     function NewObject: TObject; virtual; abstract;
     { What the class itself declares about how it is stored in a table (its Mapping method). }
@@ -77,6 +82,17 @@ type
   TOrmRegistry = class
   public
     function Find(const TypeName: string): TOrmClass; virtual; abstract;
+  end;
+
+  { The classes in a list: what a program with no registry of its own uses. Fill it at start-up
+    (the units written by the generator do it in their initialization), then only read it. }
+  TOrmClassList = class(TOrmRegistry)
+  private
+    FByName: TDictionary<string, TOrmClass>;
+  public
+    constructor Create;
+    procedure Add(Described: TOrmClass);
+    function Find(const TypeName: string): TOrmClass; override;
   end;
 
   TOrmDialect = (odSqlite, odPostgres, odMysql);
@@ -128,6 +144,8 @@ function OrmInstant(const Value: TInstant): TOrmValue;
 
 { Whoever knows the classes: the host says it once. }
 procedure OrmUseRegistry(Registry: TOrmRegistry);
+{ The list used when the host gives no registry of its own. }
+function OrmClasses: TOrmClassList;
 { nil if nobody describes it. }
 function OrmClassNamed(const TypeName: string): TOrmClass;
 function OrmLoad(Entity: TObject; Found: TOrmProperty): TOrmValue;
@@ -137,6 +155,65 @@ implementation
 
 var
   GRegistry: TOrmRegistry;
+  GClasses: TOrmClassList;
+
+constructor TOrmClass.Create;
+begin
+  Properties := TList<TOrmProperty>.Create();
+  Nested := TList<TOrmNested>.Create();
+end;
+
+procedure TOrmClass.AddProperty(const Name: string; Kind: TOrmKind; Writable, Hidden: Boolean);
+var
+  Added: TOrmProperty;
+begin
+  Added := TOrmProperty.Create();
+  Added.Name := Name;
+  Added.LowerName := LowerCase(Name);
+  Added.Kind := Kind;
+  Added.Writable := Writable;
+  Added.Hidden := Hidden;
+  Added.Owner := Self;
+  Properties.Add(Added);
+end;
+
+procedure TOrmClass.AddNested(const Name, TypeName: string; IsList, Writable, Hidden: Boolean);
+var
+  Added: TOrmNested;
+begin
+  Added := TOrmNested.Create();
+  Added.Name := Name;
+  Added.LowerName := LowerCase(Name);
+  Added.TypeName := TypeName;
+  Added.IsList := IsList;
+  Added.Writable := Writable;
+  Added.Hidden := Hidden;
+  Nested.Add(Added);
+end;
+
+constructor TOrmClassList.Create;
+begin
+  FByName := TDictionary<string, TOrmClass>.Create();
+end;
+
+procedure TOrmClassList.Add(Described: TOrmClass);
+begin
+  FByName[LowerCase(Described.TypeName())] := Described;
+end;
+
+function TOrmClassList.Find(const TypeName: string): TOrmClass;
+begin
+  Result := nil;
+  if not FByName.TryGetValue(LowerCase(TypeName), Result) then
+    Result := nil;
+end;
+
+function OrmClasses: TOrmClassList;
+begin
+  if GClasses = nil then
+    GClasses := TOrmClassList.Create();
+  Result := GClasses;
+end;
 
 function TOrmClass.PropertyNamed(const Name: string): TOrmProperty;
 var
@@ -214,9 +291,10 @@ end;
 
 function OrmClassNamed(const TypeName: string): TOrmClass;
 begin
-  Result := nil;
   if GRegistry <> nil then
-    Result := GRegistry.Find(TypeName);
+    Result := GRegistry.Find(TypeName)
+  else
+    Result := OrmClasses().Find(TypeName);
 end;
 
 function OrmLoad(Entity: TObject; Found: TOrmProperty): TOrmValue;

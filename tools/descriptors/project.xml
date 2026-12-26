@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The generator of the descriptors: from the classes of a program it writes the unit that describes them
+     to pasbernate. The library must be in the local PasBuild repository ("pasbuild install" in the root). -->
+<project>
+  <name>pasbernate-descriptors</name>
+  <version>0.1.0-SNAPSHOT</version>
+  <author>Francesco Tinti e Active Mind Srl</author>
+  <license>MIT</license>
+
+  <compilers>
+    <compiler>
+      <name>blaise</name>
+      <minimumVersion>0.16.2</minimumVersion>
+    </compiler>
+  </compilers>
+
+  <dependencies>
+    <dependency>
+      <name>pasbernate</name>
+      <version>0.1.0-SNAPSHOT</version>
+    </dependency>
+    <dependency>
+      <name>basedb</name>
+      <version>0.1.0-SNAPSHOT</version>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <mainSource>descriptors.pas</mainSource>
+    <executableName>pasbernate-descriptors</executableName>
+  </build>
+</project>

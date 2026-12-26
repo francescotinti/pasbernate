@@ -48,9 +48,10 @@ key is one integer.
       function NewEntity: TObject; override;        // Result := TAuthor.Create();
     end;
 
-The mapping, where a Hibernate user would write annotations or an `hbm.xml` file:
+The mapping, where a Hibernate user would write annotations or an `hbm.xml` file, is a method of the
+class. Having it is what makes the class an entity (the `@Entity` of this library):
 
-    procedure TAuthorClass.Declare(Entity: TObject; Into: TOrmMapping);
+    procedure TAuthor.Mapping(Into: TOrmMapping);
     begin
       Into.Table('authors');                 // columns follow the property names: Name -> name,
       Into.Database('main');                 // AuthorId -> author_id
@@ -82,9 +83,32 @@ a `TOrmClass`: the list of its properties with their types, how to read and writ
 create an object, and the linked objects and lists. Classes are found by name through a
 `TOrmRegistry` given once with `OrmUseRegistry`.
 
-Today a descriptor is written by hand (`src/test/pascal/pasbernate.tests.pas` has two) or by the
-host's own code generator; a generator that writes them from the classes is planned for this
-repository.
+You do not write descriptors: the generator does, from your sources.
+
+    tools/descriptors/target/pasbernate-descriptors --unit=myapp.orm --output=src/main/pascal/myapp.orm.pas \
+        src/main/pascal/models/*.pas
+
+It reads the units, finds the classes with a `Mapping` method (`--all`: every class) and writes one
+unit with their descriptors, which registers them when the program starts: put it in a `uses` clause
+and that is all. Run it before compiling, at every build.
+
+What it describes: the fields and the properties of the `public` and `published` sections, inherited
+ones included, of type `string`, integer, `Boolean`, `Float64`, `TDate`, `TTime`, `TDateTime`,
+`TInstant`; a member that is another mapped class (a linked object) or a `TList` of one (a linked
+list). A member of any other type is left out, and a property with no `write` is taken as computed.
+The class needs a constructor with no parameters.
+
+With PasBuild, `plugins/pasbuild-generate` (a plugin that runs the programs writing sources, since
+PasBuild has no such phase) does it as `pasbuild generate`; in `pasbuild-plugins.properties`, next to
+`project.xml`:
+
+    generate.myapp = path/to/pasbernate-descriptors --unit=myapp.orm --output=src/main/pascal/myapp.orm.pas src/main/pascal/models/*.pas
+
+To build the generator: `./build.sh install` here, then `pasbuild compile` in `tools/descriptors`.
+
+A descriptor can still be written by hand (`src/test/pascal/pasbernate.tests.pas` has two), and a
+program with its own way of describing classes can give its own `TOrmRegistry`. A class can also be
+used with no DAO class of its own: `TOrmEntityDao.CreateFor(Database, 'TAuthor')`.
 
 ## Units
 
@@ -92,8 +116,9 @@ repository.
 |---|---|
 | `pasbernate.core` | `TOrmDao`, `TOrmExample`, `TOrmSession`, the plan of a class (`OrmPlanOf`), cascades |
 | `pasbernate.mapping` | `TOrmMapping`, mappings declared at start-up, `OrmColumnName`, `OrmIsSqlName` |
-| `pasbernate.meta` | the boundary: `TOrmClass` (descriptor), `TOrmRegistry`, `TOrmDatabase` (the port to a database), `TOrmValue` |
+| `pasbernate.meta` | the boundary: `TOrmClass` (descriptor), `TOrmRegistry` and the default list `OrmClasses()`, `TOrmDatabase` (the port to a database), `TOrmValue` |
 | `pasbernate.basedb` | `TOrmBasedb`, the port over basedb connections, with transactions; `EOrmData`, `EOrmDuplicateKey`, `EOrmNotFound` |
+| `pasbernate.generator` | `OrmGenerateDescriptors`: the generator, as a unit (the program in `tools/descriptors` calls it) |
 | `pasbernate.faults` | `EOrmMapping` and the texts: every error has a code and its parts, and a host can give its own texts (`OrmUseTexts`) to show them in another language |
 
 SQL is composed by the library: table and column names come from the mapping and are accepted only
@@ -107,7 +132,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (10 tests)
+    ./build.sh            # compiles and runs the tests: OK (14 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary
