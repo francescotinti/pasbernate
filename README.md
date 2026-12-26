@@ -162,7 +162,7 @@ no proxies, so the program says it: `Need`.
 - It works for a linked object, a list of children and a many-to-many list; only for managed
   objects (a detached one has `LoadReference` and `LoadChildren`).
 
-### The session
+### The session: one door for every class
 
 As in Hibernate, the session is the one door of a unit of work, for every class:
 
@@ -192,7 +192,7 @@ row is the same object whoever reads it: the session, a query, a DAO you wrote. 
 own is still the place for the searches of one class; the session is for the code that works on
 several.
 
-## The query language
+### The query language
 
 A query written as text, about classes and properties instead of tables and columns, in the
 manner of HQL. The DAO translates it with the mapping; the objects it gives are managed by the
