@@ -168,6 +168,8 @@ var
   GVersion: string;
   { a book is only read }
   GReadOnly: Boolean;
+  { one more query with a name for the books, called "broken" ('' = none) }
+  GBrokenQuery: string;
   { the two texts the "active" of an author is stored as, in the column of the note ('' = as a number) }
   GTrueText, GFalseText: string;
   { the table in the middle of the favourite books of an author, and whether its list asks for a cascade }
@@ -332,6 +334,10 @@ begin
     Into.Version(GVersion);
   if GReadOnly then
     Into.ReadOnly();
+  Into.NamedQuery('LongerThan', 'from TBook b where b.Pages > :pages order by b.Pages');
+  Into.NamedQuery('pagesByAuthor', 'select b.Author.Name, sum(b.Pages) from TBook b where b.AuthorId > 0 group by b.Author.Name order by b.Author.Name');
+  if GBrokenQuery <> '' then
+    Into.NamedQuery('broken', GBrokenQuery);
 end;
 
 function TBookClass.Load(Entity: TObject; Found: TOrmProperty): TOrmValue;
@@ -1195,13 +1201,46 @@ begin
   AssertTrue(Found[0] = FBooks.Find(1));
   AssertEquals(3, FBooks.Need(Found[2], 'Author'));
   AssertEquals('Calvino', TBook(Found[1]).Author.Name);
+  { the queries the class declares with a name: read once, used any number of times }
+  AssertEquals('Il visconte, La storia', Shelf(FBooks.NamedQuery('longerthan').SetInteger('pages', 15)));
+  AssertEquals('La storia', Shelf(FBooks.NamedQuery('LongerThan').SetInteger('pages', 25)));
+  AssertEquals('Calvino:30|Morante:30|', Table(FBooks.NamedQuery('pagesByAuthor')));
+  Message := '';
+  try
+    FBooks.NamedQuery('shorterThan');
+  except
+    on E: EOrmMapping do
+      Message := E.Message;
+  end;
+  AssertEquals('TBookDao.NamedQuery: the class TBook declares no query named «shorterThan»', Message);
+  { one that does not hold is said where the mappings are checked: with the name of the query }
+  GBrokenQuery := 'from TBook b where b.Titel = 1';
+  Message := '';
+  try
+    OrmCheckLinks(OrmPlanOf(TBook.Create()));
+  except
+    on E: EOrmMapping do
+      Message := E.Fault + ': ' + E.Message;
+  end;
+  AssertEquals('named-query: TBook: the query «broken»: query, column 20: the class TBook has no property «Titel»', Message);
+  GBrokenQuery := 'from TBook where';
+  Message := '';
+  try
+    OrmPlanOf(TBook.Create());
+  except
+    on E: EOrmMapping do
+      Message := E.Message;
+  end;
+  GBrokenQuery := '';
+  AssertEquals('TBook: the query «broken»: query, column 17: expected a value (a property, a number, a text, a parameter), found the end of the query',
+    Message);
   { what does not hold is said with the column }
   AssertEquals('hql-syntax: query, column 17: expected a value (a property, a number, a text, a parameter), found the end of the query',
     QueryFault('from TBook where'));
   AssertEquals('hql-syntax: query, column 1: expected «from», found «update»', QueryFault('update TBook set Pages = 1'));
   AssertEquals('hql-syntax: query, column 25: expected the end of the query, found «)»', QueryFault('from TBook where id = 1 )'));
   AssertEquals('hql-syntax: query, column 24: expected the closing quote, found the end of the query', QueryFault('from TBook where Title=''x'));
-  AssertEquals('hql-wrong-class: TBookDao.CreateQuery: the query is about TAuthor, this DAO is about TBook', QueryFault('from TAuthor'));
+  AssertEquals('hql-wrong-class: TBookDao: the query is about TAuthor, not about TBook', QueryFault('from TAuthor'));
   AssertEquals('hql-no-property: query, column 20: the class TBook has no property «Titel»', QueryFault('from TBook b where b.Titel = 1'));
   AssertEquals('hql-no-property: query, column 20: the class TAuthor has no property «Nome»', QueryFault('from TBook b where b.Author.Nome = 1'));
   AssertEquals('hql-type: query, column 30: an integer and a text do not go together', QueryFault('from TBook b where b.Pages = ''x'''));

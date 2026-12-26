@@ -177,7 +177,7 @@ initialization
   GEnglish.Add('hql-word-name', 'the name of a property');
   GEnglish.Add('hql-word-class', 'the name of a class');
   GEnglish.Add('hql-word-alias', 'an alias');
-  GEnglish.Add('hql-wrong-class', '%1.CreateQuery: the query is about %2, this DAO is about %3');
+  GEnglish.Add('hql-wrong-class', '%1: the query is about %2, not about %3');
   GEnglish.Add('hql-no-property', 'query, column %1: the class %2 has no property «%3»');
   GEnglish.Add('hql-through-list', 'query, column %1: «%2» is a list: a dot cannot cross it');
   GEnglish.Add('hql-entity-path', 'query, column %1: «%2» is a linked object, not a value: name one of its properties');
@@ -198,6 +198,8 @@ initialization
   GEnglish.Add('hql-not-values', '%1: the query gives objects, not values: read it with List or First');
   GEnglish.Add('hql-count-grouped', '%1: Count is for a query that gives objects and does not group them');
   GEnglish.Add('hql-row-name', 'the row has no value named «%1»');
+  GEnglish.Add('named-query', '%1: the query «%2»: %3');
+  GEnglish.Add('no-named-query', '%1.NamedQuery: the class %2 declares no query named «%3»');
   GEnglish.Add('hql-param-unknown', 'the query has no parameter «:%1»');
   GEnglish.Add('hql-param-missing', 'the parameter «:%1» of the query has no value');
   GEnglish.Add('hql-kind-text', 'a text');

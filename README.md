@@ -229,8 +229,20 @@ Where it differs from HQL, on purpose:
 | subqueries, `update`, `delete`, several classes after `from`, polymorphic queries | not there |
 | `like` and the case of letters | as the database does (MySQL ignores case) |
 
+**Queries with a name.** A class can declare its queries with the mapping, as Hibernate's named
+queries:
+
+    Into.NamedQuery('longerThan', 'from TBook b where b.Pages > :pages order by b.Pages');
+
+    Books.NamedQuery('longerThan').SetInteger('pages', 100).List(Found);
+
+The text is read once, with the mapping, and its names and types are checked where the links are
+(`OrmCheckLinks`, with no database): a query that does not hold stops the program at start-up and
+says its name, instead of failing the day someone uses it.
+
 `HqlParse` (unit `pasbernate.hql`) reads a text into a tree once; `Dao.CreateQueryFor(tree)` makes
-a query from it any number of times: the tree is never written.
+a query from it any number of times: the tree is never written. A query written in the code
+(`CreateQuery`) is read every time: for one that runs often, give it a name.
 
 ### Read-only classes, Booleans as text
 

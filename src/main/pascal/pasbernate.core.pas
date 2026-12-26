@@ -79,6 +79,9 @@ type
     Key: TOrmColumn;
     { the column that counts the writes of the row (optimistic locking); nil if none is declared }
     Version: TOrmColumn;
+    { the queries with a name, read: the names in lowercase and the trees, in the same order }
+    QueryNames: TList<String>;
+    Queries: TList<THqlStatement>;
     { rows of this class are only read: every write is refused, and the session never writes them }
     ReadOnly: Boolean;
     { all of them, key included, in the order of the properties of the class }
@@ -425,6 +428,8 @@ type
     { The same for a text already read (HqlParse): the tree is only read, never written, so one
       tree serves any number of queries. }
     function CreateQueryFor(Statement: THqlStatement): TOrmHql;
+    { A query the class declares with a name (Mapping.NamedQuery): read once, with the mapping. }
+    function NamedQuery(const Name: string): TOrmHql;
     { The same for all the objects of a list, with a single read (not one per object).
       Each object receives its own copy, even when the linked object is the same. }
     procedure LoadReferences(Entities: TList<TObject>; const PropertyName: string);
@@ -541,6 +546,8 @@ type
   TOrmHql = class
   private
     FDao: TOrmDao;
+    FPlan: TOrmPlan;
+    FTitle: string;
     FStatement: THqlStatement;
     FDialect: TOrmDialect;
     FValues: TList<TOrmBound>;
@@ -577,6 +584,8 @@ type
     function Translated(Counting: Boolean): string;
   public
     constructor Create(Dao: TOrmDao; Statement: THqlStatement; Dialect: TOrmDialect);
+    { A query that can only be checked (Check): there is no DAO, hence no database. }
+    constructor CreateToCheck(Plan: TOrmPlan; Statement: THqlStatement);
     function SetText(const Name, Value: string): TOrmHql;
     function SetInteger(const Name: string; Value: Int64): TOrmHql;
     function SetFloat(const Name: string; Value: Float64): TOrmHql;
@@ -683,6 +692,14 @@ begin
     if (Link.OrderBy <> '') and (Related.ColumnOf(Link.OrderBy) = nil) then
       raise OrmFault('order-not-column', [Found.TypeName, Link.Nested.Name, Link.OrderBy, Related.TypeName]);
   end;
+  { the queries with a name: classes, properties and types, with no database }
+  for Index := 0 to Found.Queries.Count - 1 do
+    try
+      TOrmHql.CreateToCheck(Found, Found.Queries[Index]).Check();
+    except
+      on E: EOrmMapping do
+        raise OrmFault('named-query', [Found.TypeName, Found.QueryNames[Index], E.Message]);
+    end;
 end;
 
 function OrmPlanOf(Entity: TObject): TOrmPlan;
@@ -829,6 +846,20 @@ begin
     if (Result.Version = nil) or (Result.Version.Prop.Kind <> okInteger) or (Result.Version = Result.Key)
         or Result.Version.EmptyIsNull then
       raise OrmFault('version-not-integer', [Title, Declared.VersionName()]);
+  end;
+  { the queries with a name are read here; their names and types are checked with the links,
+    when the other classes are known (OrmCheckLinks) }
+  Result.QueryNames := TList<String>.Create();
+  Result.Queries := TList<THqlStatement>.Create();
+  for Index := 0 to Declared.QueryNames().Count - 1 do
+  begin
+    try
+      Result.Queries.Add(HqlParse(Declared.QueryTexts()[Index]));
+    except
+      on E: EOrmMapping do
+        raise OrmFault('named-query', [Title, Declared.QueryNames()[Index], E.Message]);
+    end;
+    Result.QueryNames.Add(Declared.QueryNames()[Index]);
   end;
 end;
 
@@ -1668,10 +1699,18 @@ end;
 
 function TOrmDao.CreateQueryFor(Statement: THqlStatement): TOrmHql;
 begin
-  if LowerCase(Statement.EntityName) <> LowerCase(Plan().TypeName) then
-    raise OrmFault('hql-wrong-class', [Title(), Statement.EntityName, Plan().TypeName]);
   Result := TOrmHql.Create(Self, Statement, Db().Dialect(Plan().Database));
   Result.Check();
+end;
+
+function TOrmDao.NamedQuery(const Name: string): TOrmHql;
+var
+  Found: Int;
+begin
+  Found := Plan().QueryNames.IndexOf(LowerCase(Name));
+  if Found < 0 then
+    raise OrmFault('no-named-query', [Title(), Plan().TypeName, Name]);
+  Result := CreateQueryFor(Plan().Queries[Found]);
 end;
 
 function TOrmDao.CreateQuery(const Text: string): TOrmHql;
@@ -1684,8 +1723,23 @@ end;
 constructor TOrmHql.Create(Dao: TOrmDao; Statement: THqlStatement; Dialect: TOrmDialect);
 begin
   FDao := Dao;
+  FPlan := Dao.Plan();
+  FTitle := Dao.Title();
   FStatement := Statement;
   FDialect := Dialect;
+  FValues := TList<TOrmBound>.Create();
+  FFirst := 0;
+  FMax := -1;
+  FChecking := False;
+end;
+
+constructor TOrmHql.CreateToCheck(Plan: TOrmPlan; Statement: THqlStatement);
+begin
+  FDao := nil;
+  FPlan := Plan;
+  FTitle := Plan.TypeName;
+  FStatement := Statement;
+  FDialect := odSqlite;
   FValues := TList<TOrmBound>.Create();
   FFirst := 0;
   FMax := -1;
@@ -1782,7 +1836,7 @@ function TOrmHql.SetFirst(Offset: Int64): TOrmHql;
 begin
   Result := Self;
   if Offset < 0 then
-    raise OrmFault('negative-range', [FDao.Title()]);
+    raise OrmFault('negative-range', [FTitle]);
   FFirst := Offset;
 end;
 
@@ -1790,7 +1844,7 @@ function TOrmHql.SetMax(Limit: Int64): TOrmHql;
 begin
   Result := Self;
   if Limit < 0 then
-    raise OrmFault('negative-range', [FDao.Title()]);
+    raise OrmFault('negative-range', [FTitle]);
   FMax := Limit;
 end;
 
@@ -2048,7 +2102,7 @@ begin
   end;
   Item := TOrmBound.Create();
   Item.Param := 'h' + IntToStr(FBound.Count);
-  Item.What := FDao.Title() + '.CreateQuery';
+  Item.What := FTitle + '.CreateQuery';
   Item.Kind := Kind;
   Item.Value := Value;
   FBound.Add(Item);
@@ -2394,7 +2448,7 @@ begin
   Main.Alias := 't0';
   Main.Name := FStatement.Alias;
   Main.Path := '';
-  Main.Plan := FDao.Plan();
+  Main.Plan := FPlan;
   Main.Parent := nil;
   Main.Link := nil;
   Main.JoinSql := '';
@@ -2505,6 +2559,8 @@ end;
 
 procedure TOrmHql.Check;
 begin
+  if LowerCase(FStatement.EntityName) <> LowerCase(FPlan.TypeName) then
+    raise OrmFault('hql-wrong-class', [FTitle, FStatement.EntityName, FPlan.TypeName]);
   FChecking := True;
   try
     Translated(False);
@@ -2518,7 +2574,7 @@ var
   Sql: string;
 begin
   if IsEntityQuery() then
-    raise OrmFault('hql-not-values', [FDao.Title()]);
+    raise OrmFault('hql-not-values', [FTitle]);
   Sql := Translated(False);
   if (FMax < 0) and (FFirst = 0) then
     FDao.ReadValues(Sql, FBound, FColumns, FNames, 0, -1, Into)
@@ -2535,7 +2591,7 @@ var
 begin
   Result := nil;
   if IsEntityQuery() then
-    raise OrmFault('hql-not-values', [FDao.Title()]);
+    raise OrmFault('hql-not-values', [FTitle]);
   Found := TList<TOrmRow>.Create();
   Sql := Translated(False);
   FDao.ReadValues(Sql, FBound, FColumns, FNames, FFirst, 1, Found);
@@ -2548,7 +2604,7 @@ var
   Sql: string;
 begin
   if not IsEntityQuery() then
-    raise OrmFault('hql-not-entities', [FDao.Title()]);
+    raise OrmFault('hql-not-entities', [FTitle]);
   Sql := Translated(False);
   if (FMax < 0) and (FFirst = 0) then
     FDao.ReadComposed(Sql, FBound, Fetches(), 0, -1, Into)
@@ -2565,7 +2621,7 @@ var
 begin
   Result := nil;
   if not IsEntityQuery() then
-    raise OrmFault('hql-not-entities', [FDao.Title()]);
+    raise OrmFault('hql-not-entities', [FTitle]);
   Found := TList<TObject>.Create();
   Sql := Translated(False);
   FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, 1, Found);
@@ -2578,7 +2634,7 @@ var
   Sql: string;
 begin
   if not IsEntityQuery() or (FStatement.Groups.Count > 0) or (FStatement.Having <> nil) then
-    raise OrmFault('hql-count-grouped', [FDao.Title()]);
+    raise OrmFault('hql-count-grouped', [FTitle]);
   Sql := Translated(True);
   Result := FDao.CountComposed(Sql, FBound);
 end;

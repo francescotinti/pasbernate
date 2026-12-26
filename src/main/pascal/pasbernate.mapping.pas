@@ -44,6 +44,7 @@ type
     FBooleans, FTrueTexts, FFalseTexts: TList<String>;
     function IndexOfBoolean(const Name: string): Int;
     FProperties, FColumns, FSkipped, FEmptyIsNull: TList<String>;
+    FQueryNames, FQueryTexts: TList<String>;
     function IndexOfProperty(const Name: string): Int;
   public
     constructor Create;
@@ -111,6 +112,14 @@ type
       Hibernate's delete-orphan. }
     procedure DeleteOrphans(const PropertyName: string);
     function Associations: TList<TOrmAssociation>;
+    { A query of the class with a name (pasbernate.hql), in the manner of Hibernate's named
+      queries: Dao.NamedQuery(Name) gives it ready for its parameters. It is read and checked with
+      the mapping, so a text that does not hold stops the program where the mappings are
+      checked, not the page that would use it. The last one said with a name is the one that counts. }
+    procedure NamedQuery(const Name, Text: string);
+    { The names, in lowercase, and the texts, in the same order. }
+    function QueryNames: TList<String>;
+    function QueryTexts: TList<String>;
     { What Other declares replaces what is declared here: table, database and key
       if it gives them, and property by property; the rest stays. }
     procedure ReplaceWith(Other: TOrmMapping);
@@ -226,6 +235,32 @@ begin
   FBooleans := TList<String>.Create();
   FTrueTexts := TList<String>.Create();
   FFalseTexts := TList<String>.Create();
+  FQueryNames := TList<String>.Create();
+  FQueryTexts := TList<String>.Create();
+end;
+
+procedure TOrmMapping.NamedQuery(const Name, Text: string);
+var
+  Found: Int;
+begin
+  Found := FQueryNames.IndexOf(LowerCase(Name));
+  if Found >= 0 then
+    FQueryTexts[Found] := Text
+  else
+  begin
+    FQueryNames.Add(LowerCase(Name));
+    FQueryTexts.Add(Text);
+  end;
+end;
+
+function TOrmMapping.QueryNames: TList<String>;
+begin
+  Result := FQueryNames;
+end;
+
+function TOrmMapping.QueryTexts: TList<String>;
+begin
+  Result := FQueryTexts;
 end;
 
 procedure TOrmMapping.Associate(const PropertyName, By, OrderBy: string; IsList: Boolean);
@@ -472,6 +507,8 @@ begin
     FAssociations[FAssociations.Count - 1].OwnColumn := Other.FAssociations[Index].OwnColumn;
     FAssociations[FAssociations.Count - 1].OtherColumn := Other.FAssociations[Index].OtherColumn;
   end;
+  for Index := 0 to Other.FQueryNames.Count - 1 do
+    NamedQuery(Other.FQueryNames[Index], Other.FQueryTexts[Index]);
 end;
 
 function TOrmMapping.TableName: string;
