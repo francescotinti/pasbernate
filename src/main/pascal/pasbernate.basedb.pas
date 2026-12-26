@@ -119,7 +119,7 @@ end;
 procedure TOrmBasedb.Commit(const Database: string);
 begin
   if FAttached <> nil then
-    TOrmSession(FAttached).BeforeCommit(Self, Database);
+    TOrmIdentityMap(FAttached).BeforeCommit(Self, Database);
   Close();
   Connection(Database).Commit();
 end;
@@ -129,7 +129,7 @@ begin
   Close();
   Connection(Database).Rollback();
   if FAttached <> nil then
-    TOrmSession(FAttached).AfterRollback(Database);
+    TOrmIdentityMap(FAttached).AfterRollback(Database);
 end;
 
 procedure TOrmBasedb.Transact(const Database: string; Work: TOrmWork);

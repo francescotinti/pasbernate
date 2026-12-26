@@ -20,7 +20,7 @@
 
    Two ways of reading. Get, Load, FindFiltered and the other classic ones give detached objects:
    two Gets give two objects, and nobody remembers them. Find, Require, Query and QueryFirst give
-   objects managed by the entity session (TOrmSession, Hibernate's Session): within a unit of
+   objects managed by the entity session (TOrmIdentityMap, Hibernate's Session): within a unit of
    work (e.g. a web request) the same row is the same object, for all the DAOs working on the
    same database session. The session lives as long as the unit of work and never passes to
    another one.
@@ -278,7 +278,7 @@ type
   { The objects managed during a unit of work (e.g. a web request, or one run of a job): there is
     only one per class and key. It is attached to the database session (TOrmDatabase.Attach), so
     the DAOs of one unit of work share it; it is not created by hand: the DAO methods use it. }
-  TOrmSession = class
+  TOrmIdentityMap = class
   private
     FByKey: TOrderedDictionary<string, TOrmTracked>;
     { the same ones, in the order in which they became managed }
@@ -323,7 +323,7 @@ type
   private
     FPlan: TOrmPlan;
     FDatabase: TOrmDatabase;
-    function Entities: TOrmSession;
+    function Entities: TOrmIdentityMap;
     { True if Entity is the very object the session manages for its key. }
     function IsFollowed(Entity: TObject): Boolean;
     procedure NeedFollowed(Entity: TObject; const What: string);
@@ -501,6 +501,51 @@ type
     constructor CreateFor(Database: TOrmDatabase; const TypeName: string);
   end;
 
+  { The session, as in Hibernate: the one door of a unit of work, for every class.
+      Session := TOrmSession.Create(Database);
+      Session.CreateQuery('from TBook b where b.Author.Name = :name').SetText('name', 'Calvino').List(Found);
+      Book := TBook(Session.Get('TBook', 7));
+      Session.Persist(Another);  Session.Remove(Book);  Session.Flush();
+    The class of a query is the one after "from"; that of an object is its own. Behind there is a
+    DAO per class (DaoOf), made the first time it is needed, and the identity map of the database
+    session: an object read here is the same object a DAO of that class gives, and the other way
+    round. A session is light: it holds no rows, the identity map does. }
+  TOrmSession = class
+  private
+    FDatabase: TOrmDatabase;
+    FDaos: TOrderedDictionary<string, TOrmDao>;
+    function DaoOfEntity(Entity: TObject; const What: string): TOrmDao;
+  public
+    constructor Create(Database: TOrmDatabase);
+    { The DAO of a class, by the name of the class (case-insensitive): for what the session
+      does not offer itself (by example, CountBy…). An error if nobody describes the class. }
+    function DaoOf(const TypeName: string): TOrmDao;
+    { A written query on any class: Hibernate's session.createQuery. }
+    function CreateQuery(const Text: string): TOrmHql;
+    { A query the class declares with a name (Mapping.NamedQuery). }
+    function NamedQuery(const TypeName, Name: string): TOrmHql;
+    { The object of that row, the same at every call; nil if the row is not there (Hibernate's get). }
+    function Get(const TypeName: string; Key: Int64): TObject;
+    { Like Get, but the row must be there: the host's "row not found" error otherwise. }
+    function Require(const TypeName: string; Key: Int64): TObject;
+    { A new object becomes a row and is managed from here on; gives the key. }
+    function Persist(Entity: TObject): Int64;
+    { The row of a managed object is deleted at the next Flush (or at the commit). }
+    procedure Remove(Entity: TObject);
+    function Refresh(Entity: TObject): Boolean;
+    procedure Evict(Entity: TObject);
+    function Contains(Entity: TObject): Boolean;
+    { A link of a managed object, loaded when needed (TOrmDao.Need). }
+    function Need(Entity: TObject; const PropertyName: string): Int;
+    { Writes what changed in the managed objects, on every database: how many rows. }
+    function Flush: Int;
+    { Forgets every managed object. }
+    procedure Clear;
+    { How many objects are managed; what Flush would write, as a text ('' if nothing). }
+    function Count: Int;
+    function Unwritten: string;
+  end;
+
   { A table of a written query: the one of the class, or one reached through a link. }
   THqlTable = class
   public
@@ -617,7 +662,7 @@ type
   end;
 
 { The entity session of a database session: created the first time it is asked for. }
-function OrmSessionOf(Db: TOrmDatabase): TOrmSession;
+function OrmIdentityMapOf(Db: TOrmDatabase): TOrmIdentityMap;
 
 { The associations of a plan checked all the way: the linked class exists, has a table, and the
   link is one of its integer columns. An error: EOrmMapping. (OrmPlanOf does not do it, because
@@ -871,6 +916,108 @@ constructor TOrmEntityDao.CreateFor(Database: TOrmDatabase; const TypeName: stri
 begin
   inherited Create(Database);
   FTypeName := TypeName;
+end;
+
+constructor TOrmSession.Create(Database: TOrmDatabase);
+begin
+  FDatabase := Database;
+  FDaos := TOrderedDictionary<string, TOrmDao>.Create();
+end;
+
+function TOrmSession.DaoOf(const TypeName: string): TOrmDao;
+var
+  Described: TOrmClass;
+begin
+  Result := nil;
+  if FDaos.TryGetValue(LowerCase(TypeName), Result) then
+    Exit;
+  Described := OrmClassNamed(TypeName);
+  if Described = nil then
+    raise OrmFault('session-no-class', [TypeName]);
+  Result := TOrmEntityDao.CreateFor(FDatabase, Described.TypeName());
+  FDaos.Add(LowerCase(TypeName), Result);
+end;
+
+function TOrmSession.DaoOfEntity(Entity: TObject; const What: string): TOrmDao;
+begin
+  if Entity = nil then
+    raise OrmFault('no-entity', ['Session', What]);
+  Result := DaoOf(Entity.ClassName);
+end;
+
+function TOrmSession.CreateQuery(const Text: string): TOrmHql;
+var
+  Statement: THqlStatement;
+begin
+  Statement := HqlParse(Text);
+  if OrmClassNamed(Statement.EntityName) = nil then
+    raise OrmFault('hql-unknown-class', [IntToStr(Statement.ClassPosition + 1), Statement.EntityName]);
+  Result := DaoOf(Statement.EntityName).CreateQueryFor(Statement);
+end;
+
+function TOrmSession.NamedQuery(const TypeName, Name: string): TOrmHql;
+begin
+  Result := DaoOf(TypeName).NamedQuery(Name);
+end;
+
+function TOrmSession.Get(const TypeName: string; Key: Int64): TObject;
+begin
+  Result := DaoOf(TypeName).Find(Key);
+end;
+
+function TOrmSession.Require(const TypeName: string; Key: Int64): TObject;
+begin
+  Result := DaoOf(TypeName).Require(Key);
+end;
+
+function TOrmSession.Persist(Entity: TObject): Int64;
+begin
+  Result := DaoOfEntity(Entity, 'Persist').Persist(Entity);
+end;
+
+procedure TOrmSession.Remove(Entity: TObject);
+begin
+  DaoOfEntity(Entity, 'Remove').Remove(Entity);
+end;
+
+function TOrmSession.Refresh(Entity: TObject): Boolean;
+begin
+  Result := DaoOfEntity(Entity, 'Refresh').Refresh(Entity);
+end;
+
+procedure TOrmSession.Evict(Entity: TObject);
+begin
+  DaoOfEntity(Entity, 'Evict').Evict(Entity);
+end;
+
+function TOrmSession.Contains(Entity: TObject): Boolean;
+begin
+  Result := DaoOfEntity(Entity, 'Contains').Contains(Entity);
+end;
+
+function TOrmSession.Need(Entity: TObject; const PropertyName: string): Int;
+begin
+  Result := DaoOfEntity(Entity, 'Need').Need(Entity, PropertyName);
+end;
+
+function TOrmSession.Flush: Int;
+begin
+  Result := OrmIdentityMapOf(FDatabase).Flush(FDatabase, '');
+end;
+
+procedure TOrmSession.Clear;
+begin
+  OrmIdentityMapOf(FDatabase).Clear();
+end;
+
+function TOrmSession.Count: Int;
+begin
+  Result := OrmIdentityMapOf(FDatabase).Count();
+end;
+
+function TOrmSession.Unwritten: string;
+begin
+  Result := OrmIdentityMapOf(FDatabase).Unwritten();
 end;
 
 function TOrmEntityDao.NewEntity: TObject;
@@ -3407,26 +3554,26 @@ end;
 
 { ---------- the entity session ---------- }
 
-constructor TOrmSession.Create;
+constructor TOrmIdentityMap.Create;
 begin
   FByKey := TOrderedDictionary<string, TOrmTracked>.Create();
   FAll := TList<TOrmTracked>.Create();
   FCount := 0;
 end;
 
-function TOrmSession.NameOf(const TypeName: string; Key: Int64): string;
+function TOrmIdentityMap.NameOf(const TypeName: string; Key: Int64): string;
 begin
   Result := LowerCase(TypeName) + '#' + IntToStr(Key);
 end;
 
-function TOrmSession.Find(const TypeName: string; Key: Int64): TOrmTracked;
+function TOrmIdentityMap.Find(const TypeName: string; Key: Int64): TOrmTracked;
 begin
   Result := nil;
   if not FByKey.TryGetValue(NameOf(TypeName, Key), Result) then
     Result := nil;
 end;
 
-function TOrmSession.Track(Plan: TOrmPlan; Entity: TObject; Key: Int64): TOrmTracked;
+function TOrmIdentityMap.Track(Plan: TOrmPlan; Entity: TObject; Key: Int64): TOrmTracked;
 begin
   if Find(Plan.TypeName, Key) = nil then
     FCount := FCount + 1;
@@ -3444,7 +3591,7 @@ begin
   FAll.Add(Result);
 end;
 
-procedure TOrmSession.Remember(Found: TOrmTracked);
+procedure TOrmIdentityMap.Remember(Found: TOrmTracked);
 var
   Index: Int;
 begin
@@ -3457,7 +3604,7 @@ begin
 end;
 
 { The columns of the plan (by position) whose value is no longer the remembered one. }
-function TOrmSession.ChangedColumns(Found: TOrmTracked): TList<Int>;
+function TOrmIdentityMap.ChangedColumns(Found: TOrmTracked): TList<Int>;
 var
   Index: Int;
 begin
@@ -3476,7 +3623,7 @@ begin
   end;
 end;
 
-procedure TOrmSession.WriteChanges(Db: TOrmDatabase; Found: TOrmTracked; Changed: TList<Int>);
+procedure TOrmIdentityMap.WriteChanges(Db: TOrmDatabase; Found: TOrmTracked; Changed: TList<Int>);
 var
   Position: Int;
   Pairs, Condition: string;
@@ -3536,7 +3683,7 @@ begin
 end;
 
 { The row goes only if it still has the version the session read; a row already gone is not an error. }
-procedure TOrmSession.RemoveVersioned(Db: TOrmDatabase; Found: TOrmTracked);
+procedure TOrmIdentityMap.RemoveVersioned(Db: TOrmDatabase; Found: TOrmTracked);
 var
   ReadVersion: Int64;
 begin
@@ -3553,12 +3700,12 @@ begin
     Db.Stale(OrmFaultText('row-stale', [Found.Plan.TypeName, Found.Plan.Key.Column, IntToStr(Found.Key), IntToStr(ReadVersion)]));
 end;
 
-procedure TOrmSession.KnowList(Found: TOrmTracked; const PropertyName: string; Keys: TList<Int64>);
+procedure TOrmIdentityMap.KnowList(Found: TOrmTracked; const PropertyName: string; Keys: TList<Int64>);
 begin
   Found.Known[LowerCase(PropertyName)] := Keys;
 end;
 
-function TOrmSession.CascadeLink(Db: TOrmDatabase; Found: TOrmTracked; Link: TOrmLink): Int;
+function TOrmIdentityMap.CascadeLink(Db: TOrmDatabase; Found: TOrmTracked; Link: TOrmLink): Int;
 var
   Related: TOrmPlan;
   RelatedClass, OwnClass: TOrmClass;
@@ -3646,7 +3793,7 @@ begin
   Found.Known[Link.Nested.LowerName] := After;
 end;
 
-function TOrmSession.Cascade(Db: TOrmDatabase; Found: TOrmTracked): Int;
+function TOrmIdentityMap.Cascade(Db: TOrmDatabase; Found: TOrmTracked): Int;
 var
   Index: Int;
 begin
@@ -3660,7 +3807,7 @@ end;
 
 { A many-to-many list the session knows: the rows in the middle for the items that entered the
   list are inserted, those of the items that left are deleted. The items are not written. }
-function TOrmSession.SyncThrough(Db: TOrmDatabase; Found: TOrmTracked; Link: TOrmLink): Int;
+function TOrmIdentityMap.SyncThrough(Db: TOrmDatabase; Found: TOrmTracked; Link: TOrmLink): Int;
 var
   Related: TOrmPlan;
   RelatedClass, OwnClass: TOrmClass;
@@ -3706,7 +3853,7 @@ begin
 end;
 
 { Before deleting the row of Found: the rows of its lists declared with cascade "all". }
-procedure TOrmSession.RemoveChildren(Db: TOrmDatabase; Found: TOrmTracked);
+procedure TOrmIdentityMap.RemoveChildren(Db: TOrmDatabase; Found: TOrmTracked);
 var
   Index, Position: Int;
   Link: TOrmLink;
@@ -3744,7 +3891,7 @@ begin
   end;
 end;
 
-function TOrmSession.Flush(Db: TOrmDatabase; const OnlyDatabase: string): Int;
+function TOrmIdentityMap.Flush(Db: TOrmDatabase; const OnlyDatabase: string): Int;
 var
   Index: Int;
   Found: TOrmTracked;
@@ -3802,18 +3949,18 @@ begin
   end;
 end;
 
-procedure TOrmSession.BeforeCommit(Db: TOrmDatabase; const Conn: string);
+procedure TOrmIdentityMap.BeforeCommit(Db: TOrmDatabase; const Conn: string);
 begin
   Flush(Db, Conn);
 end;
 
-procedure TOrmSession.AfterRollback(const Conn: string);
+procedure TOrmIdentityMap.AfterRollback(const Conn: string);
 begin
   { what the objects say is no longer what the database has: start over }
   Clear();
 end;
 
-function TOrmSession.Unwritten: string;
+function TOrmIdentityMap.Unwritten: string;
 var
   Index, Position: Int;
   Found: TOrmTracked;
@@ -3848,7 +3995,7 @@ begin
   end;
 end;
 
-procedure TOrmSession.Forget(const TypeName: string; Key: Int64);
+procedure TOrmIdentityMap.Forget(const TypeName: string; Key: Int64);
 begin
   if Find(TypeName, Key) = nil then
     Exit;
@@ -3858,28 +4005,28 @@ begin
   FCount := FCount - 1;
 end;
 
-procedure TOrmSession.Clear;
+procedure TOrmIdentityMap.Clear;
 begin
   FAll := TList<TOrmTracked>.Create();
   FByKey := TOrderedDictionary<string, TOrmTracked>.Create();
   FCount := 0;
 end;
 
-function TOrmSession.Count: Int;
+function TOrmIdentityMap.Count: Int;
 begin
   Result := FCount;
 end;
 
-function OrmSessionOf(Db: TOrmDatabase): TOrmSession;
+function OrmIdentityMapOf(Db: TOrmDatabase): TOrmIdentityMap;
 begin
   if Db.Attached() = nil then
-    Db.Attach(TOrmSession.Create());
-  Result := TOrmSession(Db.Attached());
+    Db.Attach(TOrmIdentityMap.Create());
+  Result := TOrmIdentityMap(Db.Attached());
 end;
 
-function TOrmDao.Entities: TOrmSession;
+function TOrmDao.Entities: TOrmIdentityMap;
 begin
-  Result := OrmSessionOf(Db());
+  Result := OrmIdentityMapOf(Db());
 end;
 
 function TOrmDao.IsFollowed(Entity: TObject): Boolean;

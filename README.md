@@ -13,7 +13,8 @@ so that the code reads familiar.
 
 | Hibernate | pasbernate |
 |---|---|
-| `Session` | `TOrmSession`, the entity session of one unit of work; you reach it through a DAO |
+| `Session` | `TOrmSession`: `CreateQuery`, `Get`, `Persist`, `Remove`, `Flush` for every class, from one door |
+| the persistence context (first-level cache) | `TOrmIdentityMap`, one per unit of work, behind the session and the DAOs |
 | `session.find(Class, id)` | `Dao.Find(Key)` (nil if there is no row), `Dao.Require(Key)` (raises) |
 | `session.persist(entity)` | `Dao.Persist(Entity)` |
 | `session.remove(entity)` | `Dao.Remove(Entity)` |
@@ -161,7 +162,37 @@ no proxies, so the program says it: `Need`.
 - It works for a linked object, a list of children and a many-to-many list; only for managed
   objects (a detached one has `LoadReference` and `LoadChildren`).
 
-### The query language
+### The session
+
+As in Hibernate, the session is the one door of a unit of work, for every class:
+
+    Session := TOrmSession.Create(Database);
+    Session.CreateQuery('from TBook b where b.Author.Name = :name order by b.Title')
+      .SetText('name', 'Calvino').List(Found);
+    Book := TBook(Session.Get('TBook', 7));       { nil if the row is not there; Require raises }
+    Book.Pages := 120;
+    Session.Persist(Another);                     { a new row; the object is managed from here on }
+    Session.Remove(Old);
+    Session.Flush();                              { only the changed columns; inside Transact the commit does it }
+
+| Hibernate | here |
+|---|---|
+| `session.createQuery(hql)` | `Session.CreateQuery(text)`: the class is the one after `from` |
+| `session.getNamedQuery(name)` | `Session.NamedQuery('TBook', 'longerThan')`: names belong to a class |
+| `session.get(Book.class, 7)` | `Session.Get('TBook', 7)`: the class by name |
+| `session.load` / `getReference` | `Session.Require('TBook', 7)`: reads at once, an error if the row is not there (no proxies) |
+| `persist`, `remove`, `refresh`, `evict`, `contains`, `flush`, `clear` | the same names |
+| `Hibernate.initialize(a.getBooks())` | `Session.Need(Author, 'Books')` |
+| `session.beginTransaction()` | on the database: `Database.Transact('main', @Work)`, `BeginTransaction`, `Commit`, `Rollback` |
+| `merge`, `lock`, `saveOrUpdate` | not on the session; `SaveOrUpdate` is on the DAO |
+
+A session is light: it holds a DAO per class (`Session.DaoOf('TBook')`, for search by example and the
+rest) and no rows. The managed objects are in the identity map of the database session, so the same
+row is the same object whoever reads it: the session, a query, a DAO you wrote. A DAO class of your
+own is still the place for the searches of one class; the session is for the code that works on
+several.
+
+## The query language
 
 A query written as text, about classes and properties instead of tables and columns, in the
 manner of HQL. The DAO translates it with the mapping; the objects it gives are managed by the
@@ -294,7 +325,7 @@ used with no DAO class of its own: `TOrmEntityDao.CreateFor(Database, 'TAuthor')
 
 | Unit | What it holds |
 |---|---|
-| `pasbernate.core` | `TOrmDao`, `TOrmHql` (a written query), `TOrmExample`, `TOrmSession`, the plan of a class (`OrmPlanOf`), cascades |
+| `pasbernate.core` | `TOrmSession`, `TOrmDao`, `TOrmHql` (a written query), `TOrmExample`, `TOrmIdentityMap`, the plan of a class (`OrmPlanOf`), cascades |
 | `pasbernate.hql` | the query language: `HqlParse` reads a text into a tree (no classes, no database) |
 | `pasbernate.mapping` | `TOrmMapping`, mappings declared at start-up, `OrmColumnName`, `OrmIsSqlName` |
 | `pasbernate.meta` | the boundary: `TOrmClass` (descriptor), `TOrmRegistry` and the default list `OrmClasses()`, `TOrmDatabase` (the port to a database), `TOrmValue` |
@@ -313,7 +344,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (22 tests)
+    ./build.sh            # compiles and runs the tests: OK (23 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

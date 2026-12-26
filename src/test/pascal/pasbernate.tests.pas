@@ -123,6 +123,7 @@ type
     function FaultCode(Dao: TOrmDao; const Text: string): string;
     procedure QueryJoins;
     procedure QueryValues;
+    procedure TheSession;
     function Table(Query: TOrmHql): string;
     function Titles(Books: TList<TBook>): string;
     function Refused(const What: string; Given: TBook): string;
@@ -151,6 +152,7 @@ type
     procedure QueryLanguageOnSqlite;
     procedure QueryJoinsOnSqlite;
     procedure QueryValuesOnSqlite;
+    procedure TheSessionOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -967,15 +969,15 @@ begin
   AssertTrue(First = Again);
   AssertTrue(FAuthors.Find(99) = nil);
   AssertTrue(FAuthors.Contains(First));
-  AssertEquals(1, OrmSessionOf(FDatabase).Count());
+  AssertEquals(1, OrmIdentityMapOf(FDatabase).Count());
   { Flush writes only what changed: a column changed behind the session's back survives }
   Run('update pb_authors set note = ''behind'' where id = 1');
   First.Rating := 5.0;
-  AssertEquals('TAuthor 1 (Rating)', OrmSessionOf(FDatabase).Unwritten());
+  AssertEquals('TAuthor 1 (Rating)', OrmIdentityMapOf(FDatabase).Unwritten());
   AssertEquals(1, FAuthors.Flush());
   AssertEquals(0, FAuthors.Flush());
   AssertEquals(1, Int(Number('select count(*) from pb_authors where id = 1 and note = ''behind'' and rating > 4.9')));
-  AssertEquals('', OrmSessionOf(FDatabase).Unwritten());
+  AssertEquals('', OrmIdentityMapOf(FDatabase).Unwritten());
   AssertTrue(FAuthors.Refresh(First));
   AssertEquals('behind', First.Note);
   { the end of a transaction writes; a failed one forgets }
@@ -991,7 +993,7 @@ begin
   end;
   AssertEquals('stop', Message);
   AssertEquals(0, Int(Number('select count(*) from pb_authors where name = ''Never written''')));
-  AssertEquals(0, OrmSessionOf(FDatabase).Count());
+  AssertEquals(0, OrmIdentityMapOf(FDatabase).Count());
   { new, removed, and found by a query }
   Again := Author('Sciascia', 1921, 4.4);
   AssertTrue(FAuthors.Persist(Again) > 0);
@@ -1002,7 +1004,7 @@ begin
   AssertTrue(Found[2] = Again);
   FAuthors.Remove(Again);
   AssertFalse(FAuthors.Contains(Again));
-  AssertEquals('TAuthor ' + IntToStr(Again.Id) + ' (to remove)', OrmSessionOf(FDatabase).Unwritten());
+  AssertEquals('TAuthor ' + IntToStr(Again.Id) + ' (to remove)', OrmIdentityMapOf(FDatabase).Unwritten());
   AssertEquals(1, FAuthors.Flush());
   AssertEquals(0, Int(Number('select count(*) from pb_authors where name = ''Sciascia''')));
   { a managed row that someone else removed }
@@ -1018,7 +1020,7 @@ begin
   end;
   AssertEquals('TAuthor: the row with id = 2 is no longer there: what changed in the object cannot be written', Message);
   FAuthors.Clear();
-  AssertEquals(0, OrmSessionOf(FDatabase).Count());
+  AssertEquals(0, OrmIdentityMapOf(FDatabase).Count());
 end;
 
 procedure TPasbernateTests.CascadeWork;
@@ -1481,7 +1483,7 @@ begin
   Fixed := TBook(FBooks.Require(1));
   AssertEquals('Fixed', Fixed.Title);
   Fixed.Title := 'Changed';
-  AssertEquals('', OrmSessionOf(FDatabase).Unwritten());
+  AssertEquals('', OrmIdentityMapOf(FDatabase).Unwritten());
   AssertEquals(0, FBooks.Flush());
   AssertEquals('TBook is read-only: Remove is refused', Refused('Remove', Fixed));
   AssertEquals('TBook is read-only: Update is refused', Refused('Update', Fixed));
@@ -1656,6 +1658,8 @@ begin
   QueryJoins();
   Open(Address);
   QueryValues();
+  Open(Address);
+  TheSession();
   Run('drop table pb_books');
   Run('drop table pb_authors');
   Run('drop table pb_favourites');
@@ -1719,6 +1723,81 @@ procedure TPasbernateTests.NeedOnSqlite;
 begin
   Open(FFolder + '/need.sqlite');
   NeedLoadsTogether();
+end;
+
+procedure TPasbernateTests.TheSessionOnSqlite;
+begin
+  Open(FFolder + '/session.sqlite');
+  TheSession();
+end;
+
+{ The session as the one door: queries on any class, objects by key, writes. }
+procedure TPasbernateTests.TheSession;
+var
+  Session: TOrmSession;
+  Calvino: TAuthor;
+  Written: TBook;
+  Message: string;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  NewUnitOfWork();
+  Session := TOrmSession.Create(FDatabase);
+  { a query on any class, from the same door: the class is the one after "from" }
+  AssertEquals('Il barone, Il visconte', Shelf(Session.CreateQuery('from TBook b where b.Author.Name = :name order by b.Title')
+    .SetText('name', 'Calvino')));
+  AssertEquals('Buzzati', Writers(Session.CreateQuery('from tauthor a where a.id = 3')));
+  AssertEquals(4, Int(Session.CreateQuery('select count(*) from TBook').FirstRow().AsInteger(0)));
+  AssertEquals('Il visconte, La storia', Shelf(Session.NamedQuery('TBook', 'longerThan').SetInteger('pages', 15)));
+  { the same row is the same object, whoever reads it: the session, a query, a DAO }
+  Calvino := TAuthor(Session.Get('TAuthor', 1));
+  AssertTrue(Calvino = FAuthors.Find(1));
+  AssertTrue(TBook(Session.CreateQuery('from TBook b join fetch b.Author where b.Pages = 10').First()).Author = Calvino);
+  AssertTrue(Session.Get('tbook', 999) = nil);
+  AssertTrue(Session.Contains(Calvino));
+  AssertEquals(2, Session.Need(Calvino, 'Books') * Calvino.Books.Count);
+  { what changes is written by Flush, only the changed columns }
+  Calvino.Rating := 5.0;
+  AssertEquals('TAuthor 1 (Rating)', Session.Unwritten());
+  AssertEquals(1, Session.Flush());
+  AssertEquals('', Session.Unwritten());
+  { a new object becomes a row, a removed one goes at the Flush }
+  Written := Book('Marcovaldo', 1, 40);
+  AssertTrue(Session.Persist(Written) > 0);
+  AssertTrue(Session.Contains(Written));
+  AssertEquals(3, Int(Session.CreateQuery('from TBook b where b.Author.id = 1').Count()));
+  Session.Remove(Written);
+  Session.Flush();
+  AssertEquals(2, Int(Session.CreateQuery('from TBook b where b.Author.id = 1').Count()));
+  Session.Clear();
+  AssertEquals(0, Session.Count());
+  AssertTrue(Abs(TAuthor(Session.Require('TAuthor', 1)).Rating - 5.0) < 0.001);
+  { what is not there }
+  Message := '';
+  try
+    Session.CreateQuery('from TNobody n where n.Name = 1');
+  except
+    on E: EOrmMapping do
+      Message := E.Fault + ': ' + E.Message;
+  end;
+  AssertEquals('hql-unknown-class: query, column 6: there is no class «TNobody»', Message);
+  try
+    Session.Get('TNobody', 1);
+  except
+    on E: EOrmMapping do
+      Message := E.Message;
+  end;
+  AssertEquals('the session knows no class «TNobody»: nobody describes it', Message);
+  try
+    Session.Persist(nil);
+  except
+    on E: EOrmMapping do
+      Message := E.Fault;
+  end;
+  AssertEquals('no-entity', Message);
 end;
 
 procedure TPasbernateTests.QueryValuesOnSqlite;

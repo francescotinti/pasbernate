@@ -200,6 +200,8 @@ initialization
   GEnglish.Add('hql-row-name', 'the row has no value named «%1»');
   GEnglish.Add('named-query', '%1: the query «%2»: %3');
   GEnglish.Add('no-named-query', '%1.NamedQuery: the class %2 declares no query named «%3»');
+  GEnglish.Add('session-no-class', 'the session knows no class «%1»: nobody describes it');
+  GEnglish.Add('hql-unknown-class', 'query, column %1: there is no class «%2»');
   GEnglish.Add('hql-param-unknown', 'the query has no parameter «:%1»');
   GEnglish.Add('hql-param-missing', 'the parameter «:%1» of the query has no value');
   GEnglish.Add('hql-kind-text', 'a text');
