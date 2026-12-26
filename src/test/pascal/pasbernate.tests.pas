@@ -22,6 +22,8 @@ type
     Active: Boolean;
     Rating: Float64;
     Books: TList<TBook>;
+    { many to many, through pb_favourites: books of any author }
+    Favourites: TList<TBook>;
     constructor Create;
   end;
 
@@ -112,6 +114,8 @@ type
     procedure Cascade;
     procedure Versions;
     procedure ReadOnlyAndTexts;
+    procedure ManyToMany;
+    function Titles(Books: TList<TBook>): string;
     function Refused(const What: string; Given: TBook): string;
     function StaleOf(Books: TOrmDao; Given: TBook; Managed: Boolean): string;
     procedure OnServer(const Address: string);
@@ -133,6 +137,7 @@ type
     procedure CascadeOnSqlite;
     procedure VersionsOnSqlite;
     procedure ReadOnlyAndTextsOnSqlite;
+    procedure ManyToManyOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -152,10 +157,14 @@ var
   GReadOnly: Boolean;
   { the two texts the "active" of an author is stored as, in the column of the note ('' = as a number) }
   GTrueText, GFalseText: string;
+  { the table in the middle of the favourite books of an author, and whether its list asks for a cascade }
+  GThrough: string;
+  GThroughCascade: Boolean;
 
 constructor TAuthor.Create;
 begin
   Books := TList<TBook>.Create();
+  Favourites := TList<TBook>.Create();
 end;
 
 { ---------- TAuthorClass ---------- }
@@ -170,6 +179,7 @@ begin
   AddProperty('Active', okBoolean, True, False);
   AddProperty('Rating', okFloat, True, False);
   AddNested('Books', 'TBook', True, True, False);
+  AddNested('Favourites', 'TBook', True, True, False);
 end;
 
 function TAuthorClass.TypeName: string;
@@ -198,6 +208,9 @@ begin
   else
     Into.EmptyIsNull('Note');
   Into.Children('Books', 'AuthorId', 'Title');
+  Into.ManyToMany('Favourites', GThrough, 'author_id', 'book_id', 'Title');
+  if GThroughCascade then
+    Into.Cascade('Favourites', 'save');
   if GCascade <> '' then
     Into.Cascade('Books', GCascade);
   if GOrphans then
@@ -253,17 +266,26 @@ end;
 
 function TAuthorClass.ItemCount(Entity: TObject; const Name: string): Int;
 begin
-  Result := TAuthor(Entity).Books.Count;
+  if Name = 'favourites' then
+    Result := TAuthor(Entity).Favourites.Count
+  else
+    Result := TAuthor(Entity).Books.Count;
 end;
 
 function TAuthorClass.Item(Entity: TObject; const Name: string; Index: Int): TObject;
 begin
-  Result := TAuthor(Entity).Books[Index];
+  if Name = 'favourites' then
+    Result := TAuthor(Entity).Favourites[Index]
+  else
+    Result := TAuthor(Entity).Books[Index];
 end;
 
 procedure TAuthorClass.AddItem(Entity: TObject; const Name: string; Value: TObject);
 begin
-  TAuthor(Entity).Books.Add(TBook(Value));
+  if Name = 'favourites' then
+    TAuthor(Entity).Favourites.Add(TBook(Value))
+  else
+    TAuthor(Entity).Books.Add(TBook(Value));
 end;
 
 { ---------- TBookClass ---------- }
@@ -400,6 +422,8 @@ begin
   GReadOnly := False;
   GTrueText := '';
   GFalseText := '';
+  GThrough := 'pb_favourites';
+  GThroughCascade := False;
   FConnection := nil;
   OrmUseTexts(nil);
 end;
@@ -437,6 +461,8 @@ begin
   Target := DbParseTarget('main', Address);
   DbLoadDriver(Target.Kind);
   FConnection := TDbConnection.Create('main', Target, 0, 2000);
+  Run('drop table if exists pb_favourites');
+  Run('create table pb_favourites (author_id integer not null, book_id integer not null)');
   Run('drop table if exists pb_books');
   Run('drop table if exists pb_authors');
   if Target.Kind = dkPostgres then
@@ -515,7 +541,8 @@ begin
   AssertEquals('id', Found.Key.Column);
   AssertTrue(Found.ColumnOf('note').EmptyIsNull);
   AssertFalse(Found.ColumnOf('Name').EmptyIsNull);
-  AssertEquals(1, Found.Links.Count);
+  AssertEquals(2, Found.Links.Count);
+  AssertEquals('pb_favourites|author_id|book_id', Found.Links[1].Through + '|' + Found.Links[1].OwnColumn + '|' + Found.Links[1].OtherColumn);
   AssertTrue(Found.Links[0].IsList);
   AssertEquals('AuthorId', Found.Links[0].By);
   AssertEquals('Title', Found.Links[0].OrderBy);
@@ -1038,6 +1065,104 @@ begin
   end;
 end;
 
+function TPasbernateTests.Titles(Books: TList<TBook>): string;
+var
+  Index: Int;
+begin
+  Result := '';
+  for Index := 0 to Books.Count - 1 do
+  begin
+    if Index > 0 then
+      Result := Result + ', ';
+    Result := Result + Books[Index].Title;
+  end;
+end;
+
+{ Many to many: the favourite books of an author, through a table with no class. }
+procedure TPasbernateTests.ManyToMany;
+var
+  First, Second, Fresh: TAuthor;
+  Both: TList<TObject>;
+  Shared: TBook;
+  Message: string;
+  Index: Int;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Zeno', 0, 300)) > 0);
+  AssertTrue(FBooks.Save(Book('Agostino', 0, 120)) > 0);
+  AssertTrue(FBooks.Save(Book('Menzogna', 0, 700)) > 0);
+  Run('insert into pb_favourites (author_id, book_id) values (1, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (1, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  { read for one, in the order declared; read for many in one statement; detached objects }
+  First := TAuthor.Create();
+  AssertTrue(FAuthors.Get(1, First));
+  AssertEquals(2, FAuthors.LoadChildren(First, 'Favourites'));
+  AssertEquals('Menzogna, Zeno', Titles(First.Favourites));
+  Both := TList<TObject>.Create();
+  FAuthors.FindAll(Both);
+  FAuthors.LoadChildrenOf(Both, 'Favourites');
+  Message := '';
+  for Index := 0 to Both.Count - 1 do
+    if TAuthor(Both[Index]).Favourites.Count > 0 then
+      Message := Message + IntToStr(TAuthor(Both[Index]).Id) + ': ' + Titles(TAuthor(Both[Index]).Favourites) + '; ';
+  AssertEquals(4, Both.Count);
+  AssertTrue(Message, (Message = '1: Menzogna, Zeno; 2: Menzogna; ') or (Message = '2: Menzogna; 1: Menzogna, Zeno; '));
+  { the session: the same book is the same object in two lists; a book that enters a list is a
+    row in the middle, one that leaves is a row less; the books are not written }
+  NewUnitOfWork();
+  First := TAuthor(FAuthors.Require(1));
+  Second := TAuthor(FAuthors.Require(2));
+  FAuthors.LoadChildren(First, 'Favourites');
+  FAuthors.LoadChildren(Second, 'Favourites');
+  AssertTrue(First.Favourites[0] = Second.Favourites[0]);
+  Shared := TBook(FBooks.Require(2));
+  Second.Favourites.Add(Shared);
+  Second.Favourites.Add(Shared);
+  First.Favourites.Delete(1);
+  AssertEquals(2, FAuthors.Flush());
+  AssertEquals(0, FAuthors.Flush());
+  AssertEquals(1, Int(Number('select count(*) from pb_favourites where author_id = 1')));
+  AssertEquals(1, Int(Number('select count(*) from pb_favourites where author_id = 2 and book_id = 2')));
+  AssertEquals(3, Int(Number('select count(*) from pb_favourites')));
+  AssertEquals(3, Int(Number('select count(*) from pb_books')));
+  { a list never loaded is not touched; a new object has its list known, empty }
+  NewUnitOfWork();
+  Second := TAuthor(FAuthors.Require(2));
+  Second.Note := 'changed';
+  AssertEquals(1, FAuthors.Flush());
+  AssertEquals(2, Int(Number('select count(*) from pb_favourites where author_id = 2')));
+  Fresh := Author('Ginzburg', 1916, 4.6);
+  Fresh.Favourites.Add(TBook(FBooks.Require(1)));
+  AssertTrue(FAuthors.Persist(Fresh) > 0);
+  AssertEquals(1, Int(Number('select count(*) from pb_favourites where author_id = ' + IntToStr(Fresh.Id) + ' and book_id = 1')));
+  { a book with no row cannot go in the middle }
+  Fresh.Favourites.Add(Book('Unsaved', 0, 1));
+  Message := '';
+  try
+    FAuthors.Flush();
+  except
+    on E: Exception do
+      Message := E.Message;
+  end;
+  AssertEquals('TAuthor.Favourites: an object TBook in the list has no row yet: save it before Flush', Message);
+  Fresh.Favourites.Delete(1);
+  { removing the owner removes its rows in the middle, not the books }
+  FAuthors.Remove(Fresh);
+  AssertEquals(1, FAuthors.Flush());
+  AssertEquals(0, Int(Number('select count(*) from pb_favourites where author_id = ' + IntToStr(Fresh.Id))));
+  AssertEquals(3, Int(Number('select count(*) from pb_books')));
+  { declarations that do not stand }
+  GThrough := 'no; drop';
+  NewUnitOfWork();
+  AssertEquals('bad-through|TAuthor|Favourites|TAuthor.Favourites: the table in the middle and its two columns must be SQL names (letters, digits and underscores)',
+    FaultOf(''));
+  GThrough := 'pb_favourites';
+  GThroughCascade := True;
+  AssertEquals('through-no-cascade|TAuthor|Favourites|TAuthor.Favourites: a many-to-many list has no cascade: its items are never written', FaultOf(''));
+  GThroughCascade := False;
+end;
+
 { The message of a write refused on a read-only class. }
 function TPasbernateTests.Refused(const What: string; Given: TBook): string;
 begin
@@ -1238,8 +1363,11 @@ begin
   Versions();
   Open(Address);
   ReadOnlyAndTexts();
+  Open(Address);
+  ManyToMany();
   Run('drop table pb_books');
   Run('drop table pb_authors');
+  Run('drop table pb_favourites');
 end;
 
 procedure TPasbernateTests.CrudOnSqlite;
@@ -1288,6 +1416,12 @@ procedure TPasbernateTests.ReadOnlyAndTextsOnSqlite;
 begin
   Open(FFolder + '/readonly.sqlite');
   ReadOnlyAndTexts();
+end;
+
+procedure TPasbernateTests.ManyToManyOnSqlite;
+begin
+  Open(FFolder + '/many.sqlite');
+  ManyToMany();
 end;
 
 procedure TPasbernateTests.OnPostgres;

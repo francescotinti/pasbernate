@@ -58,6 +58,8 @@ type
     Nested: TOrmNested;
     By, OrderBy: string;
     IsList: Boolean;
+    { many to many: the table in the middle and its two columns ('' otherwise) }
+    Through, OwnColumn, OtherColumn: string;
     { '' (nothing), 'save' (what the session writes for the object it also writes for the linked
       objects), 'all' (in addition, deleting the object deletes the linked objects of a list) }
     Cascade: string;
@@ -254,6 +256,7 @@ type
     procedure RemoveChildren(Db: TOrmDatabase; Found: TOrmTracked);
     procedure WriteChanges(Db: TOrmDatabase; Found: TOrmTracked; Changed: TList<Int>);
     procedure RemoveVersioned(Db: TOrmDatabase; Found: TOrmTracked);
+    function SyncThrough(Db: TOrmDatabase; Found: TOrmTracked; Link: TOrmLink): Int;
     function NameOf(const TypeName: string; Key: Int64): string;
   public
     constructor Create;
@@ -295,6 +298,8 @@ type
       Row itself, which is managed from here on. }
     function Adopt(Source: TOrmPlan; Row: TObject): TObject;
     procedure BindValue(const Param: string; Kind: TOrmKind; const Value: TOrmValue; const What: string);
+    procedure ReadThrough(Related: TOrmPlan; RelatedClass: TOrmClass; Link: TOrmLink; Keys: TList<Int64>;
+      Into: TList<TObject>; Owners: TList<Int64>);
     function ColumnFor(const PropertyName, What: string): TOrmColumn;
     { The query for an example and an order: it joins if one of the names goes through a link. }
     function QueryFor(Example: TOrmExample; const FirstProperty: string): TOrmQuery;
@@ -502,9 +507,12 @@ begin
     Related := RelatedPlan(Found, Link, RelatedClass);
     if not Link.IsList then
       Continue;
-    Match := Related.ColumnOf(Link.By);
-    if (Match = nil) or (Match.Prop.Kind <> okInteger) then
-      raise OrmFault('link-not-integer-of', [Found.TypeName, Link.Nested.Name, Link.By, Related.TypeName]);
+    if Link.Through = '' then
+    begin
+      Match := Related.ColumnOf(Link.By);
+      if (Match = nil) or (Match.Prop.Kind <> okInteger) then
+        raise OrmFault('link-not-integer-of', [Found.TypeName, Link.Nested.Name, Link.By, Related.TypeName]);
+    end;
     if (Link.OrderBy <> '') and (Related.ColumnOf(Link.OrderBy) = nil) then
       raise OrmFault('order-not-column', [Found.TypeName, Link.Nested.Name, Link.OrderBy, Related.TypeName]);
   end;
@@ -620,6 +628,16 @@ begin
     Link.IsList := Wanted.IsList;
     Link.Cascade := Wanted.Cascade;
     Link.Orphans := Wanted.Orphans;
+    Link.Through := Wanted.Through;
+    Link.OwnColumn := Wanted.OwnColumn;
+    Link.OtherColumn := Wanted.OtherColumn;
+    if Link.Through <> '' then
+    begin
+      if not OrmIsSqlName(Link.Through) or not OrmIsSqlName(Link.OwnColumn) or not OrmIsSqlName(Link.OtherColumn) then
+        raise OrmFault('bad-through', [Title, Link.Nested.Name]);
+      if (Link.Cascade <> '') or Link.Orphans then
+        raise OrmFault('through-no-cascade', [Title, Link.Nested.Name]);
+    end;
     if not Link.IsList and (Link.Cascade = 'all') then
       raise OrmFault('reference-cascade', [Title, Link.Nested.Name]);
     if Link.Orphans and (not Link.IsList or (Link.Cascade = '')) then
@@ -1684,6 +1702,63 @@ begin
   end;
 end;
 
+{ The rows of Related that the table in the middle gives to the owners in Keys: each row once for
+  every owner it goes with, and that owner's key beside it. }
+procedure TOrmDao.ReadThrough(Related: TOrmPlan; RelatedClass: TOrmClass; Link: TOrmLink; Keys: TList<Int64>;
+  Into: TList<TObject>; Owners: TList<Int64>);
+var
+  Start, Index, Last: Int;
+  Marks, Selected, Order: string;
+  Row: TObject;
+begin
+  Selected := '';
+  for Index := 0 to Related.Columns.Count - 1 do
+  begin
+    if Index > 0 then
+      Selected := Selected + ', ';
+    Selected := Selected + 'r.' + Related.Columns[Index].Column;
+  end;
+  Order := 'r.' + Related.Key.Column;
+  if Link.OrderBy <> '' then
+    Order := 'r.' + Related.ColumnOf(Link.OrderBy).Column + ', ' + Order;
+  Start := 0;
+  while Start < Keys.Count do
+  begin
+    Last := Start + KeysPerRead - 1;
+    if Last > Keys.Count - 1 then
+      Last := Keys.Count - 1;
+    Marks := '';
+    for Index := Start to Last do
+    begin
+      if Index > Start then
+        Marks := Marks + ', ';
+      Marks := Marks + ':k' + IntToStr(Index - Start);
+    end;
+    try
+      Db().Prepare(Related.Database, 'select ' + Selected + ', j.' + Link.OwnColumn + ' as link_owner from ' + Related.Table
+        + ' r join ' + Link.Through + ' j on j.' + Link.OtherColumn + ' = r.' + Related.Key.Column + ' where j.' + Link.OwnColumn
+        + ' in (' + Marks + ') order by ' + Order);
+      for Index := Start to Last do
+        Db().ParamInteger('k' + IntToStr(Index - Start), Keys[Index]);
+      while not Db().EOF() do
+      begin
+        Row := RelatedClass.NewObject();
+        FillWith(Related, Row);
+        Into.Add(Row);
+        Owners.Add(Db().FieldInt('link_owner'));
+        Db().Next();
+      end;
+    except
+      on E: Exception do
+      begin
+        Db().Translate(E);
+        raise;
+      end;
+    end;
+    Start := Last + 1;
+  end;
+end;
+
 { A copy: a new object with the same columns. }
 function CopyOf(Related: TOrmPlan; RelatedClass: TOrmClass; Source: TObject): TObject;
 var
@@ -1776,6 +1851,7 @@ var
   Match: TOrmColumn;
   Keys: TList<Int64>;
   Rows: TList<TObject>;
+  RowOwners: TList<Int64>;
   Owners: TOrderedDictionary<string, TList<TObject>>;
   Same: TList<TObject>;
   Index, Position: Int;
@@ -1812,11 +1888,20 @@ begin
   if Link.OrderBy <> '' then
     Order := Related.ColumnOf(Link.OrderBy).Column + ', ' + Order;
   Rows := TList<TObject>.Create();
-  ReadRelated(Related, RelatedClass, Match, Keys, Order, Rows);
+  RowOwners := TList<Int64>.Create();
+  if Link.Through <> '' then
+    { many to many: the owner of each row is said by the table in the middle }
+    ReadThrough(Related, RelatedClass, Link, Keys, Rows, RowOwners)
+  else
+  begin
+    ReadRelated(Related, RelatedClass, Match, Keys, Order, Rows);
+    for Index := 0 to Rows.Count - 1 do
+      RowOwners.Add(OrmLoad(Rows[Index], Match.Prop).IntValue);
+  end;
   for Index := 0 to Rows.Count - 1 do
   begin
     Same := nil;
-    if not Owners.TryGetValue(IntToStr(OrmLoad(Rows[Index], Match.Prop).IntValue), Same) then
+    if not Owners.TryGetValue(IntToStr(RowOwners[Index]), Same) then
       Continue;
     Given := False;
     for Position := 0 to Same.Count - 1 do
@@ -2102,8 +2187,57 @@ var
 begin
   Result := 0;
   for Index := 0 to Found.Plan.Links.Count - 1 do
-    if Found.Plan.Links[Index].Cascade <> '' then
+    if Found.Plan.Links[Index].Through <> '' then
+      Result := Result + SyncThrough(Db, Found, Found.Plan.Links[Index])
+    else if Found.Plan.Links[Index].Cascade <> '' then
       Result := Result + CascadeLink(Db, Found, Found.Plan.Links[Index]);
+end;
+
+{ A many-to-many list the session knows: the rows in the middle for the items that entered the
+  list are inserted, those of the items that left are deleted. The items are not written. }
+function TOrmSession.SyncThrough(Db: TOrmDatabase; Found: TOrmTracked; Link: TOrmLink): Int;
+var
+  Related: TOrmPlan;
+  RelatedClass, OwnClass: TOrmClass;
+  Before, After: TList<Int64>;
+  Index: Int;
+  ItemKey: Int64;
+begin
+  Result := 0;
+  Before := nil;
+  if Found.Plan.ReadOnly or not Found.Known.TryGetValue(Link.Nested.LowerName, Before) then
+    Exit;
+  Related := RelatedPlan(Found.Plan, Link, RelatedClass);
+  OwnClass := OrmClassNamed(Found.Plan.TypeName);
+  After := TList<Int64>.Create();
+  for Index := 0 to OwnClass.ItemCount(Found.Entity, Link.Nested.LowerName) - 1 do
+  begin
+    ItemKey := OrmLoad(OwnClass.Item(Found.Entity, Link.Nested.LowerName, Index), Related.Key.Prop).IntValue;
+    if ItemKey = 0 then
+      raise OrmFault('through-item-unsaved', [Found.Plan.TypeName, Link.Nested.Name, Related.TypeName]);
+    { the same item twice in the list is one row }
+    if After.IndexOf(ItemKey) < 0 then
+      After.Add(ItemKey);
+  end;
+  for Index := 0 to After.Count - 1 do
+    if Before.IndexOf(After[Index]) < 0 then
+    begin
+      Db.Prepare(Found.Plan.Database, 'insert into ' + Link.Through + ' (' + Link.OwnColumn + ', ' + Link.OtherColumn + ') values (:own, :other)');
+      Db.ParamInteger('own', Found.Key);
+      Db.ParamInteger('other', After[Index]);
+      Db.Execute();
+      Result := Result + 1;
+    end;
+  for Index := 0 to Before.Count - 1 do
+    if After.IndexOf(Before[Index]) < 0 then
+    begin
+      Db.Prepare(Found.Plan.Database, 'delete from ' + Link.Through + ' where ' + Link.OwnColumn + ' = :own and ' + Link.OtherColumn + ' = :other');
+      Db.ParamInteger('own', Found.Key);
+      Db.ParamInteger('other', Before[Index]);
+      Db.Execute();
+      Result := Result + 1;
+    end;
+  Found.Known[Link.Nested.LowerName] := After;
 end;
 
 { Before deleting the row of Found: the rows of its lists declared with cascade "all". }
@@ -2119,6 +2253,14 @@ begin
   for Index := 0 to Found.Plan.Links.Count - 1 do
   begin
     Link := Found.Plan.Links[Index];
+    if Link.Through <> '' then
+    begin
+      { many to many: the rows in the middle go with the row; the items stay }
+      Db.Prepare(Found.Plan.Database, 'delete from ' + Link.Through + ' where ' + Link.OwnColumn + ' = :k');
+      Db.ParamInteger('k', Found.Key);
+      Db.Execute();
+      Continue;
+    end;
     if not Link.IsList or (Link.Cascade <> 'all') then
       Continue;
     Related := RelatedPlan(Found.Plan, Link, RelatedClass);

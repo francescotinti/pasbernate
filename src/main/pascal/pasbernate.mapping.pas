@@ -27,6 +27,9 @@ type
   public
     PropertyName, By, OrderBy: string;
     IsList: Boolean;
+    { many to many: the table in the middle, its column with the key of this class and the one
+      with the key of the other ('' for the other associations) }
+    Through, OwnColumn, OtherColumn: string;
     { '' | 'save' | 'all' }
     Cascade: string;
     Orphans: Boolean;
@@ -92,6 +95,13 @@ type
       table, those that have the key of this one in their property By (Lines, for OrderId);
       OrderBy is the property of that class that orders them, if their key is not enough. }
     procedure Children(const PropertyName, By: string; const OrderBy: string = '');
+    { Many to many: the property PropertyName is a list of objects of another class with a table;
+      who goes with whom is in the rows of a table in the middle, Through, which has no class:
+      OwnColumn holds the key of this class, OtherColumn the key of the other
+      (ManyToMany('Tags', 'book_tags', 'book_id', 'tag_id')). The list is loaded with LoadChildren;
+      for a managed object whose list is loaded, Flush adds and removes the rows in the middle
+      as items enter and leave the list. The items themselves are never written. }
+    procedure ManyToMany(const PropertyName, Through, OwnColumn, OtherColumn: string; const OrderBy: string = '');
     { What the session writes for the object it also writes for the linked objects of PropertyName,
       declared earlier with Reference or Children. Mode: 'save' (new linked objects are inserted,
       changed ones are written, the link receives the key) or 'all' (in addition, deleting the
@@ -234,6 +244,9 @@ begin
   Found.IsList := IsList;
   Found.Cascade := '';
   Found.Orphans := False;
+  Found.Through := '';
+  Found.OwnColumn := '';
+  Found.OtherColumn := '';
   FAssociations.Add(Found);
 end;
 
@@ -273,6 +286,14 @@ end;
 procedure TOrmMapping.Children(const PropertyName, By: string; const OrderBy: string = '');
 begin
   Associate(PropertyName, By, OrderBy, True);
+end;
+
+procedure TOrmMapping.ManyToMany(const PropertyName, Through, OwnColumn, OtherColumn: string; const OrderBy: string = '');
+begin
+  Associate(PropertyName, '', OrderBy, True);
+  FAssociations[FAssociations.Count - 1].Through := Through;
+  FAssociations[FAssociations.Count - 1].OwnColumn := OwnColumn;
+  FAssociations[FAssociations.Count - 1].OtherColumn := OtherColumn;
 end;
 
 function TOrmMapping.Associations: TList<TOrmAssociation>;
@@ -447,6 +468,9 @@ begin
       Other.FAssociations[Index].IsList);
     FAssociations[FAssociations.Count - 1].Cascade := Other.FAssociations[Index].Cascade;
     FAssociations[FAssociations.Count - 1].Orphans := Other.FAssociations[Index].Orphans;
+    FAssociations[FAssociations.Count - 1].Through := Other.FAssociations[Index].Through;
+    FAssociations[FAssociations.Count - 1].OwnColumn := Other.FAssociations[Index].OwnColumn;
+    FAssociations[FAssociations.Count - 1].OtherColumn := Other.FAssociations[Index].OtherColumn;
   end;
 end;
 

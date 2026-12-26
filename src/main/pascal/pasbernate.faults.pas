@@ -127,6 +127,9 @@ initialization
   GEnglish.Add('orphans-need-list', '%1.%2: «orphans» is for a list (Children) declared with cascade');
   GEnglish.Add('link-not-integer', '%1.%2: the link «%3» is not an integer property with a column of the class');
   GEnglish.Add('key-nullable', '%1: the key «%2» cannot be NULL');
+  GEnglish.Add('bad-through', '%1.%2: the table in the middle and its two columns must be SQL names (letters, digits and underscores)');
+  GEnglish.Add('through-no-cascade', '%1.%2: a many-to-many list has no cascade: its items are never written');
+  GEnglish.Add('through-item-unsaved', '%1.%2: an object %3 in the list has no row yet: save it before Flush');
   GEnglish.Add('boolean-texts', '%1: «%2» is stored as text: it must be a Boolean, with two different texts, neither empty');
   GEnglish.Add('read-only-class', '%1 is read-only: %2 is refused');
   GEnglish.Add('version-not-integer', '%1: the version «%2» must be an integer column, not the key, never NULL');
