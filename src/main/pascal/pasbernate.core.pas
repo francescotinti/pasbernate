@@ -240,6 +240,12 @@ type
     { the lists for which the session knows what is in the database (loaded with LoadChildren, or
       of an object created with Persist): by lowercase property name, the keys of the rows }
     Known: TOrderedDictionary<string, TList<Int64>>;
+    { the links Need has loaded for this object, by lowercase property name: also the ones found
+      empty, so that they are not read again }
+    Needed: TList<String>;
+    { the managed objects that came from the same search: Need loads a link for all of them with
+      one read. Nil for an object that came alone (Find, Require, Persist) }
+    Batch: TList<TOrmTracked>;
   end;
 
   { The objects managed during a unit of work (e.g. a web request, or one run of a job): there is
@@ -365,6 +371,14 @@ type
     { The linked object (Mapping.Reference) into the property of Entity. False, and the property
       stays as it is, if the link is zero or the row does not exist. }
     function LoadReference(Entity: TObject; const PropertyName: string): Boolean;
+    { Lazy loading, in the form a language without proxies allows: the link of a managed object
+      (an object or a list, many to many too) is loaded when the program says it needs it, and
+      only if it is not there yet. If the object came from a search (Query, QuerySome), the link
+      is loaded with the same read for all the objects of that search that do not have it: asking
+      inside a loop costs one read, not one per object (Hibernate's batch fetching). The session
+      remembers: a link found empty is not read again. Returns for how many objects it was
+      loaded; 0 if it was already there. }
+    function Need(Entity: TObject; const PropertyName: string): Int;
     { The same for all the objects of a list, with a single read (not one per object).
       Each object receives its own copy, even when the linked object is the same. }
     procedure LoadReferences(Entities: TList<TObject>; const PropertyName: string);
@@ -1194,7 +1208,9 @@ var
   Join: TOrmJoin;
   OwnClass: TOrmClass;
   Inner: Int;
+  Together: TList<TOrmTracked>;
 begin
+  Together := TList<TOrmTracked>.Create();
   { inside a transaction a query for managed objects must find what has just changed:
     it is written first. Outside it is not: writing happens only when asked (Flush) }
   if Followed and Db().InTransaction(Plan().Database) then
@@ -1253,6 +1269,10 @@ begin
           Continue;
         end;
         Entity := Adopt(Plan(), Entity);
+        { the objects of one search stay together: Need loads a link for all of them at once }
+        Waiting := Entities().Find(Plan().TypeName, KeyOf(Entity));
+        Waiting.Batch := Together;
+        Together.Add(Waiting);
       end;
       for Index := 0 to Query.Joins.Count - 1 do
       begin
@@ -1828,6 +1848,63 @@ begin
   end;
 end;
 
+function TOrmDao.Need(Entity: TObject; const PropertyName: string): Int;
+var
+  Found, Other: TOrmTracked;
+  Link: TOrmLink;
+  LinkName: string;
+  OwnClass: TOrmClass;
+  Wanted: TList<TObject>;
+  Marked: TList<TOrmTracked>;
+  Index: Int;
+
+  { True if the object already has the link: loaded here, loaded by hand, or filled by the program. }
+  function Has(Candidate: TOrmTracked): Boolean;
+  var
+    Keys: TList<Int64>;
+  begin
+    Keys := nil;
+    if Candidate.Needed.IndexOf(LinkName) >= 0 then
+      Exit(True);
+    if Link.IsList then
+      Result := Candidate.Known.TryGetValue(LinkName, Keys) or (OwnClass.ItemCount(Candidate.Entity, LinkName) > 0)
+    else
+      Result := OwnClass.Child(Candidate.Entity, LinkName) <> nil;
+  end;
+
+begin
+  NeedFollowed(Entity, 'Need');
+  Link := Plan().LinkOf(PropertyName);
+  if Link = nil then
+    Link := LinkFor(PropertyName, 'Need', False);
+  LinkName := Link.Nested.LowerName;
+  OwnClass := OrmClassNamed(Plan().TypeName);
+  Found := Entities().Find(Plan().TypeName, KeyOf(Entity));
+  Result := 0;
+  if Has(Found) then
+    Exit;
+  Wanted := TList<TObject>.Create();
+  Marked := TList<TOrmTracked>.Create();
+  Wanted.Add(Found.Entity);
+  Marked.Add(Found);
+  if Found.Batch <> nil then
+    for Index := 0 to Found.Batch.Count - 1 do
+    begin
+      Other := Found.Batch[Index];
+      if (Other = Found) or Other.Gone or Other.Removed or (Other.Plan.TypeName <> Plan().TypeName) or Has(Other) then
+        Continue;
+      Wanted.Add(Other.Entity);
+      Marked.Add(Other);
+    end;
+  if Link.IsList then
+    LoadChildrenOf(Wanted, PropertyName)
+  else
+    LoadReferences(Wanted, PropertyName);
+  for Index := 0 to Marked.Count - 1 do
+    Marked[Index].Needed.Add(LinkName);
+  Result := Wanted.Count;
+end;
+
 function TOrmDao.LoadReference(Entity: TObject; const PropertyName: string): Boolean;
 var
   One: TList<TObject>;
@@ -1974,6 +2051,8 @@ begin
   Result.Removed := False;
   Result.Gone := False;
   Result.Known := TOrderedDictionary<string, TList<Int64>>.Create();
+  Result.Needed := TList<String>.Create();
+  Result.Batch := nil;
   Remember(Result);
   FByKey[NameOf(Plan.TypeName, Key)] := Result;
   FAll.Add(Result);

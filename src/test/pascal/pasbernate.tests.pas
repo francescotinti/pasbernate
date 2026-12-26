@@ -115,6 +115,7 @@ type
     procedure Versions;
     procedure ReadOnlyAndTexts;
     procedure ManyToMany;
+    procedure NeedLoadsTogether;
     function Titles(Books: TList<TBook>): string;
     function Refused(const What: string; Given: TBook): string;
     function StaleOf(Books: TOrmDao; Given: TBook; Managed: Boolean): string;
@@ -138,6 +139,7 @@ type
     procedure VersionsOnSqlite;
     procedure ReadOnlyAndTextsOnSqlite;
     procedure ManyToManyOnSqlite;
+    procedure NeedOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -1078,6 +1080,79 @@ begin
   end;
 end;
 
+{ Need: a link loaded when asked for, for all the objects of the same search at once, and once. }
+procedure TPasbernateTests.NeedLoadsTogether;
+var
+  Shelf, Writers: TList<TObject>;
+  First, Lonely, Alone: TAuthor;
+  Index: Int;
+  Message: string;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  NewUnitOfWork();
+  { a linked object: asked for one book, loaded for the four of the search; then it is there }
+  Shelf := TList<TObject>.Create();
+  FBooks.Query(nil, Shelf);
+  AssertEquals(4, Shelf.Count);
+  AssertTrue(TBook(Shelf[2]).Author = nil);
+  AssertEquals(4, FBooks.Need(Shelf[0], 'Author'));
+  AssertEquals('Calvino|Calvino|Morante', TBook(Shelf[0]).Author.Name + '|' + TBook(Shelf[1]).Author.Name + '|' + TBook(Shelf[2]).Author.Name);
+  AssertTrue(TBook(Shelf[0]).Author = TBook(Shelf[1]).Author);
+  AssertTrue(TBook(Shelf[3]).Author = nil);
+  for Index := 0 to 3 do
+    AssertEquals(0, FBooks.Need(Shelf[Index], 'Author'));
+  { a list: the same, and a list found empty is not read again }
+  Writers := TList<TObject>.Create();
+  FAuthors.Query(nil, Writers);
+  AssertEquals(4, Writers.Count);
+  First := nil;
+  Lonely := nil;
+  for Index := 0 to Writers.Count - 1 do
+    if TAuthor(Writers[Index]).Id = 1 then
+      First := TAuthor(Writers[Index])
+    else if TAuthor(Writers[Index]).Id = 3 then
+      Lonely := TAuthor(Writers[Index]);
+  AssertEquals(4, FAuthors.Need(Lonely, 'Books'));
+  AssertEquals(2, First.Books.Count);
+  AssertEquals(0, Lonely.Books.Count);
+  AssertTrue(First.Books[0] = Shelf[0]);
+  Run('insert into pb_books (title, author_id, pages) values (''Behind'', 3, 1)');
+  AssertEquals(0, FAuthors.Need(Lonely, 'Books'));
+  AssertEquals(0, Lonely.Books.Count);
+  { many to many too; and a list loaded by hand counts as there }
+  NewUnitOfWork();
+  Writers := TList<TObject>.Create();
+  FAuthors.Query(nil, Writers);
+  FAuthors.LoadChildren(Writers[0], 'Favourites');
+  AssertEquals(3, FAuthors.Need(Writers[1], 'Favourites'));
+  AssertEquals(0, FAuthors.Need(Writers[0], 'Favourites'));
+  Message := '';
+  for Index := 0 to Writers.Count - 1 do
+    if TAuthor(Writers[Index]).Favourites.Count > 0 then
+      Message := Message + IntToStr(TAuthor(Writers[Index]).Id) + ':' + Titles(TAuthor(Writers[Index]).Favourites);
+  AssertEquals('2:Il barone', Message);
+  { an object that came alone is loaded alone; a detached one cannot be asked }
+  NewUnitOfWork();
+  Alone := TAuthor(FAuthors.Require(1));
+  AssertEquals(1, FAuthors.Need(Alone, 'Books'));
+  AssertEquals(2, Alone.Books.Count);
+  Alone := TAuthor.Create();
+  AssertTrue(FAuthors.Get(1, Alone));
+  Message := '';
+  try
+    FAuthors.Need(Alone, 'Books');
+  except
+    on E: Exception do
+      Message := E.Message;
+  end;
+  AssertTrue(Message, Pos('Need', Message) >= 0);
+end;
+
 { Many to many: the favourite books of an author, through a table with no class. }
 procedure TPasbernateTests.ManyToMany;
 var
@@ -1365,6 +1440,8 @@ begin
   ReadOnlyAndTexts();
   Open(Address);
   ManyToMany();
+  Open(Address);
+  NeedLoadsTogether();
   Run('drop table pb_books');
   Run('drop table pb_authors');
   Run('drop table pb_favourites');
@@ -1422,6 +1499,12 @@ procedure TPasbernateTests.ManyToManyOnSqlite;
 begin
   Open(FFolder + '/many.sqlite');
   ManyToMany();
+end;
+
+procedure TPasbernateTests.NeedOnSqlite;
+begin
+  Open(FFolder + '/need.sqlite');
+  NeedLoadsTogether();
 end;
 
 procedure TPasbernateTests.OnPostgres;

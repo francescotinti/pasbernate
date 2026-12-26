@@ -34,7 +34,7 @@ so that the code reads familiar.
 | transaction commit flushes | `Database.Transact('main', @Work)`: flush, commit; an exception rolls back and clears the session |
 | reflection, proxies, bytecode enhancement | none: Blaise has no reflection. Each class has a **descriptor** (`TOrmClass`) that lists its properties and reads and writes them |
 
-Not there yet: lazy loading, a query language (HQL), schema generation, composite keys,
+Not there yet: transparent lazy loading (there is `Need`, below), a query language (HQL), schema generation, composite keys,
 inheritance. The key is one integer.
 
 ## A first look
@@ -139,6 +139,27 @@ without a row yet is an error. Removing the owner removes its rows in the middle
 removing an item does not remove the rows that point to it. Criteria and `Fetch` do not go through
 a list.
 
+### Loading a link when it is needed
+
+Hibernate loads a lazy association the moment the program touches it, through a proxy. Blaise has
+no proxies, so the program says it: `Need`.
+
+    Books.Query(nil, Shelf);                    // managed objects, no link loaded
+    for Index := 0 to Shelf.Count - 1 do
+    begin
+      Books.Need(Shelf[Index], 'Author');       // one read at the first turn, none after
+      WriteLn(TBook(Shelf[Index]).Author.Name);
+    end;
+
+- The link is loaded only if it is not there yet: `Need` returns for how many objects it was
+  loaded, 0 if there was nothing to do.
+- The objects that came from the same search are loaded together, with one read (Hibernate's
+  batch fetching): asking inside a loop does not cost a read per object.
+- The session remembers what `Need` loaded: a link found empty is not read again in the same unit
+  of work. A list loaded with `LoadChildren`, or filled by the program, counts as there.
+- It works for a linked object, a list of children and a many-to-many list; only for managed
+  objects (a detached one has `LoadReference` and `LoadChildren`).
+
 ### Read-only classes, Booleans as text
 
     Into.ReadOnly();                     { a class that shows a part of a table, or a view }
@@ -205,7 +226,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (18 tests)
+    ./build.sh            # compiles and runs the tests: OK (19 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary
