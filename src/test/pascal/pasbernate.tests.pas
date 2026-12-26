@@ -116,6 +116,10 @@ type
     procedure ReadOnlyAndTexts;
     procedure ManyToMany;
     procedure NeedLoadsTogether;
+    procedure QueryLanguage;
+    function Shelf(Query: TOrmHql): string;
+    function Writers(Query: TOrmHql): string;
+    function QueryFault(const Text: string): string;
     function Titles(Books: TList<TBook>): string;
     function Refused(const What: string; Given: TBook): string;
     function StaleOf(Books: TOrmDao; Given: TBook; Managed: Boolean): string;
@@ -140,6 +144,7 @@ type
     procedure ReadOnlyAndTextsOnSqlite;
     procedure ManyToManyOnSqlite;
     procedure NeedOnSqlite;
+    procedure QueryLanguageOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -1080,6 +1085,164 @@ begin
   end;
 end;
 
+function TPasbernateTests.Shelf(Query: TOrmHql): string;
+var
+  Found: TList<TObject>;
+  Index: Int;
+begin
+  Found := TList<TObject>.Create();
+  Query.List(Found);
+  Result := '';
+  for Index := 0 to Found.Count - 1 do
+  begin
+    if Index > 0 then
+      Result := Result + ', ';
+    Result := Result + TBook(Found[Index]).Title;
+  end;
+end;
+
+function TPasbernateTests.Writers(Query: TOrmHql): string;
+var
+  Found: TList<TObject>;
+begin
+  Found := TList<TObject>.Create();
+  Query.List(Found);
+  Result := Names(Found);
+end;
+
+function TPasbernateTests.QueryFault(const Text: string): string;
+begin
+  Result := '';
+  try
+    FBooks.CreateQuery(Text);
+  except
+    on E: EOrmMapping do
+      Result := E.Fault + ': ' + E.Message;
+  end;
+end;
+
+{ The query language: a text about classes and properties, translated with the mapping. }
+procedure TPasbernateTests.QueryLanguage;
+var
+  Found: TList<TObject>;
+  Query: TOrmHql;
+  Message: string;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  NewUnitOfWork();
+  { the class alone, with or without an alias; the words in any case }
+  AssertEquals('Il barone, Il visconte, La storia, Anonimo', Shelf(FBooks.CreateQuery('from TBook')));
+  AssertEquals('La storia, Il visconte', Shelf(FBooks.CreateQuery('FROM tbook b WHERE b.pages > 10 ORDER BY b.title DESC')));
+  AssertEquals('Il barone', Shelf(FBooks.CreateQuery('from TBook where Title like ''Il %'' and Pages between 5 and 15')));
+  { through a linked object; a parameter by name, twice the same }
+  AssertEquals('Il visconte, Il barone', Shelf(FBooks.CreateQuery('from TBook as b where b.Author.Name = :name order by b.Pages desc')
+    .SetText('name', 'Calvino')));
+  AssertEquals('Il barone, La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Pages = :n or b.id = :N - 7').SetInteger('n', 99)
+    .SetInteger('N', 10)));
+  { and, or, not, parentheses }
+  AssertEquals('Il visconte', Shelf(FBooks.CreateQuery('from TBook b where not (b.Pages < 20 or b.Author.Name = ''Morante'')')));
+  AssertEquals('Il barone, Il visconte, Anonimo', Shelf(FBooks.CreateQuery(
+    'from TBook b where (b.Pages <= 10 and (b.Title != ''x'' or b.Pages <> 5)) or (b.Pages >= 20 and b.Pages < 30)')));
+  { in, not in, with numbers and parameters }
+  AssertEquals('Anonimo, Il barone, La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Pages in (10, 30, :more) order by b.Pages')
+    .SetInteger('more', 5)));
+  AssertEquals('Il visconte', Shelf(FBooks.CreateQuery('from TBook b where b.Pages not in (10) and b.Author.id = 1')));
+  AssertEquals('La storia, Anonimo', Shelf(FBooks.CreateQuery('from TBook b where b.id >= 3 and b.Title not like ''Il%''')));
+  AssertEquals('Il visconte, La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Pages not between 0 and 10')));
+  { a book with no author is not lost when the order goes through the link }
+  AssertEquals('Il barone, Il visconte, La storia, Anonimo', Shelf(FBooks.CreateQuery(
+    'from TBook b order by coalesce(b.Author.Name, ''zzz''), b.Title')));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b order by b.Author.Name').Count()));
+  AssertEquals('Anonimo', Shelf(FBooks.CreateQuery('from TBook b where b.Author.Name is null')));
+  AssertEquals('Calandra', Writers(FAuthors.CreateQuery('from TAuthor a where a.Born is null')));
+  AssertEquals('', Writers(FAuthors.CreateQuery('from TAuthor a where a.Note is not null')));
+  { arithmetic and functions }
+  AssertEquals('Il visconte, La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Pages * 2 + 1 > 40')));
+  AssertEquals('Il barone, Anonimo', Shelf(FBooks.CreateQuery('from TBook b where -b.Pages > -(4 + 8)')));
+  AssertEquals('La storia, Anonimo', Shelf(FBooks.CreateQuery('from TBook b where length(b.Title) = 7 or upper(b.Title) = ''LA STORIA''')));
+  AssertEquals('Il visconte', Shelf(FBooks.CreateQuery('from TBook b where lower(trim(b.Title)) like :piece').SetText('piece', '%visc%')));
+  { numbers with decimals, Booleans, dates }
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery('from TAuthor a where a.Rating > 4.2 and a.Active = true order by a.Rating')));
+  AssertEquals('Calvino, Morante, Buzzati', Writers(FAuthors.CreateQuery('from TAuthor a where a.Rating >= 4')));
+  AssertEquals('', Writers(FAuthors.CreateQuery('from TAuthor a where a.Active = :flag').SetBoolean('flag', False)));
+  AssertEquals('Morante, Buzzati', Writers(FAuthors.CreateQuery('from TAuthor a where a.Born < :day').SetDate('day', MakeDate(1915, 1, 1))));
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery('from TAuthor a where a.Rating > :least').SetFloat('least', 4.6)));
+  { a quote inside a text is a quote, and nothing else }
+  AssertEquals('', Shelf(FBooks.CreateQuery('from TBook where Title = ''L''''una'' or Title = ''x'''' or ''''1''''=''''1''')));
+  { pages, the first one, the count }
+  Query := FBooks.CreateQuery('from TBook order by Pages');
+  AssertEquals('Il barone, Il visconte', Shelf(Query.SetFirst(1).SetMax(2)));
+  AssertEquals('Il barone', TBook(Query.First()).Title);
+  AssertEquals(4, Int(Query.Count()));
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook order by Pages').SetFirst(3)));
+  AssertTrue(FBooks.CreateQuery('from TBook where Pages > 1000').First() = nil);
+  AssertEquals(2, Int(FBooks.CreateQuery('from TBook b where b.Author.Name = ''Calvino''').Count()));
+  { the objects are the ones the session manages, and they came together }
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FBooks.CreateQuery('from TBook b where b.Pages >= 10 order by b.Pages').List(Found);
+  AssertEquals(3, Found.Count);
+  AssertTrue(Found[0] = FBooks.Find(1));
+  AssertEquals(3, FBooks.Need(Found[2], 'Author'));
+  AssertEquals('Calvino', TBook(Found[1]).Author.Name);
+  { what does not hold is said with the column }
+  AssertEquals('hql-syntax: query, column 17: expected a value (a property, a number, a text, a parameter), found the end of the query',
+    QueryFault('from TBook where'));
+  AssertEquals('hql-syntax: query, column 1: expected «from», found «select»', QueryFault('select b from TBook b'));
+  AssertEquals('hql-syntax: query, column 25: expected the end of the query, found «)»', QueryFault('from TBook where id = 1 )'));
+  AssertEquals('hql-syntax: query, column 24: expected the closing quote, found the end of the query', QueryFault('from TBook where Title=''x'));
+  AssertEquals('hql-wrong-class: TBookDao.CreateQuery: the query is about TAuthor, this DAO is about TBook', QueryFault('from TAuthor'));
+  AssertEquals('hql-no-property: query, column 20: the class TBook has no property «Titel»', QueryFault('from TBook b where b.Titel = 1'));
+  AssertEquals('hql-no-property: query, column 20: the class TAuthor has no property «Nome»', QueryFault('from TBook b where b.Author.Nome = 1'));
+  AssertEquals('hql-type: query, column 30: an integer and a text do not go together', QueryFault('from TBook b where b.Pages = ''x'''));
+  AssertEquals('hql-type: query, column 30: an integer and a text do not go together', QueryFault('from TBook b where b.Pages = b.Title'));
+  AssertEquals('hql-not-condition: query, column 20: a condition is expected here (a comparison, like, in, between, is null)',
+    QueryFault('from TBook b where b.Pages'));
+  AssertEquals('hql-entity-path: query, column 20: «Author» is a linked object, not a value: name one of its properties',
+    QueryFault('from TBook b where b.Author = 1'));
+  AssertEquals('hql-null-compare: query, column 28: null is tested with «is null» and «is not null»', QueryFault('from TBook b where b.Pages = null'));
+  AssertEquals('hql-unknown-function: query, column 20: unknown function «foo» (there are lower, upper, trim, length, coalesce)',
+    QueryFault('from TBook b where foo(b.Title) = 1'));
+  Message := '';
+  try
+    FAuthors.CreateQuery('from TAuthor a where a.Books.Title = ''x''');
+  except
+    on E: EOrmMapping do
+      Message := E.Message;
+  end;
+  AssertEquals('query, column 22: «Books» is a list: a dot cannot cross it', Message);
+  { a parameter with no value, a value for a parameter that is not there }
+  Message := '';
+  try
+    FBooks.CreateQuery('from TBook where Title = :name').List(Found);
+  except
+    on E: EOrmMapping do
+      Message := E.Message;
+  end;
+  AssertEquals('the parameter «:name» of the query has no value', Message);
+  Message := '';
+  try
+    FBooks.CreateQuery('from TBook where Title = :name').SetText('nome', 'x');
+  except
+    on E: EOrmMapping do
+      Message := E.Message;
+  end;
+  AssertEquals('the query has no parameter «:nome»', Message);
+  { the type of a parameter is checked when it has a value }
+  Message := '';
+  try
+    FBooks.CreateQuery('from TBook where Pages = :pages').SetText('pages', 'x').List(Found);
+  except
+    on E: EOrmMapping do
+      Message := E.Message;
+  end;
+  AssertEquals('query, column 26: an integer and a text do not go together', Message);
+end;
+
 { Need: a link loaded when asked for, for all the objects of the same search at once, and once. }
 procedure TPasbernateTests.NeedLoadsTogether;
 var
@@ -1442,6 +1605,8 @@ begin
   ManyToMany();
   Open(Address);
   NeedLoadsTogether();
+  Open(Address);
+  QueryLanguage();
   Run('drop table pb_books');
   Run('drop table pb_authors');
   Run('drop table pb_favourites');
@@ -1505,6 +1670,12 @@ procedure TPasbernateTests.NeedOnSqlite;
 begin
   Open(FFolder + '/need.sqlite');
   NeedLoadsTogether();
+end;
+
+procedure TPasbernateTests.QueryLanguageOnSqlite;
+begin
+  Open(FFolder + '/query.sqlite');
+  QueryLanguage();
 end;
 
 procedure TPasbernateTests.OnPostgres;

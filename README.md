@@ -30,11 +30,12 @@ so that the code reads familiar.
 | `type="yes_no"`, `true_false` | `Mapping.BooleanAs('Active', 'Y', 'N')`: a Boolean stored as two texts |
 | `Disjunction`, `Projections` | `AnyOf(group)`; `CountBy`, `SumOf`, `SumFloatOf`, `CountFiltered` |
 | `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`…; `'Author.Name'` goes through a `Reference` (one link, a left join: Hibernate's alias on an association) |
+| `session.createQuery("from Cat c where …")` (HQL) | `Dao.CreateQuery('from TCat c where …')`: see *The query language* below |
 | `FlushMode.AUTO` | inside a transaction a query for managed objects flushes first |
 | transaction commit flushes | `Database.Transact('main', @Work)`: flush, commit; an exception rolls back and clears the session |
 | reflection, proxies, bytecode enhancement | none: Blaise has no reflection. Each class has a **descriptor** (`TOrmClass`) that lists its properties and reads and writes them |
 
-Not there yet: transparent lazy loading (there is `Need`, below), a query language (HQL), schema generation, composite keys,
+Not there yet: transparent lazy loading (there is `Need`, below), the rest of the query language (joins, `select`, aggregates: only `from`, `where` and `order by` so far), schema generation, composite keys,
 inheritance. The key is one integer.
 
 ## A first look
@@ -160,6 +161,50 @@ no proxies, so the program says it: `Need`.
 - It works for a linked object, a list of children and a many-to-many list; only for managed
   objects (a detached one has `LoadReference` and `LoadChildren`).
 
+### The query language
+
+A query written as text, about classes and properties instead of tables and columns, in the
+manner of HQL. The DAO translates it with the mapping; the objects it gives are managed by the
+session, like those of `Query`.
+
+    Books.CreateQuery('from TBook b where b.Author.Name = :name and (b.Pages > 100 or b.Title like ''Il %'') order by b.Title')
+      .SetText('name', 'Calvino')
+      .List(Found);
+
+    Query := Books.CreateQuery('from TBook order by Pages desc');
+    Query.SetFirst(20).SetMax(10).List(Page);      // setFirstResult, setMaxResults
+    Total := Query.Count();                         // how many, without order and paging
+    Longest := TBook(Query.First());                // the first one, or nil
+
+- `from Class`, with an alias or without (`from TBook`, `from TBook b`, `from TBook as b`): the
+  class is the one of the DAO. Without an alias the properties are named alone.
+- `where`: `= <> != < <= > >=`, `[not] like`, `[not] in (…)`, `[not] between … and …`,
+  `is [not] null`, `and`, `or`, `not`, parentheses, `+ - * /`, and the functions `lower`,
+  `upper`, `trim`, `length`, `coalesce`.
+- `order by` with `asc` and `desc`; the key is always added last, so equal rows keep one sequence.
+- A path with dots goes through linked objects, any number of them (`b.Author.Country.Name`).
+  `id` is the key whatever its name, and `b.Author.id` needs no join.
+- Parameters by name (`:name`), set with `SetText`, `SetInteger`, `SetFloat`, `SetBoolean`,
+  `SetDate`, `SetTime`, `SetDateTime`, `SetInstant`. A value for a name the query does not have, a
+  parameter left without a value, a value of the wrong type are errors before the database is touched.
+- Numbers, `true`, `false` and texts between quotes can be written in the query, as in HQL. They
+  never reach the SQL: like the parameters, they are bound.
+- What does not hold is an `EOrmMapping` raised by `CreateQuery`, with the column:
+  `query, column 20: the class TBook has no property «Titel»`.
+
+Where it differs from HQL, on purpose:
+
+| HQL | Here |
+|---|---|
+| class and property names are case-sensitive | they are not: Pascal names are not |
+| `b.author.name` is an inner join: a book with no author is dropped | a left join: the book stays (in a condition the result is the same, in an `order by` no row is lost) |
+| `true` and `false` need a substitution in the configuration | they are there, also for a Boolean stored as two texts |
+| positional parameters `?` | named only |
+| `like` and the case of letters | as the database does (MySQL ignores case) |
+
+`HqlParse` (unit `pasbernate.hql`) reads a text into a tree once; `Dao.CreateQueryFor(tree)` makes
+a query from it any number of times: the tree is never written.
+
 ### Read-only classes, Booleans as text
 
     Into.ReadOnly();                     { a class that shows a part of a table, or a view }
@@ -208,7 +253,8 @@ used with no DAO class of its own: `TOrmEntityDao.CreateFor(Database, 'TAuthor')
 
 | Unit | What it holds |
 |---|---|
-| `pasbernate.core` | `TOrmDao`, `TOrmExample`, `TOrmSession`, the plan of a class (`OrmPlanOf`), cascades |
+| `pasbernate.core` | `TOrmDao`, `TOrmHql` (a written query), `TOrmExample`, `TOrmSession`, the plan of a class (`OrmPlanOf`), cascades |
+| `pasbernate.hql` | the query language: `HqlParse` reads a text into a tree (no classes, no database) |
 | `pasbernate.mapping` | `TOrmMapping`, mappings declared at start-up, `OrmColumnName`, `OrmIsSqlName` |
 | `pasbernate.meta` | the boundary: `TOrmClass` (descriptor), `TOrmRegistry` and the default list `OrmClasses()`, `TOrmDatabase` (the port to a database), `TOrmValue` |
 | `pasbernate.basedb` | `TOrmBasedb`, the port over basedb connections, with transactions; `EOrmData`, `EOrmDuplicateKey`, `EOrmNotFound` |
@@ -226,7 +272,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (19 tests)
+    ./build.sh            # compiles and runs the tests: OK (20 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary
