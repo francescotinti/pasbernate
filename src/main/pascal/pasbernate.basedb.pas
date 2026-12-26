@@ -23,6 +23,8 @@ type
   EOrmDuplicateKey = class(EOrmData);
   { The row is not there (Load, Require, a Flush on a row that has gone). }
   EOrmNotFound = class(EOrmData);
+  { the row has a version, and it is no longer the one the object read }
+  EOrmStale = class(EOrmData);
 
   TOrmWork = procedure of object;
 
@@ -73,6 +75,7 @@ type
     function Dialect(const Database: string): TOrmDialect; override;
     procedure Translate(E: Exception); override;
     procedure NotFound(const Text: string); override;
+    procedure Stale(const Text: string); override;
     function Attached: TObject; override;
     procedure Attach(Value: TObject); override;
   end;
@@ -332,6 +335,11 @@ begin
     raise EOrmDuplicateKey.Create(E.Message)
   else
     raise EOrmData.Create(E.Message);
+end;
+
+procedure TOrmBasedb.Stale(const Text: string);
+begin
+  raise EOrmStale.Create(Text);
 end;
 
 procedure TOrmBasedb.NotFound(const Text: string);

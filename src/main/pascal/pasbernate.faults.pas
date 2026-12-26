@@ -127,6 +127,7 @@ initialization
   GEnglish.Add('orphans-need-list', '%1.%2: «orphans» is for a list (Children) declared with cascade');
   GEnglish.Add('link-not-integer', '%1.%2: the link «%3» is not an integer property with a column of the class');
   GEnglish.Add('key-nullable', '%1: the key «%2» cannot be NULL');
+  GEnglish.Add('version-not-integer', '%1: the version «%2» must be an integer column, not the key, never NULL');
   GEnglish.Add('key-not-integer', '%1: the key «%2» must be an integer');
   GEnglish.Add('dao-no-table', '%1: the class %2 does not declare a table (its Mapping method)');
   GEnglish.Add('no-entity', '%1.%2: the object is missing');
@@ -143,6 +144,7 @@ initialization
   GEnglish.Add('list-item-clash', '%1.%2: the list holds a %3 object with the key %4, but the session already manages another one for that row');
   GEnglish.Add('not-managed', '%1.%2: the object is not managed by the session (the one that comes from Find, Require, Query is)');
   GEnglish.Add('no-row', '%1: no row with %2 = %3');
+  GEnglish.Add('row-stale', '%1: the row with %2 = %3 was written by someone else after it was read (it had version %4)');
   GEnglish.Add('already-managed', '%1.Persist: the object is already managed by the session: Flush writes what changes');
   GEnglish.Add('persist-clash', '%1.Persist: the session already manages another object for the row %2');
   GEnglish.Add('bad-cascade', 'cascade «%1»: it is «save» or «all»');

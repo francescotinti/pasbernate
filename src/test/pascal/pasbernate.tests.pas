@@ -110,6 +110,8 @@ type
     function BookFault(Example: TOrmExample): string;
     procedure Session;
     procedure Cascade;
+    procedure Versions;
+    function StaleOf(Books: TOrmDao; Given: TBook; Managed: Boolean): string;
     procedure OnServer(const Address: string);
     procedure RenameWork;
     procedure FailingWork;
@@ -127,6 +129,7 @@ type
     procedure AcrossLinksOnSqlite;
     procedure SessionOnSqlite;
     procedure CascadeOnSqlite;
+    procedure VersionsOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -140,6 +143,8 @@ var
   GCascade: string;
   GOrphans: Boolean;
   GKeyName: string;
+  { the property of a book that is its version ('Pages' in the tests of the versions) }
+  GVersion: string;
 
 constructor TAuthor.Create;
 begin
@@ -273,6 +278,8 @@ begin
   Into.Table('pb_books');
   Into.Database('main');
   Into.Reference('Author', 'AuthorId');
+  if GVersion <> '' then
+    Into.Version(GVersion);
 end;
 
 function TBookClass.Load(Entity: TObject; Found: TOrmProperty): TOrmValue;
@@ -372,6 +379,7 @@ begin
   GCascade := '';
   GOrphans := False;
   GKeyName := '';
+  GVersion := '';
   FConnection := nil;
   OrmUseTexts(nil);
 end;
@@ -995,6 +1003,94 @@ begin
   GOrphans := False;
 end;
 
+{ The message of the "stale" error of a write: Update for a detached object, Flush for a managed one. }
+function TPasbernateTests.StaleOf(Books: TOrmDao; Given: TBook; Managed: Boolean): string;
+begin
+  Result := '';
+  try
+    if Managed then
+      Books.Flush()
+    else
+      Books.Update(Given);
+  except
+    on E: EOrmStale do
+      Result := E.Message;
+  end;
+end;
+
+{ Optimistic locking: the pages of a book play the version. }
+procedure TPasbernateTests.Versions;
+var
+  Mine, Theirs: TBook;
+  Message: string;
+begin
+  GVersion := 'Pages';
+  NewUnitOfWork();
+  AssertTrue(FBooks.Save(Book('Il barone rampante', 0, 0)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte dimezzato', 0, 7)) > 0);
+  { two readers of the same row; the first to write wins, and its object knows the new version }
+  Mine := TBook.Create();
+  Theirs := TBook.Create();
+  AssertTrue(FBooks.Get(1, Mine));
+  AssertTrue(FBooks.Get(1, Theirs));
+  Theirs.Title := 'Theirs';
+  AssertTrue(FBooks.Update(Theirs));
+  AssertEquals(1, Int(Theirs.Pages));
+  AssertEquals(1, Int(Number('select count(*) from pb_books where title = ''Theirs'' and pages = 1')));
+  Mine.Title := 'Mine';
+  AssertEquals('TBook: the row with id = 1 was written by someone else after it was read (it had version 0)',
+    StaleOf(FBooks, Mine, False));
+  AssertEquals(1, Int(Number('select count(*) from pb_books where title = ''Theirs'' and pages = 1')));
+  { the winner writes again, even the same values (MySQL would count zero rows without a version) }
+  AssertTrue(FBooks.Update(Theirs));
+  AssertEquals(2, Int(Theirs.Pages));
+  { a row that is not there is still "false", not "stale" }
+  Mine.Id := 99;
+  AssertFalse(FBooks.Update(Mine));
+  { the session: Flush asks for the version, writes the next, and the object carries it }
+  NewUnitOfWork();
+  Mine := TBook(FBooks.Require(2));
+  Mine.Title := 'Managed';
+  AssertEquals(1, FBooks.Flush());
+  AssertEquals(8, Int(Mine.Pages));
+  AssertEquals(0, FBooks.Flush());
+  AssertEquals(1, Int(Number('select count(*) from pb_books where title = ''Managed'' and pages = 8')));
+  Run('update pb_books set pages = 20 where id = 2');
+  Mine.Title := 'Too late';
+  AssertEquals('TBook: the row with id = 2 was written by someone else after it was read (it had version 8)',
+    StaleOf(FBooks, Mine, True));
+  AssertEquals(1, Int(Number('select count(*) from pb_books where title = ''Managed''')));
+  { the version of a form: the object says what it read, and that is what is asked }
+  NewUnitOfWork();
+  Mine := TBook(FBooks.Require(2));
+  Mine.Pages := 8;
+  Mine.Title := 'From an old form';
+  AssertTrue(StaleOf(FBooks, Mine, True) <> '');
+  Mine.Pages := 20;
+  AssertEquals(1, FBooks.Flush());
+  AssertEquals(21, Int(Mine.Pages));
+  { removing asks for the version too; a row already gone is not an error }
+  Run('update pb_books set pages = 30 where id = 2');
+  FBooks.Remove(Mine);
+  AssertTrue(StaleOf(FBooks, Mine, True) <> '');
+  AssertEquals(1, Int(Number('select count(*) from pb_books where id = 2')));
+  Mine.Pages := 30;
+  AssertEquals(1, FBooks.Flush());
+  AssertEquals(0, Int(Number('select count(*) from pb_books where id = 2')));
+  { a version that cannot be one }
+  GVersion := 'Title';
+  NewUnitOfWork();
+  Message := '';
+  try
+    FBooks.Exists(1);
+  except
+    on E: Exception do
+      Message := E.Message;
+  end;
+  AssertEquals('TBook: the version «Title» must be an integer column, not the key, never NULL', Message);
+  GVersion := '';
+end;
+
 procedure TPasbernateTests.OnServer(const Address: string);
 begin
   if Address = '' then
@@ -1011,6 +1107,8 @@ begin
   Session();
   Open(Address);
   Cascade();
+  Open(Address);
+  Versions();
   Run('drop table pb_books');
   Run('drop table pb_authors');
 end;
@@ -1049,6 +1147,12 @@ procedure TPasbernateTests.CascadeOnSqlite;
 begin
   Open(FFolder + '/cascade.sqlite');
   Cascade();
+end;
+
+procedure TPasbernateTests.VersionsOnSqlite;
+begin
+  Open(FFolder + '/versions.sqlite');
+  Versions();
 end;
 
 procedure TPasbernateTests.OnPostgres;

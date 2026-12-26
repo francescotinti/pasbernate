@@ -36,7 +36,7 @@ type
   private
     FAssociations: TList<TOrmAssociation>;
     procedure Associate(const PropertyName, By, OrderBy: string; IsList: Boolean);
-    FTable, FDatabase, FKey: string;
+    FTable, FDatabase, FKey, FVersion: string;
     FOnlyListed: Boolean;
     FProperties, FColumns, FSkipped, FEmptyIsNull: TList<String>;
     function IndexOfProperty(const Name: string): Int;
@@ -50,6 +50,12 @@ type
     procedure Key(const PropertyName: string);
     { A property and its column; without ColumnName the column has the name given by the rule
       (useful to list the property when OnlyListed applies). }
+    { The property that counts the writes of the row: an integer. Every write of the row (Update,
+      Flush, Remove) asks that the row still has the number the object carries, and adds one; if
+      someone else wrote in the meantime the write fails as "stale". It is Hibernate's @Version. }
+    procedure Version(const PropertyName: string);
+    { '' if no version is declared. }
+    function VersionName: string;
     procedure Column(const PropertyName: string; const ColumnName: string = '');
     { From here on only the key and the listed properties (Column, EmptyIsNull) are columns: a
       property added to the class tomorrow does not become a column by itself. }
@@ -280,6 +286,16 @@ begin
   FKey := PropertyName;
 end;
 
+procedure TOrmMapping.Version(const PropertyName: string);
+begin
+  FVersion := PropertyName;
+end;
+
+function TOrmMapping.VersionName: string;
+begin
+  Result := FVersion;
+end;
+
 procedure TOrmMapping.Column(const PropertyName: string; const ColumnName: string);
 var
   Index: Int;
@@ -340,6 +356,8 @@ begin
     FDatabase := Other.FDatabase;
   if Other.FKey <> '' then
     FKey := Other.FKey;
+  if Other.FVersion <> '' then
+    FVersion := Other.FVersion;
   if Other.FOnlyListed then
     FOnlyListed := True;
   for Index := 0 to Other.FProperties.Count - 1 do
@@ -410,7 +428,7 @@ function TOrmMapping.IsListed(const PropertyName: string): Boolean;
 var
   Index: Int;
 begin
-  Result := IndexOfProperty(PropertyName) >= 0;
+  Result := (IndexOfProperty(PropertyName) >= 0) or ((FVersion <> '') and (LowerCase(FVersion) = LowerCase(PropertyName)));
   for Index := 0 to FEmptyIsNull.Count - 1 do
     if LowerCase(FEmptyIsNull[Index]) = LowerCase(PropertyName) then
       Result := True;

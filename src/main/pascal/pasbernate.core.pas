@@ -73,6 +73,8 @@ type
   public
     TypeName, Table, Database: string;
     Key: TOrmColumn;
+    { the column that counts the writes of the row (optimistic locking); nil if none is declared }
+    Version: TOrmColumn;
     { all of them, key included, in the order of the properties of the class }
     Columns: TList<TOrmColumn>;
     { 'id, name, price_cents' }
@@ -244,6 +246,7 @@ type
     function CascadeLink(Db: TOrmDatabase; Found: TOrmTracked; Link: TOrmLink): Int;
     procedure RemoveChildren(Db: TOrmDatabase; Found: TOrmTracked);
     procedure WriteChanges(Db: TOrmDatabase; Found: TOrmTracked; Changed: TList<Int>);
+    procedure RemoveVersioned(Db: TOrmDatabase; Found: TOrmTracked);
     function NameOf(const TypeName: string; Key: Int64): string;
   public
     constructor Create;
@@ -621,6 +624,14 @@ begin
     raise OrmFault('key-nullable', [Title, Result.Key.Prop.Name]);
   if Result.Key.Prop.Kind <> okInteger then
     raise OrmFault('key-not-integer', [Title, Result.Key.Prop.Name]);
+  Result.Version := nil;
+  if Declared.VersionName() <> '' then
+  begin
+    Result.Version := Result.ColumnOf(Declared.VersionName());
+    if (Result.Version = nil) or (Result.Version.Prop.Kind <> okInteger) or (Result.Version = Result.Key)
+        or Result.Version.EmptyIsNull then
+      raise OrmFault('version-not-integer', [Title, Declared.VersionName()]);
+  end;
 end;
 
 constructor TOrmEntityDao.CreateFor(Database: TOrmDatabase; const TypeName: string);
@@ -1850,31 +1861,56 @@ var
 begin
   Result := TList<Int>.Create();
   for Index := 0 to Found.Plan.Columns.Count - 1 do
+  begin
+    { the version is not a change to write: it is what the object says it has read }
+    if Found.Plan.Columns[Index] = Found.Plan.Version then
+      Continue;
     if ValueText(Found.Plan.Columns[Index].Prop.Kind, OrmLoad(Found.Entity, Found.Plan.Columns[Index].Prop),
         Found.Plan.TypeName + '.' + Found.Plan.Columns[Index].Prop.Name) <> Found.Snapshot[Index] then
       Result.Add(Index);
+  end;
 end;
 
 procedure TOrmSession.WriteChanges(Db: TOrmDatabase; Found: TOrmTracked; Changed: TList<Int>);
 var
   Position: Int;
-  Pairs: string;
+  Pairs, Condition: string;
   Column: TOrmColumn;
+  ReadVersion: Int64;
 begin
   Pairs := '';
+  ReadVersion := 0;
   for Position := 0 to Changed.Count - 1 do
   begin
     Column := Found.Plan.Columns[Changed[Position]];
     if Column = Found.Plan.Key then
       raise OrmFault('key-changed', [Found.Plan.TypeName, IntToStr(Found.Key)]);
-    if Position > 0 then
+    if Column = Found.Plan.Version then
+      Continue;
+    if Pairs <> '' then
       Pairs := Pairs + ', ';
     Pairs := Pairs + Column.Column + ' = :p' + IntToStr(Changed[Position]);
   end;
-  Db.Prepare(Found.Plan.Database, 'update ' + Found.Plan.Table + ' set ' + Pairs + ' where ' + Found.Plan.Key.Column + ' = :k');
+  Condition := Found.Plan.Key.Column + ' = :k';
+  if Found.Plan.Version <> nil then
+  begin
+    { the row is written only if it still has the version the object read, and takes the next one }
+    ReadVersion := OrmLoad(Found.Entity, Found.Plan.Version.Prop).IntValue;
+    if Pairs <> '' then
+      Pairs := Pairs + ', ';
+    Pairs := Pairs + Found.Plan.Version.Column + ' = :vnext';
+    Condition := Condition + ' and ' + Found.Plan.Version.Column + ' = :vread';
+  end;
+  Db.Prepare(Found.Plan.Database, 'update ' + Found.Plan.Table + ' set ' + Pairs + ' where ' + Condition);
   for Position := 0 to Changed.Count - 1 do
-    BindColumn(Db, Found.Plan.TypeName, 'p' + IntToStr(Changed[Position]), Found.Entity, Found.Plan.Columns[Changed[Position]]);
+    if Found.Plan.Columns[Changed[Position]] <> Found.Plan.Version then
+      BindColumn(Db, Found.Plan.TypeName, 'p' + IntToStr(Changed[Position]), Found.Entity, Found.Plan.Columns[Changed[Position]]);
   Db.ParamInteger('k', Found.Key);
+  if Found.Plan.Version <> nil then
+  begin
+    Db.ParamInteger('vnext', ReadVersion + 1);
+    Db.ParamInteger('vread', ReadVersion);
+  end;
   if Db.Execute() = 0 then
   begin
     { MySQL says zero even when the values written are those already there: check whether the row exists }
@@ -1882,7 +1918,30 @@ begin
     Db.ParamInteger('k', Found.Key);
     if Db.EOF() then
       Db.NotFound(OrmFaultText('row-gone', [Found.Plan.TypeName, Found.Plan.Key.Column, IntToStr(Found.Key)]));
+    { with a version a write always changes the row: zero means someone else wrote first }
+    if Found.Plan.Version <> nil then
+      Db.Stale(OrmFaultText('row-stale', [Found.Plan.TypeName, Found.Plan.Key.Column, IntToStr(Found.Key), IntToStr(ReadVersion)]));
   end;
+  if Found.Plan.Version <> nil then
+    OrmStore(Found.Entity, Found.Plan.Version.Prop, OrmInteger(ReadVersion + 1));
+end;
+
+{ The row goes only if it still has the version the object read; a row already gone is not an error. }
+procedure TOrmSession.RemoveVersioned(Db: TOrmDatabase; Found: TOrmTracked);
+var
+  ReadVersion: Int64;
+begin
+  ReadVersion := OrmLoad(Found.Entity, Found.Plan.Version.Prop).IntValue;
+  Db.Prepare(Found.Plan.Database, 'delete from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k and '
+    + Found.Plan.Version.Column + ' = :vread');
+  Db.ParamInteger('k', Found.Key);
+  Db.ParamInteger('vread', ReadVersion);
+  if Db.Execute() > 0 then
+    Exit;
+  Db.Prepare(Found.Plan.Database, 'select ' + Found.Plan.Key.Column + ' from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
+  Db.ParamInteger('k', Found.Key);
+  if not Db.EOF() then
+    Db.Stale(OrmFaultText('row-stale', [Found.Plan.TypeName, Found.Plan.Key.Column, IntToStr(Found.Key), IntToStr(ReadVersion)]));
 end;
 
 procedure TOrmSession.KnowList(Found: TOrmTracked; const PropertyName: string; Keys: TList<Int64>);
@@ -2057,9 +2116,14 @@ begin
       if Found.Gone or not Found.Removed or ((OnlyDatabase <> '') and (Found.Plan.Database <> OnlyDatabase)) then
         Continue;
       RemoveChildren(Db, Found);
-      Db.Prepare(Found.Plan.Database, 'delete from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
-      Db.ParamInteger('k', Found.Key);
-      Db.Execute();
+      if Found.Plan.Version = nil then
+      begin
+        Db.Prepare(Found.Plan.Database, 'delete from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
+        Db.ParamInteger('k', Found.Key);
+        Db.Execute();
+      end
+      else
+        RemoveVersioned(Db, Found);
       Forget(Found.Plan.TypeName, Found.Key);
       Result := Result + 1;
     end;
@@ -2396,36 +2460,51 @@ end;
 
 function TOrmDao.Update(Entity: TObject): Boolean;
 var
-  Index, Position: Int;
-  Pairs: string;
+  Index: Int;
+  Pairs, Condition: string;
   Column: TOrmColumn;
+  ReadVersion: Int64;
 begin
   NeedSameClass(Entity, 'Update');
   Result := False;
   Pairs := '';
-  Position := 0;
+  ReadVersion := 0;
   for Index := 0 to Plan().Columns.Count - 1 do
   begin
     Column := Plan().Columns[Index];
-    if Column = Plan().Key then
+    if (Column = Plan().Key) or (Column = Plan().Version) then
       Continue;
-    if Position > 0 then
+    if Pairs <> '' then
       Pairs := Pairs + ', ';
     Pairs := Pairs + Column.Column + ' = :p' + IntToStr(Index);
-    Position := Position + 1;
+  end;
+  Condition := Plan().Key.Column + ' = :k';
+  if Plan().Version <> nil then
+  begin
+    { the row is written only if it still has the version the object carries, and takes the next one }
+    ReadVersion := OrmLoad(Entity, Plan().Version.Prop).IntValue;
+    if Pairs <> '' then
+      Pairs := Pairs + ', ';
+    Pairs := Pairs + Plan().Version.Column + ' = :vnext';
+    Condition := Condition + ' and ' + Plan().Version.Column + ' = :vread';
   end;
   { a key-only table has nothing to update: it is enough to know whether the row exists }
-  if Position = 0 then
+  if Pairs = '' then
     Exit(Exists(KeyOf(Entity)));
   try
-    Db().Prepare(Plan().Database, 'update ' + Plan().Table + ' set ' + Pairs + ' where ' + Plan().Key.Column + ' = :k');
+    Db().Prepare(Plan().Database, 'update ' + Plan().Table + ' set ' + Pairs + ' where ' + Condition);
     for Index := 0 to Plan().Columns.Count - 1 do
     begin
       Column := Plan().Columns[Index];
-      if Column <> Plan().Key then
+      if (Column <> Plan().Key) and (Column <> Plan().Version) then
         Bind('p' + IntToStr(Index), Entity, Column);
     end;
     Db().ParamInteger('k', KeyOf(Entity));
+    if Plan().Version <> nil then
+    begin
+      Db().ParamInteger('vnext', ReadVersion + 1);
+      Db().ParamInteger('vread', ReadVersion);
+    end;
     { MySQL counts zero rows if the values are already those: then check whether the row exists }
     Result := Db().Execute() > 0;
   except
@@ -2435,8 +2514,16 @@ begin
       raise;
     end;
   end;
-  if not Result then
-    Result := Exists(KeyOf(Entity));
+  if Result then
+  begin
+    if Plan().Version <> nil then
+      OrmStore(Entity, Plan().Version.Prop, OrmInteger(ReadVersion + 1));
+    Exit;
+  end;
+  Result := Exists(KeyOf(Entity));
+  { with a version a write always changes the row: zero means someone else wrote first }
+  if Result and (Plan().Version <> nil) then
+    Db().Stale(OrmFaultText('row-stale', [Plan().TypeName, Plan().Key.Column, IntToStr(KeyOf(Entity)), IntToStr(ReadVersion)]));
 end;
 
 procedure TOrmDao.SaveOrUpdate(Entity: TObject);

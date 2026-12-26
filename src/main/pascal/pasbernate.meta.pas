@@ -127,6 +127,9 @@ type
     procedure Translate(E: Exception); virtual; abstract;
     { Raises the "row not found" error, in the form the host uses. }
     procedure NotFound(const Text: string); virtual; abstract;
+    { Raises the "someone else wrote this row first" error (a version that no longer matches), in
+      the form the host uses. }
+    procedure Stale(const Text: string); virtual; abstract;
     { What the core keeps for the lifetime of this database session (the entity session):
       nil until it attaches it. }
     function Attached: TObject; virtual; abstract;

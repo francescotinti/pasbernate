@@ -24,15 +24,15 @@ so that the code reads familiar.
 | `hbm.xml` / annotations | a `TOrmMapping`: `Table`, `Key`, `Column`, `Skip`, `EmptyIsNull`, `OnlyListed`; given by the class, or by the program at start-up (`OrmDeclareMapping`) |
 | `many-to-one`, `one-to-many` | `Mapping.Reference('Author', 'AuthorId')`, `Mapping.Children('Books', 'AuthorId', 'Title')` |
 | `cascade`, `orphanRemoval` | `Mapping.Cascade('Books', 'save' or 'all')`, `Mapping.DeleteOrphans('Books')` |
+| `@Version` (optimistic locking) | `Mapping.Version('Version')`: every write asks for the version the object read and stores the next; a row written by someone else in the meantime raises the host's "stale" error (`EOrmStale`) |
 | `Disjunction`, `Projections` | `AnyOf(group)`; `CountBy`, `SumOf`, `SumFloatOf`, `CountFiltered` |
 | `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`…; `'Author.Name'` goes through a `Reference` (one link, a left join: Hibernate's alias on an association) |
 | `FlushMode.AUTO` | inside a transaction a query for managed objects flushes first |
 | transaction commit flushes | `Database.Transact('main', @Work)`: flush, commit; an exception rolls back and clears the session |
 | reflection, proxies, bytecode enhancement | none: Blaise has no reflection. Each class has a **descriptor** (`TOrmClass`) that lists its properties and reads and writes them |
 
-Not there yet: lazy loading, fetch joins and criteria across associations, a query language (HQL),
-optimistic locking (`@Version`), many-to-many, schema generation, composite keys, inheritance. The
-key is one integer.
+Not there yet: lazy loading, a query language (HQL), many-to-many, schema generation, composite
+keys, inheritance. The key is one integer.
 
 ## A first look
 
@@ -96,6 +96,23 @@ prepared statements on MySQL.
 Writes happen when you ask (`Flush`) and at the end of `Transact`, never by themselves when the
 unit of work ends.
 
+### Versions
+
+    Into.Version('Version');     { an integer column; a new row starts from the value the object has }
+
+    Book := TBook.Create();
+    Books.Load(7, Book);         { Version = 3 }
+    Book.Title := 'Second edition';
+    Books.Update(Book);          { update … set …, version = 4 where id = 7 and version = 3; Book.Version = 4 }
+
+If the row no longer has version 3 the write raises `EOrmStale` (with `TOrmBasedb`; a host with its
+own port chooses the class in `Stale`) and nothing is written. The version asked for is the one
+**in the object**, for a managed object too: a web form that carries the version in a hidden field
+copies it into the object, and `Flush` refuses if the row moved on since the form was shown.
+`Remove` asks for the version as well; a row already gone is not an error. `Delete(Key)`, which
+has no object, does not ask. A row that does not exist is still `False` from `Update` and "no
+longer there" from `Flush`: stale means it exists with another version.
+
 ## The descriptor
 
 Hibernate finds the properties of a class by reflection. Blaise has none, so each mapped class needs
@@ -152,7 +169,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (15 tests)
+    ./build.sh            # compiles and runs the tests: OK (16 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary
