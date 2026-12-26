@@ -1,0 +1,120 @@
+# pasbernate
+
+A small ORM for the [Blaise](https://github.com/graemeg/blaise) Pascal compiler, **inspired by
+Hibernate**: if you have used Hibernate (or JPA, or NHibernate) you already know how it works. It sits
+on top of [basedb](https://github.com/francescotinti/basedb) and talks to SQLite, PostgreSQL, MySQL
+and MariaDB.
+
+It is deliberately small. It is not a port of Hibernate and is not affiliated with it: it takes the
+ideas (a session that manages objects, dirty checking, cascades, query by example) and the names,
+so that the code reads familiar.
+
+## If you know Hibernate
+
+| Hibernate | pasbernate |
+|---|---|
+| `Session` | `TOrmSession`, the entity session of one unit of work; you reach it through a DAO |
+| `session.find(Class, id)` | `Dao.Find(Key)` (nil if there is no row), `Dao.Require(Key)` (raises) |
+| `session.persist(entity)` | `Dao.Persist(Entity)` |
+| `session.remove(entity)` | `Dao.Remove(Entity)` |
+| `session.flush()`, dirty checking | `Dao.Flush()`: one `update` per changed object, with the changed columns only |
+| `refresh`, `evict`, `contains`, `clear` | the same names on the DAO |
+| first-level cache (identity) | inside a unit of work the same row is the same object, for every DAO |
+| detached objects | `Get`, `Load`, `FindAll`, `FindFiltered`… return objects the session does not manage; `Save`, `Update`, `Delete` write them explicitly |
+| `hbm.xml` / annotations | a `TOrmMapping`: `Table`, `Key`, `Column`, `Skip`, `EmptyIsNull`, `OnlyListed`; given by the class, or by the program at start-up (`OrmDeclareMapping`) |
+| `many-to-one`, `one-to-many` | `Mapping.Reference('Author', 'AuthorId')`, `Mapping.Children('Books', 'AuthorId', 'Title')` |
+| `cascade`, `orphanRemoval` | `Mapping.Cascade('Books', 'save' or 'all')`, `Mapping.DeleteOrphans('Books')` |
+| `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`… |
+| `FlushMode.AUTO` | inside a transaction a query for managed objects flushes first |
+| transaction commit flushes | `Database.Transact('main', @Work)`: flush, commit; an exception rolls back and clears the session |
+| reflection, proxies, bytecode enhancement | none: Blaise has no reflection. Each class has a **descriptor** (`TOrmClass`) that lists its properties and reads and writes them |
+
+Not there yet: lazy loading, fetch joins and criteria across associations, a query language (HQL),
+optimistic locking (`@Version`), many-to-many, schema generation, composite keys, inheritance. The
+key is one integer.
+
+## A first look
+
+    TAuthor = class
+    public
+      Id: Int64;
+      Name: string;
+      Born: TDate;
+      Books: TList<TBook>;
+    end;
+
+    TAuthorDao = class(TOrmDao)
+    protected
+      function NewEntity: TObject; override;        // Result := TAuthor.Create();
+    end;
+
+The mapping, where a Hibernate user would write annotations or an `hbm.xml` file:
+
+    procedure TAuthorClass.Declare(Entity: TObject; Into: TOrmMapping);
+    begin
+      Into.Table('authors');                 // columns follow the property names: Name -> name,
+      Into.Database('main');                 // AuthorId -> author_id
+      Into.Children('Books', 'AuthorId', 'Title');
+      Into.Cascade('Books', 'all');
+      Into.DeleteOrphans('Books');
+    end;
+
+A unit of work (one web request, one job):
+
+    Database := TOrmBasedb.Create();
+    Database.Add('main', Connection);          // a basedb TDbConnection
+    Authors := TAuthorDao.Create(Database);
+
+    Author := TAuthor(Authors.Require(7));     // managed by the session
+    Author.Name := 'Italo Calvino';
+    Authors.Flush();                           // update authors set name = :name where id = :key
+
+    Found := TList<TObject>.Create();
+    Authors.FindFiltered(TOrmExample.Create(nil).WhereText('Name', ocStartsWith, 'Cal').OrderBy('Name'), Found);
+
+Writes happen when you ask (`Flush`) and at the end of `Transact`, never by themselves when the
+unit of work ends.
+
+## The descriptor
+
+Hibernate finds the properties of a class by reflection. Blaise has none, so each mapped class needs
+a `TOrmClass`: the list of its properties with their types, how to read and write each one, how to
+create an object, and the linked objects and lists. Classes are found by name through a
+`TOrmRegistry` given once with `OrmUseRegistry`.
+
+Today a descriptor is written by hand (`src/test/pascal/pasbernate.tests.pas` has two) or by the
+host's own code generator; a generator that writes them from the classes is planned for this
+repository.
+
+## Units
+
+| Unit | What it holds |
+|---|---|
+| `pasbernate.core` | `TOrmDao`, `TOrmExample`, `TOrmSession`, the plan of a class (`OrmPlanOf`), cascades |
+| `pasbernate.mapping` | `TOrmMapping`, mappings declared at start-up, `OrmColumnName`, `OrmIsSqlName` |
+| `pasbernate.meta` | the boundary: `TOrmClass` (descriptor), `TOrmRegistry`, `TOrmDatabase` (the port to a database), `TOrmValue` |
+| `pasbernate.basedb` | `TOrmBasedb`, the port over basedb connections, with transactions; `EOrmData`, `EOrmDuplicateKey`, `EOrmNotFound` |
+| `pasbernate.faults` | `EOrmMapping` and the texts: every error has a code and its parts, and a host can give its own texts (`OrmUseTexts`) to show them in another language |
+
+SQL is composed by the library: table and column names come from the mapping and are accepted only
+if they are plain names; values are always parameters.
+
+A program that has its own database session can skip `pasbernate.basedb` and implement
+`TOrmDatabase` itself.
+
+## Building and testing
+
+The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
+PasBuild repository (`pasbuild install` in its folder).
+
+    ./build.sh            # compiles and runs the tests: OK (10 tests)
+    ./build.sh install    # puts the library in the local PasBuild repository
+
+`PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary
+folder; with `PASBERNATE_TEST_PG`, `PASBERNATE_TEST_MYSQL` (MariaDB) and `PASBERNATE_TEST_MYSQL8`
+(MySQL), addresses like `postgres://user:password@host:port/database`, the same scenarios run against
+real servers (the tables `pb_authors` and `pb_books` are created and dropped).
+
+## License
+
+MIT. Hibernate is a trademark of its owner; this project only takes inspiration from it.

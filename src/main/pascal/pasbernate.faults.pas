@@ -1,0 +1,157 @@
+{ The messages of the library. Every error has a short code (Fault) and its parts (a class name,
+  a property name…): the text is composed here, in English, unless the host gives its own
+  composer (OrmUseTexts), which is how a program shows them in another language. }
+unit pasbernate.faults;
+
+interface
+
+uses
+  SysUtils, Generics.Collections;
+
+type
+  { The declaration of a class does not hold: the table is missing, a property does not exist,
+    a name is not a name; or a DAO is used the wrong way. A programming error, not a data error. }
+  EOrmMapping = class(Exception)
+  public
+    Fault: string;
+    Parts: TList<String>;
+  end;
+
+  { The host's texts: Compose returns '' for a fault it does not know, and the English text is used. }
+  TOrmTexts = class
+  public
+    function Compose(const Fault: string; Parts: TList<String>): string; virtual; abstract;
+  end;
+
+procedure OrmUseTexts(Texts: TOrmTexts);
+{ Template with %1 … %9 replaced by the parts. }
+function OrmFill(const Template: string; Parts: TList<String>): string;
+{ The text of a fault: the host's, or the English one; the code itself if nobody knows it. }
+function OrmFaultText(const Fault: string; const Parts: array of string): string;
+{ The exception, ready to raise: raise OrmFault('no-row', [TypeName, Column, Key]). }
+function OrmFault(const Fault: string; const Parts: array of string): EOrmMapping;
+
+implementation
+
+var
+  GTexts: TOrmTexts;
+  GEnglish: TDictionary<string, string>;
+
+procedure OrmUseTexts(Texts: TOrmTexts);
+begin
+  GTexts := Texts;
+end;
+
+function OrmFill(const Template: string; Parts: TList<String>): string;
+var
+  Index, Number: Int;
+begin
+  Result := '';
+  Index := 0;
+  while Index < Length(Template) do
+  begin
+    if (Template[Index] = '%') and (Index + 1 < Length(Template)) and (Template[Index + 1] >= '1') and (Template[Index + 1] <= '9') then
+    begin
+      Number := Ord(Template[Index + 1]) - Ord('1');
+      if Number < Parts.Count then
+        Result := Result + Parts[Number];
+      Index := Index + 2;
+    end
+    else
+    begin
+      Result := Result + Copy(Template, Index, 1);
+      Index := Index + 1;
+    end;
+  end;
+end;
+
+function ListOf(const Parts: array of string): TList<String>;
+var
+  Index: Int;
+begin
+  Result := TList<String>.Create();
+  for Index := 0 to High(Parts) do
+    Result.Add(Parts[Index]);
+end;
+
+function TextOf(const Fault: string; Parts: TList<String>): string;
+var
+  Template: string;
+begin
+  Result := '';
+  if GTexts <> nil then
+    Result := GTexts.Compose(Fault, Parts);
+  if Result <> '' then
+    Exit;
+  if GEnglish.TryGetValue(Fault, Template) then
+    Result := OrmFill(Template, Parts)
+  else
+    Result := Fault;
+end;
+
+function OrmFaultText(const Fault: string; const Parts: array of string): string;
+begin
+  Result := TextOf(Fault, ListOf(Parts));
+end;
+
+function OrmFault(const Fault: string; const Parts: array of string): EOrmMapping;
+var
+  Given: TList<String>;
+begin
+  Given := ListOf(Parts);
+  Result := EOrmMapping.Create(TextOf(Fault, Given));
+  Result.Fault := Fault;
+  Result.Parts := Given;
+end;
+
+initialization
+  GEnglish := TDictionary<string, string>.Create();
+  GEnglish.Add('related-not-described', '%1.%2: the class %3 is not among the described ones');
+  GEnglish.Add('related-no-table', '%1.%2: the class %3 does not declare a table');
+  GEnglish.Add('link-not-integer-of', '%1.%2: the link «%3» is not an integer property with a column of the class %4');
+  GEnglish.Add('order-not-column', '%1.%2: the order «%3» is not a property with a column of the class %4');
+  GEnglish.Add('not-described', 'the class %1 is not among the described ones (nobody knows its properties)');
+  GEnglish.Add('bad-table-name', '%1: «%2» is not a table name (letters, digits and underscores)');
+  GEnglish.Add('no-database', '%1: the database of the table %2 is missing (Database in the Mapping method)');
+  GEnglish.Add('no-such-property', '%1: the class has no property «%2» to store');
+  GEnglish.Add('read-only-column', '%1: the property «%2» is read-only, it cannot have a column');
+  GEnglish.Add('unstorable-type', '%1: the property «%2» has a type that cannot be stored in a column: exclude it (Skip)');
+  GEnglish.Add('bad-column-name', '%1: «%2» (property %3) is not a column name (letters, digits and underscores)');
+  GEnglish.Add('same-column', '%1: the properties «%2» and «%3» have the same column, %4');
+  GEnglish.Add('key-not-writable', '%1: the key «%2» is not a writable property of the class');
+  GEnglish.Add('no-such-link', '%1: the class has no property «%2» that is an object or a list of objects');
+  GEnglish.Add('object-not-list', '%1: the property «%2» is an object, not a list: declare it with Reference');
+  GEnglish.Add('list-not-object', '%1: the property «%2» is a list, not an object: declare it with Children');
+  GEnglish.Add('link-read-only', '%1: the property «%2» is read-only: the DAO could not fill it');
+  GEnglish.Add('reference-cascade', '%1.%2: for a linked object (Reference) the cascade is only «save»: removing a row does not remove the one it points to');
+  GEnglish.Add('orphans-need-list', '%1.%2: «orphans» is for a list (Children) declared with cascade');
+  GEnglish.Add('link-not-integer', '%1.%2: the link «%3» is not an integer property with a column of the class');
+  GEnglish.Add('key-nullable', '%1: the key «%2» cannot be NULL');
+  GEnglish.Add('key-not-integer', '%1: the key «%2» must be an integer');
+  GEnglish.Add('dao-no-table', '%1: the class %2 does not declare a table (its Mapping method)');
+  GEnglish.Add('no-entity', '%1.%2: the object is missing');
+  GEnglish.Add('other-class', '%1.%2: this DAO stores %3, not %4');
+  GEnglish.Add('no-column-for', '%1: %2: the class %3 has no column for the property «%4»');
+  GEnglish.Add('criterion-type', '%1: the criterion on the property «%2» of %3 has a value of another type');
+  GEnglish.Add('text-only-compare', '%1: «contains» and «starts with» are only for texts, not for the property «%2» of %3');
+  GEnglish.Add('negative-range', '%1.FindSome: the rows to skip and to take cannot be negative');
+  GEnglish.Add('no-list-declared', '%1.%2: the class %3 does not declare a list «%4» (Children in its Mapping method)');
+  GEnglish.Add('no-reference-declared', '%1.%2: the class %3 does not declare a linked object «%4» (Reference in its Mapping method)');
+  GEnglish.Add('list-not-empty', '%1.LoadChildren: the list «%2» of %3 already has items: load it into an object just read');
+  GEnglish.Add('key-changed', '%1: the key of an object the session manages cannot change (it was %2)');
+  GEnglish.Add('row-gone', '%1: the row with %2 = %3 is no longer there: what changed in the object cannot be written');
+  GEnglish.Add('list-item-clash', '%1.%2: the list holds a %3 object with the key %4, but the session already manages another one for that row');
+  GEnglish.Add('not-managed', '%1.%2: the object is not managed by the session (the one that comes from Find, Require, Query is)');
+  GEnglish.Add('no-row', '%1: no row with %2 = %3');
+  GEnglish.Add('already-managed', '%1.Persist: the object is already managed by the session: Flush writes what changes');
+  GEnglish.Add('persist-clash', '%1.Persist: the session already manages another object for the row %2');
+  GEnglish.Add('bad-cascade', 'cascade «%1»: it is «save» or «all»');
+  GEnglish.Add('cascade-undeclared', 'cascade: «%1» is not declared with Reference or Children');
+  GEnglish.Add('orphans-undeclared', 'orphans: «%1» is not declared with Children');
+  GEnglish.Add('no-connection', 'there is no database connection named «%1»');
+  GEnglish.Add('no-statement', 'no statement has been prepared');
+  GEnglish.Add('to-remove', 'to remove');
+  GEnglish.Add('word-criterion', 'criterion');
+  GEnglish.Add('word-order', 'order');
+
+end.

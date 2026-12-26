@@ -1,0 +1,432 @@
+(* How a class is stored in a table, declared once: in the class itself (its Mapping method) or by
+   the host at startup (OrmDeclareMapping), which can change without recompiling the class.
+
+   A TOrmMapping tells the table, the database, the property that is the key, and for the
+   properties that do not follow the rule the name of the column. The rule: every writable
+   property, published or of the public section, is a column, with its name in lowercase and an
+   underscore before every capital letter inside the word (PriceCents, price_cents). With
+   OnlyListed the other rule applies, that of Hibernate's hbm files: only the key and the
+   properties the mapping lists are columns. It is read by pasbernate.core.pas.
+
+   The mappings declared by the host are kept in a registry by class name, written at startup
+   and then only read. No dependencies.
+
+   Associations (Reference, Children) only tell how two classes are linked: loading them is up to
+   the DAO, when it is asked to. *)
+unit pasbernate.mapping;
+
+interface
+
+uses
+  SysUtils, StrUtils, Generics.Collections, pasbernate.faults;
+
+type
+  { A declared association: a property that is another object (Reference) or a list of
+    objects (Children), and the property that is the link. }
+  TOrmAssociation = class
+  public
+    PropertyName, By, OrderBy: string;
+    IsList: Boolean;
+    { '' | 'save' | 'all' }
+    Cascade: string;
+    Orphans: Boolean;
+  end;
+
+  TOrmMapping = class
+  private
+    FAssociations: TList<TOrmAssociation>;
+    procedure Associate(const PropertyName, By, OrderBy: string; IsList: Boolean);
+    FTable, FDatabase, FKey: string;
+    FOnlyListed: Boolean;
+    FProperties, FColumns, FSkipped, FEmptyIsNull: TList<String>;
+    function IndexOfProperty(const Name: string): Int;
+  public
+    constructor Create;
+    { The table: without it, the class is not an entity. }
+    procedure Table(const Name: string);
+    { The name of the database among those of the host. }
+    procedure Database(const Name: string);
+    { The property that is the key: an integer. Without it, "Id". }
+    procedure Key(const PropertyName: string);
+    { A property and its column; without ColumnName the column has the name given by the rule
+      (useful to list the property when OnlyListed applies). }
+    procedure Column(const PropertyName: string; const ColumnName: string = '');
+    { From here on only the key and the listed properties (Column, EmptyIsNull) are columns: a
+      property added to the class tomorrow does not become a column by itself. }
+    procedure OnlyListed;
+    function IsOnlyListed: Boolean;
+    { True if the property is named by Column or by EmptyIsNull. }
+    function IsListed(const PropertyName: string): Boolean;
+    { A property that is not stored in the table. }
+    procedure Skip(const PropertyName: string);
+    { A property whose zero, or empty text, or false, is written as NULL in the table: in Pascal
+      a property cannot be "null", and a NULL column is read as zero or empty; without this
+      declaration reading a row and writing it back would change that NULL into 0 or ''. (Dates
+      do not need it: a date never assigned is always sent as NULL.) }
+    procedure EmptyIsNull(const PropertyName: string);
+    { Many to one: the property PropertyName is an object of another class with a table, the one
+      whose key is in the property By of this class (Category, for CategoryId). }
+    procedure Reference(const PropertyName, By: string);
+    { One to many: the property PropertyName is a list of objects of another class with a
+      table, those that have the key of this one in their property By (Lines, for OrderId);
+      OrderBy is the property of that class that orders them, if their key is not enough. }
+    procedure Children(const PropertyName, By: string; const OrderBy: string = '');
+    { What the session writes for the object it also writes for the linked objects of PropertyName,
+      declared earlier with Reference or Children. Mode: 'save' (new linked objects are inserted,
+      changed ones are written, the link receives the key) or 'all' (in addition, deleting the
+      object deletes the rows of the list; only for Children). It is Hibernate's cascade. }
+    procedure Cascade(const PropertyName, Mode: string);
+    { An item removed from the list PropertyName (Children with Cascade) is a row to delete:
+      Hibernate's delete-orphan. }
+    procedure DeleteOrphans(const PropertyName: string);
+    function Associations: TList<TOrmAssociation>;
+    { What Other declares replaces what is declared here: table, database and key
+      if it gives them, and property by property; the rest stays. }
+    procedure ReplaceWith(Other: TOrmMapping);
+    function TableName: string;
+    function DatabaseName: string;
+    function KeyName: string;
+    { '' if the property follows the rule. Case-insensitive. }
+    function ColumnOf(const PropertyName: string): string;
+    function IsSkipped(const PropertyName: string): Boolean;
+    function IsEmptyNull(const PropertyName: string): Boolean;
+    { The properties named by Column, Skip and EmptyIsNull, for whoever checks that they exist. }
+    function Named: TList<String>;
+  end;
+
+{ The mapping declared by the host for a class ('TCategory'), case-insensitive.
+  OrmDeclareMapping creates it (or starts it over); OrmDeclaredMapping gives nil if there is none.
+  Declare it at startup, before the mappings are used. }
+function OrmDeclareMapping(const ClassName: string): TOrmMapping;
+function OrmDeclaredMapping(const ClassName: string): TOrmMapping;
+procedure OrmResetMappings;
+
+{ PriceCents becomes price_cents, Id id, VATCode vat_code. }
+function OrmColumnName(const PropertyName: string): string;
+{ True if Name can go as it is into the text of an SQL statement: a letter or an underscore,
+  then letters, digits and underscores; at most 63. Table and column names are not values and
+  cannot be parameters: that is why only these are accepted. }
+function OrmIsSqlName(const Name: string): Boolean;
+
+implementation
+
+var
+  GDeclared: TOrderedDictionary<string, TOrmMapping>;
+
+function OrmDeclareMapping(const ClassName: string): TOrmMapping;
+begin
+  if GDeclared = nil then
+    GDeclared := TOrderedDictionary<string, TOrmMapping>.Create();
+  Result := TOrmMapping.Create();
+  GDeclared[LowerCase(ClassName)] := Result;
+end;
+
+function OrmDeclaredMapping(const ClassName: string): TOrmMapping;
+begin
+  Result := nil;
+  if GDeclared = nil then
+    Exit;
+  if not GDeclared.TryGetValue(LowerCase(ClassName), Result) then
+    Result := nil;
+end;
+
+procedure OrmResetMappings;
+begin
+  GDeclared := nil;
+end;
+
+function OrmColumnName(const PropertyName: string): string;
+var
+  Position, Code, Before, After: Int;
+  Builder: TStringBuilder;
+  IsUpper: Boolean;
+begin
+  Builder := TStringBuilder.Create();
+  for Position := 0 to Length(PropertyName) - 1 do
+  begin
+    Code := PropertyName[Position];
+    IsUpper := (Code >= 65) and (Code <= 90);
+    if IsUpper and (Position > 0) then
+    begin
+      Before := PropertyName[Position - 1];
+      After := 0;
+      if Position + 1 < Length(PropertyName) then
+        After := PropertyName[Position + 1];
+      { a capital after a lowercase letter or a digit (priceCents), or the last one of an
+        acronym followed by a lowercase letter (VATCode: vat_code) }
+      if ((Before >= 97) and (Before <= 122)) or ((Before >= 48) and (Before <= 57))
+        or ((Before >= 65) and (Before <= 90) and (After >= 97) and (After <= 122)) then
+        Builder.Append('_');
+    end;
+    if IsUpper then
+      Builder.AppendByte(Byte(Code + 32))
+    else
+      Builder.AppendByte(Byte(Code));
+  end;
+  Result := Builder.ToString();
+end;
+
+function OrmIsSqlName(const Name: string): Boolean;
+var
+  Position, Code: Int;
+begin
+  Result := (Name <> '') and (Length(Name) <= 63);
+  for Position := 0 to Length(Name) - 1 do
+  begin
+    Code := Name[Position];
+    if not (((Code >= 97) and (Code <= 122)) or ((Code >= 65) and (Code <= 90)) or (Code = 95)
+      or ((Code >= 48) and (Code <= 57) and (Position > 0))) then
+      Result := False;
+  end;
+end;
+
+constructor TOrmMapping.Create;
+begin
+  FTable := '';
+  FOnlyListed := False;
+  FDatabase := '';
+  FKey := '';
+  FProperties := TList<String>.Create();
+  FColumns := TList<String>.Create();
+  FSkipped := TList<String>.Create();
+  FEmptyIsNull := TList<String>.Create();
+  FAssociations := TList<TOrmAssociation>.Create();
+end;
+
+procedure TOrmMapping.Associate(const PropertyName, By, OrderBy: string; IsList: Boolean);
+var
+  Index: Int;
+  Found: TOrmAssociation;
+begin
+  { the last thing said about a property is the one that counts }
+  for Index := FAssociations.Count - 1 downto 0 do
+    if LowerCase(FAssociations[Index].PropertyName) = LowerCase(PropertyName) then
+      FAssociations.Delete(Index);
+  Found := TOrmAssociation.Create();
+  Found.PropertyName := PropertyName;
+  Found.By := By;
+  Found.OrderBy := OrderBy;
+  Found.IsList := IsList;
+  Found.Cascade := '';
+  Found.Orphans := False;
+  FAssociations.Add(Found);
+end;
+
+procedure TOrmMapping.Cascade(const PropertyName, Mode: string);
+var
+  Index: Int;
+begin
+  if (Mode <> 'save') and (Mode <> 'all') then
+    raise OrmFault('bad-cascade', [Mode]);
+  for Index := 0 to FAssociations.Count - 1 do
+    if LowerCase(FAssociations[Index].PropertyName) = LowerCase(PropertyName) then
+    begin
+      FAssociations[Index].Cascade := Mode;
+      Exit;
+    end;
+  raise OrmFault('cascade-undeclared', [PropertyName]);
+end;
+
+procedure TOrmMapping.DeleteOrphans(const PropertyName: string);
+var
+  Index: Int;
+begin
+  for Index := 0 to FAssociations.Count - 1 do
+    if LowerCase(FAssociations[Index].PropertyName) = LowerCase(PropertyName) then
+    begin
+      FAssociations[Index].Orphans := True;
+      Exit;
+    end;
+  raise OrmFault('orphans-undeclared', [PropertyName]);
+end;
+
+procedure TOrmMapping.Reference(const PropertyName, By: string);
+begin
+  Associate(PropertyName, By, '', False);
+end;
+
+procedure TOrmMapping.Children(const PropertyName, By: string; const OrderBy: string = '');
+begin
+  Associate(PropertyName, By, OrderBy, True);
+end;
+
+function TOrmMapping.Associations: TList<TOrmAssociation>;
+begin
+  Result := FAssociations;
+end;
+
+function TOrmMapping.IndexOfProperty(const Name: string): Int;
+var
+  Index: Int;
+begin
+  Result := -1;
+  for Index := 0 to FProperties.Count - 1 do
+    if LowerCase(FProperties[Index]) = LowerCase(Name) then
+      Result := Index;
+end;
+
+procedure TOrmMapping.Table(const Name: string);
+begin
+  FTable := Name;
+end;
+
+procedure TOrmMapping.Database(const Name: string);
+begin
+  FDatabase := Name;
+end;
+
+procedure TOrmMapping.Key(const PropertyName: string);
+begin
+  FKey := PropertyName;
+end;
+
+procedure TOrmMapping.Column(const PropertyName: string; const ColumnName: string);
+var
+  Index: Int;
+begin
+  Index := IndexOfProperty(PropertyName);
+  if Index < 0 then
+  begin
+    FProperties.Add(PropertyName);
+    FColumns.Add(ColumnName);
+  end
+  else if ColumnName <> '' then
+    FColumns[Index] := ColumnName;
+  { the last thing said about a property is the one that counts }
+  for Index := FSkipped.Count - 1 downto 0 do
+    if LowerCase(FSkipped[Index]) = LowerCase(PropertyName) then
+      FSkipped.Delete(Index);
+end;
+
+procedure TOrmMapping.Skip(const PropertyName: string);
+var
+  Index: Int;
+begin
+  Index := IndexOfProperty(PropertyName);
+  if Index >= 0 then
+  begin
+    FProperties.Delete(Index);
+    FColumns.Delete(Index);
+  end;
+  if not IsSkipped(PropertyName) then
+    FSkipped.Add(PropertyName);
+end;
+
+procedure TOrmMapping.EmptyIsNull(const PropertyName: string);
+begin
+  if not IsEmptyNull(PropertyName) then
+    FEmptyIsNull.Add(PropertyName);
+end;
+
+function TOrmMapping.IsEmptyNull(const PropertyName: string): Boolean;
+var
+  Index: Int;
+begin
+  Result := False;
+  for Index := 0 to FEmptyIsNull.Count - 1 do
+    if LowerCase(FEmptyIsNull[Index]) = LowerCase(PropertyName) then
+      Result := True;
+end;
+
+procedure TOrmMapping.ReplaceWith(Other: TOrmMapping);
+var
+  Index: Int;
+begin
+  if Other = nil then
+    Exit;
+  if Other.FTable <> '' then
+    FTable := Other.FTable;
+  if Other.FDatabase <> '' then
+    FDatabase := Other.FDatabase;
+  if Other.FKey <> '' then
+    FKey := Other.FKey;
+  if Other.FOnlyListed then
+    FOnlyListed := True;
+  for Index := 0 to Other.FProperties.Count - 1 do
+    Column(Other.FProperties[Index], Other.FColumns[Index]);
+  for Index := 0 to Other.FSkipped.Count - 1 do
+    Skip(Other.FSkipped[Index]);
+  for Index := 0 to Other.FEmptyIsNull.Count - 1 do
+    EmptyIsNull(Other.FEmptyIsNull[Index]);
+  for Index := 0 to Other.FAssociations.Count - 1 do
+  begin
+    Associate(Other.FAssociations[Index].PropertyName, Other.FAssociations[Index].By, Other.FAssociations[Index].OrderBy,
+      Other.FAssociations[Index].IsList);
+    FAssociations[FAssociations.Count - 1].Cascade := Other.FAssociations[Index].Cascade;
+    FAssociations[FAssociations.Count - 1].Orphans := Other.FAssociations[Index].Orphans;
+  end;
+end;
+
+function TOrmMapping.TableName: string;
+begin
+  Result := FTable;
+end;
+
+function TOrmMapping.DatabaseName: string;
+begin
+  Result := FDatabase;
+end;
+
+function TOrmMapping.KeyName: string;
+begin
+  if FKey = '' then
+    Result := 'Id'
+  else
+    Result := FKey;
+end;
+
+function TOrmMapping.ColumnOf(const PropertyName: string): string;
+var
+  Index: Int;
+begin
+  Index := IndexOfProperty(PropertyName);
+  if Index < 0 then
+    Result := ''
+  else
+    Result := FColumns[Index];
+end;
+
+function TOrmMapping.IsSkipped(const PropertyName: string): Boolean;
+var
+  Index: Int;
+begin
+  Result := False;
+  for Index := 0 to FSkipped.Count - 1 do
+    if LowerCase(FSkipped[Index]) = LowerCase(PropertyName) then
+      Result := True;
+end;
+
+procedure TOrmMapping.OnlyListed;
+begin
+  FOnlyListed := True;
+end;
+
+function TOrmMapping.IsOnlyListed: Boolean;
+begin
+  Result := FOnlyListed;
+end;
+
+function TOrmMapping.IsListed(const PropertyName: string): Boolean;
+var
+  Index: Int;
+begin
+  Result := IndexOfProperty(PropertyName) >= 0;
+  for Index := 0 to FEmptyIsNull.Count - 1 do
+    if LowerCase(FEmptyIsNull[Index]) = LowerCase(PropertyName) then
+      Result := True;
+end;
+
+function TOrmMapping.Named: TList<String>;
+var
+  Index: Int;
+begin
+  Result := TList<String>.Create();
+  for Index := 0 to FProperties.Count - 1 do
+    Result.Add(FProperties[Index]);
+  for Index := 0 to FSkipped.Count - 1 do
+    Result.Add(FSkipped[Index]);
+  for Index := 0 to FEmptyIsNull.Count - 1 do
+    Result.Add(FEmptyIsNull[Index]);
+end;
+
+end.

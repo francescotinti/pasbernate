@@ -1,0 +1,232 @@
+{ What the core of the ORM (pasbernate.core) asks of its host, and nothing else: it is the
+  boundary of the library. Three things.
+
+  - The values (TOrmValue) and the types of the properties (TOrmKind).
+  - The descriptor of a class (TOrmClass): which properties it has, how they are read and
+    written, how an object is created, which objects and lists it contains. Blaise has no
+    reflection: it is implemented by whoever can describe the classes (the host, by hand or
+    with generated code).
+  - The door to the database (TOrmDatabase): one statement at a time, parameters by name,
+    reading of the current row (typically the database session of one unit of work).
+
+  No dependencies on the host. }
+unit pasbernate.meta;
+
+interface
+
+uses
+  SysUtils, Generics.Collections, DateUtils, pasbernate.mapping;
+
+type
+  TOrmKind = (okText, okInteger, okBoolean, okFloat, okDate, okTime, okDateTime, okInstant, okOther);
+
+  { The value of a property: the field of its Kind applies (a Boolean is in IntValue, 0 or 1). }
+  TOrmValue = record
+    Kind: TOrmKind;
+    IntValue: Int64;
+    FloatValue: Float64;
+    Text: string;
+    Date: TDate;
+    Time: TTime;
+    DateTime: TDateTime;
+    Instant: TInstant;
+  end;
+
+  TOrmClass = class;
+
+  { A property of a simple type. }
+  TOrmProperty = class
+  public
+    Name, LowerName: string;
+    Kind: TOrmKind;
+    Writable: Boolean;
+    { stored but not shown by the host (e.g. a property of the public section) }
+    Hidden: Boolean;
+    Owner: TOrmClass;
+  end;
+
+  { A property that is another object, or a list of objects. }
+  TOrmNested = class
+  public
+    Name, LowerName, TypeName: string;
+    IsList, Writable, Hidden: Boolean;
+  end;
+
+  { The descriptor of a class. The names passed to Child, SetChild, ItemCount, Item, AddItem are
+    in lowercase. }
+  TOrmClass = class
+  public
+    Properties: TList<TOrmProperty>;
+    Nested: TList<TOrmNested>;
+    function TypeName: string; virtual; abstract;
+    function NewObject: TObject; virtual; abstract;
+    { What the class itself declares about how it is stored in a table (its Mapping method). }
+    procedure Declare(Entity: TObject; Into: TOrmMapping); virtual; abstract;
+    function Load(Entity: TObject; Found: TOrmProperty): TOrmValue; virtual; abstract;
+    procedure Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue); virtual; abstract;
+    function Child(Entity: TObject; const Name: string): TObject; virtual; abstract;
+    procedure SetChild(Entity: TObject; const Name: string; Value: TObject); virtual; abstract;
+    function ItemCount(Entity: TObject; const Name: string): Int; virtual; abstract;
+    function Item(Entity: TObject; const Name: string; Index: Int): TObject; virtual; abstract;
+    procedure AddItem(Entity: TObject; const Name: string; Value: TObject); virtual; abstract;
+    { nil if there is none; case-insensitive }
+    function PropertyNamed(const Name: string): TOrmProperty;
+  end;
+
+  { Whoever knows the classes: by name (case-insensitive). }
+  TOrmRegistry = class
+  public
+    function Find(const TypeName: string): TOrmClass; virtual; abstract;
+  end;
+
+  TOrmDialect = (odSqlite, odPostgres, odMysql);
+
+  { The door to the database: one main statement at a time (Prepare replaces it), parameters
+    by name, the current row. Database is the name of one of the host's databases. }
+  TOrmDatabase = class
+  public
+    procedure Prepare(const Database, Sql: string); virtual; abstract;
+    procedure ParamInteger(const Name: string; Value: Int64); virtual; abstract;
+    procedure ParamFloat(const Name: string; Value: Float64); virtual; abstract;
+    procedure ParamBoolean(const Name: string; Value: Boolean); virtual; abstract;
+    procedure ParamText(const Name, Value: string); virtual; abstract;
+    procedure ParamNull(const Name: string); virtual; abstract;
+    procedure ParamDate(const Name: string; const Value: TDate); virtual; abstract;
+    procedure ParamTime(const Name: string; const Value: TTime); virtual; abstract;
+    procedure ParamDateTime(const Name: string; const Value: TDateTime); virtual; abstract;
+    procedure ParamInstant(const Name: string; const Value: TInstant); virtual; abstract;
+    { Executes a statement that reads no rows: how many it touched. }
+    function Execute: Int; virtual; abstract;
+    { True if there is no current row (the first call executes the statement). }
+    function EOF: Boolean; virtual; abstract;
+    procedure Next; virtual; abstract;
+    function FieldInt(const Column: string): Int64; virtual; abstract;
+    { The column of the current row as a value of that type. False if it is NULL. }
+    function Read(const Column: string; Kind: TOrmKind; out Value: TOrmValue): Boolean; virtual; abstract;
+    function LastId(const Database: string): Int64; virtual; abstract;
+    function InTransaction(const Database: string): Boolean; virtual; abstract;
+    function Dialect(const Database: string): TOrmDialect; virtual; abstract;
+    { If E comes from the database it raises another one, in the form the host gives to data
+      errors; otherwise it does nothing, and the caller re-raises. }
+    procedure Translate(E: Exception); virtual; abstract;
+    { Raises the "row not found" error, in the form the host uses. }
+    procedure NotFound(const Text: string); virtual; abstract;
+    { What the core keeps for the lifetime of this database session (the entity session):
+      nil until it attaches it. }
+    function Attached: TObject; virtual; abstract;
+    procedure Attach(Value: TObject); virtual; abstract;
+  end;
+
+function OrmInteger(Number: Int64): TOrmValue;
+function OrmFloat(Number: Float64): TOrmValue;
+function OrmBoolean(Flag: Boolean): TOrmValue;
+function OrmText(const Text: string): TOrmValue;
+function OrmDate(const Value: TDate): TOrmValue;
+function OrmTime(const Value: TTime): TOrmValue;
+function OrmDateTime(const Value: TDateTime): TOrmValue;
+function OrmInstant(const Value: TInstant): TOrmValue;
+
+{ Whoever knows the classes: the host says it once. }
+procedure OrmUseRegistry(Registry: TOrmRegistry);
+{ nil if nobody describes it. }
+function OrmClassNamed(const TypeName: string): TOrmClass;
+function OrmLoad(Entity: TObject; Found: TOrmProperty): TOrmValue;
+procedure OrmStore(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue);
+
+implementation
+
+var
+  GRegistry: TOrmRegistry;
+
+function TOrmClass.PropertyNamed(const Name: string): TOrmProperty;
+var
+  Index: Int;
+  Lower: string;
+begin
+  Result := nil;
+  Lower := LowerCase(Name);
+  for Index := 0 to Properties.Count - 1 do
+    if Properties[Index].LowerName = Lower then
+      Exit(Properties[Index]);
+end;
+
+function Plain(Kind: TOrmKind): TOrmValue;
+begin
+  Result.Kind := Kind;
+  Result.IntValue := 0;
+  Result.FloatValue := 0.0;
+  Result.Text := '';
+end;
+
+function OrmInteger(Number: Int64): TOrmValue;
+begin
+  Result := Plain(okInteger);
+  Result.IntValue := Number;
+end;
+
+function OrmFloat(Number: Float64): TOrmValue;
+begin
+  Result := Plain(okFloat);
+  Result.FloatValue := Number;
+end;
+
+function OrmBoolean(Flag: Boolean): TOrmValue;
+begin
+  Result := Plain(okBoolean);
+  if Flag then
+    Result.IntValue := 1;
+end;
+
+function OrmText(const Text: string): TOrmValue;
+begin
+  Result := Plain(okText);
+  Result.Text := Text;
+end;
+
+function OrmDate(const Value: TDate): TOrmValue;
+begin
+  Result := Plain(okDate);
+  Result.Date := Value;
+end;
+
+function OrmTime(const Value: TTime): TOrmValue;
+begin
+  Result := Plain(okTime);
+  Result.Time := Value;
+end;
+
+function OrmDateTime(const Value: TDateTime): TOrmValue;
+begin
+  Result := Plain(okDateTime);
+  Result.DateTime := Value;
+end;
+
+function OrmInstant(const Value: TInstant): TOrmValue;
+begin
+  Result := Plain(okInstant);
+  Result.Instant := Value;
+end;
+
+procedure OrmUseRegistry(Registry: TOrmRegistry);
+begin
+  GRegistry := Registry;
+end;
+
+function OrmClassNamed(const TypeName: string): TOrmClass;
+begin
+  Result := nil;
+  if GRegistry <> nil then
+    Result := GRegistry.Find(TypeName);
+end;
+
+function OrmLoad(Entity: TObject; Found: TOrmProperty): TOrmValue;
+begin
+  Result := Found.Owner.Load(Entity, Found);
+end;
+
+procedure OrmStore(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue);
+begin
+  Found.Owner.Store(Entity, Found, Value);
+end;
+
+end.

@@ -1,0 +1,917 @@
+{ The library on a real SQLite database in a temporary folder, with two classes described by hand
+  (authors and their books). With PASBERNATE_TEST_PG, PASBERNATE_TEST_MYSQL (MariaDB) and
+  PASBERNATE_TEST_MYSQL8 (MySQL), addresses like postgres://user:password@host:port/database, the
+  same scenarios against real servers: the database is dirtied with the tables pb_authors and
+  pb_books. Without the variables those tests check nothing. }
+unit pasbernate.tests;
+
+interface
+
+uses
+  blaise.testing, SysUtils, StrUtils, Generics.Collections, DateUtils, IO.Files, basedb.target, basedb.connection,
+  pasbernate.faults, pasbernate.mapping, pasbernate.meta, pasbernate.core, pasbernate.basedb;
+
+type
+  TBook = class;
+
+  TAuthor = class
+  public
+    Id: Int64;
+    Name, Note: string;
+    Born: TDate;
+    Active: Boolean;
+    Rating: Float64;
+    Books: TList<TBook>;
+    constructor Create;
+  end;
+
+  TBook = class
+  public
+    Id, AuthorId, Pages: Int64;
+    Title: string;
+    Author: TAuthor;
+  end;
+
+  { What the generator will write: here by hand. }
+  TAuthorClass = class(TOrmClass)
+  public
+    constructor Create;
+    function TypeName: string; override;
+    function NewObject: TObject; override;
+    procedure Declare(Entity: TObject; Into: TOrmMapping); override;
+    function Load(Entity: TObject; Found: TOrmProperty): TOrmValue; override;
+    procedure Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue); override;
+    function Child(Entity: TObject; const Name: string): TObject; override;
+    procedure SetChild(Entity: TObject; const Name: string; Value: TObject); override;
+    function ItemCount(Entity: TObject; const Name: string): Int; override;
+    function Item(Entity: TObject; const Name: string; Index: Int): TObject; override;
+    procedure AddItem(Entity: TObject; const Name: string; Value: TObject); override;
+  end;
+
+  TBookClass = class(TOrmClass)
+  public
+    constructor Create;
+    function TypeName: string; override;
+    function NewObject: TObject; override;
+    procedure Declare(Entity: TObject; Into: TOrmMapping); override;
+    function Load(Entity: TObject; Found: TOrmProperty): TOrmValue; override;
+    procedure Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue); override;
+    function Child(Entity: TObject; const Name: string): TObject; override;
+    procedure SetChild(Entity: TObject; const Name: string; Value: TObject); override;
+    function ItemCount(Entity: TObject; const Name: string): Int; override;
+    function Item(Entity: TObject; const Name: string; Index: Int): TObject; override;
+    procedure AddItem(Entity: TObject; const Name: string; Value: TObject); override;
+  end;
+
+  TTestRegistry = class(TOrmRegistry)
+  public
+    Authors: TAuthorClass;
+    Books: TBookClass;
+    function Find(const TypeName: string): TOrmClass; override;
+  end;
+
+  TAuthorDao = class(TOrmDao)
+  protected
+    function NewEntity: TObject; override;
+    procedure DefaultOrder(Into: TOrmExample); override;
+  end;
+
+  TBookDao = class(TOrmDao)
+  protected
+    function NewEntity: TObject; override;
+  end;
+
+  TItalianTexts = class(TOrmTexts)
+  public
+    function Compose(const Fault: string; Parts: TList<String>): string; override;
+  end;
+
+  TPasbernateTests = class(TTestCase)
+  private
+    FFolder: string;
+    FConnection: TDbConnection;
+    FDatabase: TOrmBasedb;
+    FAuthors: TAuthorDao;
+    FBooks: TBookDao;
+    FWorkAuthor: TAuthor;
+    procedure Open(const Address: string);
+    procedure NewUnitOfWork;
+    function Number(const Sql: string): Int64;
+    procedure Run(const Sql: string);
+    function Author(const Name: string; Year: Int; Rating: Float64): TAuthor;
+    function Book(const Title: string; AuthorId, Pages: Int64): TBook;
+    function Names(Found: TList<TObject>): string;
+    function FaultOf(const BadKey: string): string;
+    procedure SeedAuthors;
+    procedure Crud;
+    procedure ByExample;
+    procedure Links;
+    procedure Session;
+    procedure Cascade;
+    procedure OnServer(const Address: string);
+    procedure RenameWork;
+    procedure FailingWork;
+    procedure CascadeWork;
+    procedure OrphanWork;
+  protected
+    procedure SetUp; override;
+    procedure TearDown; override;
+  published
+    procedure PlanFromTheMapping;
+    procedure FaultsCarryCodeAndParts;
+    procedure CrudOnSqlite;
+    procedure ByExampleOnSqlite;
+    procedure LinksOnSqlite;
+    procedure SessionOnSqlite;
+    procedure CascadeOnSqlite;
+    procedure OnPostgres;
+    procedure OnMariaDb;
+    procedure OnMysql;
+  end;
+
+implementation
+
+var
+  GRegistry: TTestRegistry;
+  { how the list of books of an author is declared: the tests change it }
+  GCascade: string;
+  GOrphans: Boolean;
+  GKeyName: string;
+
+procedure AddProperty(Owner: TOrmClass; const Name: string; Kind: TOrmKind);
+var
+  Added: TOrmProperty;
+begin
+  Added := TOrmProperty.Create();
+  Added.Name := Name;
+  Added.LowerName := LowerCase(Name);
+  Added.Kind := Kind;
+  Added.Writable := True;
+  Added.Owner := Owner;
+  Owner.Properties.Add(Added);
+end;
+
+procedure AddNested(Owner: TOrmClass; const Name, TypeName: string; IsList: Boolean);
+var
+  Added: TOrmNested;
+begin
+  Added := TOrmNested.Create();
+  Added.Name := Name;
+  Added.LowerName := LowerCase(Name);
+  Added.TypeName := TypeName;
+  Added.IsList := IsList;
+  Added.Writable := True;
+  Owner.Nested.Add(Added);
+end;
+
+constructor TAuthor.Create;
+begin
+  Books := TList<TBook>.Create();
+end;
+
+{ ---------- TAuthorClass ---------- }
+
+constructor TAuthorClass.Create;
+begin
+  Properties := TList<TOrmProperty>.Create();
+  Nested := TList<TOrmNested>.Create();
+  AddProperty(Self, 'Id', okInteger);
+  AddProperty(Self, 'Name', okText);
+  AddProperty(Self, 'Note', okText);
+  AddProperty(Self, 'Born', okDate);
+  AddProperty(Self, 'Active', okBoolean);
+  AddProperty(Self, 'Rating', okFloat);
+  AddNested(Self, 'Books', 'TBook', True);
+end;
+
+function TAuthorClass.TypeName: string;
+begin
+  Result := 'TAuthor';
+end;
+
+function TAuthorClass.NewObject: TObject;
+begin
+  Result := TAuthor.Create();
+end;
+
+procedure TAuthorClass.Declare(Entity: TObject; Into: TOrmMapping);
+begin
+  Into.Table('pb_authors');
+  Into.Database('main');
+  if GKeyName <> '' then
+    Into.Key(GKeyName);
+  Into.EmptyIsNull('Note');
+  Into.Children('Books', 'AuthorId', 'Title');
+  if GCascade <> '' then
+    Into.Cascade('Books', GCascade);
+  if GOrphans then
+    Into.DeleteOrphans('Books');
+end;
+
+function TAuthorClass.Load(Entity: TObject; Found: TOrmProperty): TOrmValue;
+var
+  Given: TAuthor;
+begin
+  Given := TAuthor(Entity);
+  if Found.LowerName = 'id' then
+    Result := OrmInteger(Given.Id)
+  else if Found.LowerName = 'name' then
+    Result := OrmText(Given.Name)
+  else if Found.LowerName = 'note' then
+    Result := OrmText(Given.Note)
+  else if Found.LowerName = 'born' then
+    Result := OrmDate(Given.Born)
+  else if Found.LowerName = 'active' then
+    Result := OrmBoolean(Given.Active)
+  else
+    Result := OrmFloat(Given.Rating);
+end;
+
+procedure TAuthorClass.Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue);
+var
+  Given: TAuthor;
+begin
+  Given := TAuthor(Entity);
+  if Found.LowerName = 'id' then
+    Given.Id := Value.IntValue
+  else if Found.LowerName = 'name' then
+    Given.Name := Value.Text
+  else if Found.LowerName = 'note' then
+    Given.Note := Value.Text
+  else if Found.LowerName = 'born' then
+    Given.Born := Value.Date
+  else if Found.LowerName = 'active' then
+    Given.Active := Value.IntValue <> 0
+  else
+    Given.Rating := Value.FloatValue;
+end;
+
+function TAuthorClass.Child(Entity: TObject; const Name: string): TObject;
+begin
+  Result := nil;
+end;
+
+procedure TAuthorClass.SetChild(Entity: TObject; const Name: string; Value: TObject);
+begin
+end;
+
+function TAuthorClass.ItemCount(Entity: TObject; const Name: string): Int;
+begin
+  Result := TAuthor(Entity).Books.Count;
+end;
+
+function TAuthorClass.Item(Entity: TObject; const Name: string; Index: Int): TObject;
+begin
+  Result := TAuthor(Entity).Books[Index];
+end;
+
+procedure TAuthorClass.AddItem(Entity: TObject; const Name: string; Value: TObject);
+begin
+  TAuthor(Entity).Books.Add(TBook(Value));
+end;
+
+{ ---------- TBookClass ---------- }
+
+constructor TBookClass.Create;
+begin
+  Properties := TList<TOrmProperty>.Create();
+  Nested := TList<TOrmNested>.Create();
+  AddProperty(Self, 'Id', okInteger);
+  AddProperty(Self, 'Title', okText);
+  AddProperty(Self, 'AuthorId', okInteger);
+  AddProperty(Self, 'Pages', okInteger);
+  AddNested(Self, 'Author', 'TAuthor', False);
+end;
+
+function TBookClass.TypeName: string;
+begin
+  Result := 'TBook';
+end;
+
+function TBookClass.NewObject: TObject;
+begin
+  Result := TBook.Create();
+end;
+
+procedure TBookClass.Declare(Entity: TObject; Into: TOrmMapping);
+begin
+  Into.Table('pb_books');
+  Into.Database('main');
+  Into.Reference('Author', 'AuthorId');
+end;
+
+function TBookClass.Load(Entity: TObject; Found: TOrmProperty): TOrmValue;
+var
+  Given: TBook;
+begin
+  Given := TBook(Entity);
+  if Found.LowerName = 'id' then
+    Result := OrmInteger(Given.Id)
+  else if Found.LowerName = 'title' then
+    Result := OrmText(Given.Title)
+  else if Found.LowerName = 'authorid' then
+    Result := OrmInteger(Given.AuthorId)
+  else
+    Result := OrmInteger(Given.Pages);
+end;
+
+procedure TBookClass.Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue);
+var
+  Given: TBook;
+begin
+  Given := TBook(Entity);
+  if Found.LowerName = 'id' then
+    Given.Id := Value.IntValue
+  else if Found.LowerName = 'title' then
+    Given.Title := Value.Text
+  else if Found.LowerName = 'authorid' then
+    Given.AuthorId := Value.IntValue
+  else
+    Given.Pages := Value.IntValue;
+end;
+
+function TBookClass.Child(Entity: TObject; const Name: string): TObject;
+begin
+  Result := TBook(Entity).Author;
+end;
+
+procedure TBookClass.SetChild(Entity: TObject; const Name: string; Value: TObject);
+begin
+  TBook(Entity).Author := TAuthor(Value);
+end;
+
+function TBookClass.ItemCount(Entity: TObject; const Name: string): Int;
+begin
+  Result := 0;
+end;
+
+function TBookClass.Item(Entity: TObject; const Name: string; Index: Int): TObject;
+begin
+  Result := nil;
+end;
+
+procedure TBookClass.AddItem(Entity: TObject; const Name: string; Value: TObject);
+begin
+end;
+
+function TTestRegistry.Find(const TypeName: string): TOrmClass;
+begin
+  Result := nil;
+  if LowerCase(TypeName) = 'tauthor' then
+    Result := Authors
+  else if LowerCase(TypeName) = 'tbook' then
+    Result := Books;
+end;
+
+function TAuthorDao.NewEntity: TObject;
+begin
+  Result := TAuthor.Create();
+end;
+
+procedure TAuthorDao.DefaultOrder(Into: TOrmExample);
+begin
+  Into.OrderBy('Name');
+end;
+
+function TBookDao.NewEntity: TObject;
+begin
+  Result := TBook.Create();
+end;
+
+function TItalianTexts.Compose(const Fault: string; Parts: TList<String>): string;
+begin
+  Result := '';
+  if Fault = 'no-row' then
+    Result := OrmFill('%1: nessuna riga con %2 = %3', Parts);
+end;
+
+{ ---------- the tests ---------- }
+
+procedure TPasbernateTests.SetUp;
+begin
+  FFolder := ExcludeTrailingPathDelimiter(GetTempDir()) + '/pasbernate-' + IntToStr(GetProcessID());
+  ForceDirectories(FFolder);
+  GCascade := '';
+  GOrphans := False;
+  GKeyName := '';
+  FConnection := nil;
+  OrmUseTexts(nil);
+end;
+
+procedure TPasbernateTests.TearDown;
+begin
+  if FConnection <> nil then
+    FConnection.Close();
+  DeleteTree(FFolder);
+end;
+
+procedure TPasbernateTests.Run(const Sql: string);
+begin
+  FConnection.Exec(Sql);
+end;
+
+function TPasbernateTests.Number(const Sql: string): Int64;
+var
+  Statement: TDbStatement;
+begin
+  Result := -1;
+  Statement := FConnection.Prepare(Sql);
+  if Statement.Next() then
+    Result := Statement.AsInteger(0);
+  Statement.Close();
+end;
+
+{ The two tables, empty, on that database; a new unit of work. }
+procedure TPasbernateTests.Open(const Address: string);
+var
+  Target: TDbTarget;
+begin
+  if FConnection <> nil then
+    FConnection.Close();
+  Target := DbParseTarget('main', Address);
+  DbLoadDriver(Target.Kind);
+  FConnection := TDbConnection.Create('main', Target, 0, 2000);
+  Run('drop table if exists pb_books');
+  Run('drop table if exists pb_authors');
+  if Target.Kind = dkPostgres then
+  begin
+    Run('create table pb_authors (id serial primary key, name text not null unique, note text, born date, '
+      + 'active integer, rating double precision)');
+    Run('create table pb_books (id serial primary key, title text, author_id integer, pages integer)');
+  end
+  else if Target.Kind = dkMysql then
+  begin
+    Run('create table pb_authors (id integer auto_increment primary key, name varchar(190) not null unique, '
+      + 'note varchar(190), born date, active integer, rating double) default charset=utf8mb4');
+    Run('create table pb_books (id integer auto_increment primary key, title varchar(190), author_id integer, '
+      + 'pages integer) default charset=utf8mb4');
+  end
+  else
+  begin
+    Run('create table pb_authors (id integer primary key, name text not null unique, note text, born text, '
+      + 'active integer, rating real)');
+    Run('create table pb_books (id integer primary key, title text, author_id integer, pages integer)');
+  end;
+  NewUnitOfWork();
+end;
+
+{ What a program does at every request: a new database session, new DAOs, nothing remembered. }
+procedure TPasbernateTests.NewUnitOfWork;
+begin
+  FDatabase := TOrmBasedb.Create();
+  FDatabase.Add('main', FConnection);
+  FAuthors := TAuthorDao.Create(FDatabase);
+  FBooks := TBookDao.Create(FDatabase);
+end;
+
+function TPasbernateTests.Author(const Name: string; Year: Int; Rating: Float64): TAuthor;
+begin
+  Result := TAuthor.Create();
+  Result.Name := Name;
+  if Year > 0 then
+    Result.Born := MakeDate(Year, 3, 9);
+  Result.Rating := Rating;
+  Result.Active := True;
+end;
+
+function TPasbernateTests.Book(const Title: string; AuthorId, Pages: Int64): TBook;
+begin
+  Result := TBook.Create();
+  Result.Title := Title;
+  Result.AuthorId := AuthorId;
+  Result.Pages := Pages;
+end;
+
+function TPasbernateTests.Names(Found: TList<TObject>): string;
+var
+  Index: Int;
+begin
+  Result := '';
+  for Index := 0 to Found.Count - 1 do
+  begin
+    if Index > 0 then
+      Result := Result + ', ';
+    if Found[Index] is TAuthor then
+      Result := Result + TAuthor(Found[Index]).Name
+    else
+      Result := Result + TBook(Found[Index]).Title;
+  end;
+end;
+
+procedure TPasbernateTests.PlanFromTheMapping;
+var
+  Found: TOrmPlan;
+begin
+  Found := OrmPlanOf(TAuthor.Create());
+  AssertEquals('pb_authors', Found.Table);
+  AssertEquals('main', Found.Database);
+  AssertEquals('id, name, note, born, active, rating', Found.ColumnList());
+  AssertEquals('id', Found.Key.Column);
+  AssertTrue(Found.ColumnOf('note').EmptyIsNull);
+  AssertFalse(Found.ColumnOf('Name').EmptyIsNull);
+  AssertEquals(1, Found.Links.Count);
+  AssertTrue(Found.Links[0].IsList);
+  AssertEquals('AuthorId', Found.Links[0].By);
+  AssertEquals('Title', Found.Links[0].OrderBy);
+  OrmCheckLinks(Found);
+  Found := OrmPlanOf(TBook.Create());
+  AssertEquals('id, title, author_id, pages', Found.ColumnList());
+  AssertFalse(Found.LinkOf('author').IsList);
+  OrmCheckLinks(Found);
+  AssertEquals('price_cent', OrmColumnName('PriceCent'));
+  AssertEquals('vat_code', OrmColumnName('VATCode'));
+  AssertTrue(OrmIsSqlName('pb_authors'));
+  AssertFalse(OrmIsSqlName('authors; drop table users'));
+end;
+
+function TPasbernateTests.FaultOf(const BadKey: string): string;
+begin
+  Result := '';
+  GKeyName := BadKey;
+  try
+    OrmPlanOf(TAuthor.Create());
+  except
+    on E: EOrmMapping do
+      Result := E.Fault + '|' + E.Parts[0] + '|' + E.Parts[1] + '|' + E.Message;
+  end;
+  GKeyName := '';
+end;
+
+procedure TPasbernateTests.FaultsCarryCodeAndParts;
+var
+  Message: string;
+begin
+  AssertEquals('key-not-writable|TAuthor|Code|TAuthor: the key «Code» is not a writable property of the class', FaultOf('Code'));
+  AssertEquals('key-not-integer|TAuthor|Name|TAuthor: the key «Name» must be an integer', FaultOf('Name'));
+  { a missing row, in English and then in the host's language }
+  Open(FFolder + '/faults.sqlite');
+  Message := '';
+  try
+    FAuthors.Load(41, TAuthor.Create());
+  except
+    on E: EOrmNotFound do
+      Message := E.Message;
+  end;
+  AssertEquals('TAuthor: no row with id = 41', Message);
+  OrmUseTexts(TItalianTexts.Create());
+  try
+    FAuthors.Require(42);
+  except
+    on E: EOrmNotFound do
+      Message := E.Message;
+  end;
+  AssertEquals('TAuthor: nessuna riga con id = 42', Message);
+  { a fault the host does not translate stays in English }
+  AssertEquals('key-not-integer|TAuthor|Name|TAuthor: the key «Name» must be an integer', FaultOf('Name'));
+  OrmUseTexts(nil);
+  { a DAO given an object of another class }
+  Message := '';
+  try
+    FAuthors.Save(TBook.Create());
+  except
+    on E: EOrmMapping do
+      Message := E.Fault + ': ' + E.Message;
+  end;
+  AssertEquals('other-class: TAuthorDao.Save: this DAO stores TAuthor, not TBook', Message);
+end;
+
+procedure TPasbernateTests.SeedAuthors;
+begin
+  FAuthors.Save(Author('Calvino', 1923, 4.5));
+  FAuthors.Save(Author('Morante', 1912, 4.8));
+  FAuthors.Save(Author('Buzzati', 1906, 4.1));
+  FAuthors.Save(Author('Calandra', 0, 0.0));
+end;
+
+procedure TPasbernateTests.Crud;
+var
+  Written, Found: TAuthor;
+  Message: string;
+begin
+  Written := Author('Ginzburg', 1916, 4.25);
+  AssertEquals(1, Int(FAuthors.Save(Written)));
+  AssertEquals(1, Int(Written.Id));
+  Found := TAuthor.Create();
+  AssertTrue(FAuthors.Get(1, Found));
+  AssertEquals('Ginzburg', Found.Name);
+  AssertEquals(1916, Found.Born.Year);
+  AssertEquals(3, Found.Born.Month);
+  AssertTrue(Found.Active);
+  AssertTrue(Abs(Found.Rating - 4.25) < 0.0001);
+  AssertFalse(FAuthors.Get(2, Found));
+  AssertTrue(FAuthors.Exists(1));
+  AssertFalse(FAuthors.Exists(2));
+  { an empty text declared EmptyIsNull and a date never assigned are NULL in the table }
+  AssertEquals(1, Int(Number('select count(*) from pb_authors where note is null')));
+  FAuthors.Save(Author('Levi', 0, 3.0));
+  AssertEquals(1, Int(Number('select count(*) from pb_authors where born is null')));
+  { a NULL column leaves the property as a new object has it }
+  Found := TAuthor.Create();
+  AssertTrue(FAuthors.Get(2, Found));
+  AssertEquals(0, Found.Born.Year);
+  { update writes every column; a row that is not there says so }
+  Found.Note := 'Turin';
+  Found.Active := False;
+  AssertTrue(FAuthors.Update(Found));
+  AssertEquals(1, Int(Number('select count(*) from pb_authors where note = ''Turin'' and active = 0')));
+  Found.Id := 77;
+  AssertFalse(FAuthors.Update(Found));
+  AssertEquals(2, Int(FAuthors.Count()));
+  { a unique value twice }
+  Message := '';
+  try
+    FAuthors.Save(Author('Levi', 1919, 1.0));
+  except
+    on E: EOrmDuplicateKey do
+      Message := 'duplicate';
+  end;
+  AssertEquals('duplicate', Message);
+  Message := '';
+  try
+    FAuthors.Load(99, Found);
+  except
+    on E: EOrmNotFound do
+      Message := E.Message;
+  end;
+  AssertEquals('TAuthor: no row with id = 99', Message);
+  AssertTrue(FAuthors.Delete(2));
+  AssertFalse(FAuthors.Delete(2));
+  AssertEquals(1, Int(FAuthors.Count()));
+end;
+
+procedure TPasbernateTests.ByExample;
+var
+  Found: TList<TObject>;
+  Sample, First: TAuthor;
+begin
+  SeedAuthors();
+  Found := TList<TObject>.Create();
+  FAuthors.FindAll(Found);
+  AssertEquals(4, Found.Count);
+  { the sample: what has a value is a condition }
+  Sample := TAuthor.Create();
+  Sample.Name := 'cal';
+  Found := TList<TObject>.Create();
+  FAuthors.FindFiltered(TOrmExample.Create(Sample).StartsWith().IgnoreCase().Exclude('Active'), Found);
+  AssertEquals('Calandra, Calvino', Names(Found));
+  Found := TList<TObject>.Create();
+  FAuthors.FindFiltered(TOrmExample.Create(Sample).Contains().IgnoreCase().Exclude('Active').OrderByDescending('Id'), Found);
+  AssertEquals('Calandra, Calvino', Names(Found));
+  { criteria beyond the sample }
+  Found := TList<TObject>.Create();
+  FAuthors.FindFiltered(TOrmExample.Create(nil).WhereFloat('Rating', ocGreater, 4.2).OrderByDescending('Rating'), Found);
+  AssertEquals('Morante, Calvino', Names(Found));
+  Found := TList<TObject>.Create();
+  FAuthors.FindFiltered(TOrmExample.Create(nil).WhereNull('Born'), Found);
+  AssertEquals('Calandra', Names(Found));
+  Found := TList<TObject>.Create();
+  FAuthors.FindFiltered(TOrmExample.Create(nil).WhereDate('Born', ocLess, MakeDate(1913, 1, 1)).OrderBy('Born'), Found);
+  AssertEquals('Buzzati, Morante', Names(Found));
+  AssertEquals(2, Int(FAuthors.CountFiltered(TOrmExample.Create(nil).WhereInteger('Id', ocLessOrEqual, 2))));
+  { a page: the DAO's own order (by name) }
+  Found := TList<TObject>.Create();
+  FAuthors.FindSome(TOrmExample.Create(nil).WhereNotNull('Born'), 1, 2, Found);
+  AssertEquals('Calvino, Morante', Names(Found));
+  Found := TList<TObject>.Create();
+  FAuthors.FindSorted(nil, 'Rating', True, 0, 2, Found);
+  AssertEquals('Morante, Calvino', Names(Found));
+  First := TAuthor.Create();
+  AssertTrue(FAuthors.FindFirst(TOrmExample.Create(nil).WhereText('Name', ocEqual, 'Buzzati'), First));
+  AssertEquals(1906, First.Born.Year);
+  AssertFalse(FAuthors.FindFirst(TOrmExample.Create(nil).WhereText('Name', ocEqual, 'Nobody'), First));
+end;
+
+procedure TPasbernateTests.Links;
+var
+  Found: TList<TObject>;
+  Owner: TAuthor;
+  Written: TBook;
+begin
+  SeedAuthors();
+  FBooks.Save(Book('Marcovaldo', 1, 150));
+  FBooks.Save(Book('Il barone rampante', 1, 280));
+  FBooks.Save(Book('La Storia', 2, 660));
+  FBooks.Save(Book('Anonymous', 0, 10));
+  { many to one, one book and then a list with one read }
+  Written := TBook.Create();
+  FBooks.Load(3, Written);
+  AssertTrue(FBooks.LoadReference(Written, 'Author'));
+  AssertEquals('Morante', Written.Author.Name);
+  Found := TList<TObject>.Create();
+  FBooks.FindAll(Found);
+  FBooks.LoadReferences(Found, 'Author');
+  AssertEquals('Calvino', TBook(Found[0]).Author.Name);
+  AssertEquals('Calvino', TBook(Found[1]).Author.Name);
+  AssertTrue(TBook(Found[3]).Author = nil);
+  { one to many, in the declared order }
+  Owner := TAuthor.Create();
+  FAuthors.Load(1, Owner);
+  AssertEquals(2, FAuthors.LoadChildren(Owner, 'Books'));
+  AssertEquals('Il barone rampante', Owner.Books[0].Title);
+  AssertEquals('Marcovaldo', Owner.Books[1].Title);
+  Found := TList<TObject>.Create();
+  FAuthors.FindAll(Found);
+  FAuthors.LoadChildrenOf(Found, 'Books');
+  AssertEquals('Calvino, Morante, Buzzati, Calandra', Names(Found));
+  AssertEquals(2, TAuthor(Found[0]).Books.Count);
+  AssertEquals(1, TAuthor(Found[1]).Books.Count);
+  AssertEquals(0, TAuthor(Found[2]).Books.Count);
+end;
+
+procedure TPasbernateTests.RenameWork;
+begin
+  FWorkAuthor.Name := 'Italo Calvino';
+end;
+
+procedure TPasbernateTests.FailingWork;
+begin
+  FWorkAuthor.Name := 'Never written';
+  raise Exception.Create('stop');
+end;
+
+procedure TPasbernateTests.Session;
+var
+  First, Again: TAuthor;
+  Found: TList<TObject>;
+  Message: string;
+begin
+  SeedAuthors();
+  { the same row is the same object }
+  First := TAuthor(FAuthors.Find(1));
+  Again := TAuthor(FAuthors.Find(1));
+  AssertTrue(First = Again);
+  AssertTrue(FAuthors.Find(99) = nil);
+  AssertTrue(FAuthors.Contains(First));
+  AssertEquals(1, OrmSessionOf(FDatabase).Count());
+  { Flush writes only what changed: a column changed behind the session's back survives }
+  Run('update pb_authors set note = ''behind'' where id = 1');
+  First.Rating := 5.0;
+  AssertEquals('TAuthor 1 (Rating)', OrmSessionOf(FDatabase).Unwritten());
+  AssertEquals(1, FAuthors.Flush());
+  AssertEquals(0, FAuthors.Flush());
+  AssertEquals(1, Int(Number('select count(*) from pb_authors where id = 1 and note = ''behind'' and rating > 4.9')));
+  AssertEquals('', OrmSessionOf(FDatabase).Unwritten());
+  AssertTrue(FAuthors.Refresh(First));
+  AssertEquals('behind', First.Note);
+  { the end of a transaction writes; a failed one forgets }
+  FWorkAuthor := First;
+  FDatabase.Transact('main', @RenameWork);
+  AssertEquals(1, Int(Number('select count(*) from pb_authors where name = ''Italo Calvino''')));
+  Message := '';
+  try
+    FDatabase.Transact('main', @FailingWork);
+  except
+    on E: Exception do
+      Message := E.Message;
+  end;
+  AssertEquals('stop', Message);
+  AssertEquals(0, Int(Number('select count(*) from pb_authors where name = ''Never written''')));
+  AssertEquals(0, OrmSessionOf(FDatabase).Count());
+  { new, removed, and found by a query }
+  Again := Author('Sciascia', 1921, 4.4);
+  AssertTrue(FAuthors.Persist(Again) > 0);
+  AssertTrue(FAuthors.Contains(Again));
+  Found := TList<TObject>.Create();
+  FAuthors.Query(TOrmExample.Create(nil).WhereFloat('Rating', ocGreater, 4.3), Found);
+  AssertEquals('Italo Calvino, Morante, Sciascia', Names(Found));
+  AssertTrue(Found[2] = Again);
+  FAuthors.Remove(Again);
+  AssertFalse(FAuthors.Contains(Again));
+  AssertEquals('TAuthor ' + IntToStr(Again.Id) + ' (to remove)', OrmSessionOf(FDatabase).Unwritten());
+  AssertEquals(1, FAuthors.Flush());
+  AssertEquals(0, Int(Number('select count(*) from pb_authors where name = ''Sciascia''')));
+  { a managed row that someone else removed }
+  First := TAuthor(FAuthors.Require(2));
+  Run('delete from pb_authors where id = 2');
+  First.Note := 'gone';
+  Message := '';
+  try
+    FAuthors.Flush();
+  except
+    on E: EOrmNotFound do
+      Message := E.Message;
+  end;
+  AssertEquals('TAuthor: the row with id = 2 is no longer there: what changed in the object cannot be written', Message);
+  FAuthors.Clear();
+  AssertEquals(0, OrmSessionOf(FDatabase).Count());
+end;
+
+procedure TPasbernateTests.CascadeWork;
+var
+  Owner: TAuthor;
+begin
+  Owner := Author('Deledda', 1871, 4.0);
+  Owner.Books.Add(Book('Canne al vento', 0, 240));
+  Owner.Books.Add(Book('Elias Portolu', 0, 210));
+  FAuthors.Persist(Owner);
+  FWorkAuthor := Owner;
+end;
+
+procedure TPasbernateTests.OrphanWork;
+begin
+  FWorkAuthor.Books.Delete(0);
+  FWorkAuthor.Books[0].Pages := 999;
+  FWorkAuthor.Books.Add(Book('Cenere', 0, 180));
+end;
+
+procedure TPasbernateTests.Cascade;
+var
+  Owner: TAuthor;
+begin
+  GCascade := 'all';
+  GOrphans := True;
+  NewUnitOfWork();
+  { the owner is born, and its books with it, each with the owner's key }
+  FDatabase.Transact('main', @CascadeWork);
+  Owner := FWorkAuthor;
+  AssertTrue(Owner.Id > 0);
+  AssertEquals(2, Int(Number('select count(*) from pb_books where author_id = ' + IntToStr(Owner.Id))));
+  { in another unit of work: one book leaves the list, one changes, one is new }
+  NewUnitOfWork();
+  FWorkAuthor := TAuthor(FAuthors.Require(Owner.Id));
+  AssertEquals(2, FAuthors.LoadChildren(FWorkAuthor, 'Books'));
+  AssertEquals('Canne al vento', FWorkAuthor.Books[0].Title);
+  FDatabase.Transact('main', @OrphanWork);
+  AssertEquals(0, Int(Number('select count(*) from pb_books where title = ''Canne al vento''')));
+  AssertEquals(1, Int(Number('select count(*) from pb_books where title = ''Elias Portolu'' and pages = 999')));
+  AssertEquals(1, Int(Number('select count(*) from pb_books where title = ''Cenere'' and author_id = ' + IntToStr(Owner.Id))));
+  { cascade «all»: removing the owner removes its rows }
+  FAuthors.Remove(FWorkAuthor);
+  FAuthors.Flush();
+  AssertEquals(0, Int(Number('select count(*) from pb_books')));
+  AssertEquals(0, Int(Number('select count(*) from pb_authors')));
+  GCascade := '';
+  GOrphans := False;
+end;
+
+procedure TPasbernateTests.OnServer(const Address: string);
+begin
+  if Address = '' then
+    Exit;
+  Open(Address);
+  Crud();
+  Open(Address);
+  ByExample();
+  Open(Address);
+  Links();
+  Open(Address);
+  Session();
+  Open(Address);
+  Cascade();
+  Run('drop table pb_books');
+  Run('drop table pb_authors');
+end;
+
+procedure TPasbernateTests.CrudOnSqlite;
+begin
+  Open(FFolder + '/crud.sqlite');
+  Crud();
+end;
+
+procedure TPasbernateTests.ByExampleOnSqlite;
+begin
+  Open(FFolder + '/example.sqlite');
+  ByExample();
+end;
+
+procedure TPasbernateTests.LinksOnSqlite;
+begin
+  Open(FFolder + '/links.sqlite');
+  Links();
+end;
+
+procedure TPasbernateTests.SessionOnSqlite;
+begin
+  Open(FFolder + '/session.sqlite');
+  Session();
+end;
+
+procedure TPasbernateTests.CascadeOnSqlite;
+begin
+  Open(FFolder + '/cascade.sqlite');
+  Cascade();
+end;
+
+procedure TPasbernateTests.OnPostgres;
+begin
+  OnServer(DbEnvironment('PASBERNATE_TEST_PG'));
+end;
+
+procedure TPasbernateTests.OnMariaDb;
+begin
+  OnServer(DbEnvironment('PASBERNATE_TEST_MYSQL'));
+end;
+
+procedure TPasbernateTests.OnMysql;
+begin
+  OnServer(DbEnvironment('PASBERNATE_TEST_MYSQL8'));
+end;
+
+initialization
+  GRegistry := TTestRegistry.Create();
+  GRegistry.Authors := TAuthorClass.Create();
+  GRegistry.Books := TBookClass.Create();
+  OrmUseRegistry(GRegistry);
+  RegisterTest(TPasbernateTests);
+
+end.
