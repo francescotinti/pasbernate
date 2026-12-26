@@ -84,12 +84,10 @@ A unit of work (one web request, one job):
     Books.CountBy(nil, 'Author.Name', Counts);        { TList<TOrmCount>: Text(), Count, IsNull }
     Pages := Books.SumOf(nil, 'Pages');
 
-When to use `Fetch`: it is one statement instead of two, not a shortcut for speed. Measured with
-the database on the same machine (2026-12-26), a page of 20 rows costs 0.1–0.3 ms more with `Fetch`
-than a search followed by `LoadReferences` on SQLite and PostgreSQL, a little less on MariaDB and
-MySQL; on a whole table `LoadReferences` is quicker, because it reads each linked row once. `Fetch`
-pays when the join is already there (a criterion or an order through the link) or when each trip
-to the database is expensive.
+When to use `Fetch`: measured with the database on the same machine (2026-12-26, basedb `1d2eb2d`
+or later), on the first pages of a list it is 15 to 30% quicker than a search followed by
+`LoadReferences`; on far pages (a large offset) it is slower, because the join is done for the
+skipped rows too; on a whole table the two are about the same.
 
 With `TOrmBasedb`, call `Close` at the end of each unit of work: it closes the statement it
 prepared last. A program that creates one for every request and never closes it runs out of
