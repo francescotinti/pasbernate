@@ -37,7 +37,9 @@ type
     FAssociations: TList<TOrmAssociation>;
     procedure Associate(const PropertyName, By, OrderBy: string; IsList: Boolean);
     FTable, FDatabase, FKey, FVersion: string;
-    FOnlyListed: Boolean;
+    FOnlyListed, FReadOnly: Boolean;
+    FBooleans, FTrueTexts, FFalseTexts: TList<String>;
+    function IndexOfBoolean(const Name: string): Int;
     FProperties, FColumns, FSkipped, FEmptyIsNull: TList<String>;
     function IndexOfProperty(const Name: string): Int;
   public
@@ -59,6 +61,17 @@ type
     { '' if no version is declared. }
     function VersionName: string;
     procedure Column(const PropertyName: string; const ColumnName: string = '');
+    { The rows of this class are only read: Save, Update, Delete, Persist and Remove are refused,
+      and the session never writes what changes in such an object. For a class that shows a part
+      of a table, or a view. It is Hibernate's mutable="false" (@Immutable). }
+    procedure ReadOnly;
+    function IsReadOnly: Boolean;
+    { A Boolean property stored as text: BooleanAs('Active', 'Y', 'N'). A text that is neither
+      reads as false. It is Hibernate's yes_no / true_false type. }
+    procedure BooleanAs(const PropertyName, TrueText, FalseText: string);
+    { '' if the property is not stored as text. Case-insensitive. }
+    function TrueTextOf(const PropertyName: string): string;
+    function FalseTextOf(const PropertyName: string): string;
     { From here on only the key and the listed properties (Column, EmptyIsNull) are columns: a
       property added to the class tomorrow does not become a column by itself. }
     procedure OnlyListed;
@@ -199,6 +212,10 @@ begin
   FSkipped := TList<String>.Create();
   FEmptyIsNull := TList<String>.Create();
   FAssociations := TList<TOrmAssociation>.Create();
+  FReadOnly := False;
+  FBooleans := TList<String>.Create();
+  FTrueTexts := TList<String>.Create();
+  FFalseTexts := TList<String>.Create();
 end;
 
 procedure TOrmMapping.Associate(const PropertyName, By, OrderBy: string; IsList: Boolean);
@@ -288,6 +305,58 @@ begin
   FKey := PropertyName;
 end;
 
+procedure TOrmMapping.ReadOnly;
+begin
+  FReadOnly := True;
+end;
+
+function TOrmMapping.IsReadOnly: Boolean;
+begin
+  Result := FReadOnly;
+end;
+
+function TOrmMapping.IndexOfBoolean(const Name: string): Int;
+var
+  Index: Int;
+begin
+  Result := -1;
+  for Index := 0 to FBooleans.Count - 1 do
+    if LowerCase(FBooleans[Index]) = LowerCase(Name) then
+      Result := Index;
+end;
+
+procedure TOrmMapping.BooleanAs(const PropertyName, TrueText, FalseText: string);
+var
+  Index: Int;
+begin
+  Index := IndexOfBoolean(PropertyName);
+  if Index < 0 then
+  begin
+    FBooleans.Add(PropertyName);
+    FTrueTexts.Add(TrueText);
+    FFalseTexts.Add(FalseText);
+  end
+  else
+  begin
+    FTrueTexts[Index] := TrueText;
+    FFalseTexts[Index] := FalseText;
+  end;
+end;
+
+function TOrmMapping.TrueTextOf(const PropertyName: string): string;
+begin
+  Result := '';
+  if IndexOfBoolean(PropertyName) >= 0 then
+    Result := FTrueTexts[IndexOfBoolean(PropertyName)];
+end;
+
+function TOrmMapping.FalseTextOf(const PropertyName: string): string;
+begin
+  Result := '';
+  if IndexOfBoolean(PropertyName) >= 0 then
+    Result := FFalseTexts[IndexOfBoolean(PropertyName)];
+end;
+
 procedure TOrmMapping.Version(const PropertyName: string);
 begin
   FVersion := PropertyName;
@@ -362,6 +431,10 @@ begin
     FVersion := Other.FVersion;
   if Other.FOnlyListed then
     FOnlyListed := True;
+  if Other.FReadOnly then
+    FReadOnly := True;
+  for Index := 0 to Other.FBooleans.Count - 1 do
+    BooleanAs(Other.FBooleans[Index], Other.FTrueTexts[Index], Other.FFalseTexts[Index]);
   for Index := 0 to Other.FProperties.Count - 1 do
     Column(Other.FProperties[Index], Other.FColumns[Index]);
   for Index := 0 to Other.FSkipped.Count - 1 do
@@ -430,7 +503,7 @@ function TOrmMapping.IsListed(const PropertyName: string): Boolean;
 var
   Index: Int;
 begin
-  Result := (IndexOfProperty(PropertyName) >= 0) or ((FVersion <> '') and (LowerCase(FVersion) = LowerCase(PropertyName)));
+  Result := (IndexOfProperty(PropertyName) >= 0) or (IndexOfBoolean(PropertyName) >= 0) or ((FVersion <> '') and (LowerCase(FVersion) = LowerCase(PropertyName)));
   for Index := 0 to FEmptyIsNull.Count - 1 do
     if LowerCase(FEmptyIsNull[Index]) = LowerCase(PropertyName) then
       Result := True;
@@ -447,6 +520,10 @@ begin
     Result.Add(FSkipped[Index]);
   for Index := 0 to FEmptyIsNull.Count - 1 do
     Result.Add(FEmptyIsNull[Index]);
+  for Index := 0 to FBooleans.Count - 1 do
+    Result.Add(FBooleans[Index]);
+  if FVersion <> '' then
+    Result.Add(FVersion);
 end;
 
 end.

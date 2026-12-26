@@ -48,6 +48,8 @@ type
     Column: string;
     { zero, empty text and false are written as NULL }
     EmptyIsNull: Boolean;
+    { a Boolean stored as text: the two texts ('' and '' if it is stored as a number) }
+    TrueText, FalseText: string;
   end;
 
   { An association of the class: the object or list property, and the link. }
@@ -75,6 +77,8 @@ type
     Key: TOrmColumn;
     { the column that counts the writes of the row (optimistic locking); nil if none is declared }
     Version: TOrmColumn;
+    { rows of this class are only read: every write is refused, and the session never writes them }
+    ReadOnly: Boolean;
     { all of them, key included, in the order of the properties of the class }
     Columns: TList<TOrmColumn>;
     { 'id, name, price_cents' }
@@ -573,6 +577,11 @@ begin
     if Item.Column = '' then
       Item.Column := OrmColumnName(Found.Name);
     Item.EmptyIsNull := Declared.IsEmptyNull(Found.Name);
+    Item.TrueText := Declared.TrueTextOf(Found.Name);
+    Item.FalseText := Declared.FalseTextOf(Found.Name);
+    if (Item.TrueText <> '') or (Item.FalseText <> '') then
+      if (Found.Kind <> okBoolean) or (Item.TrueText = '') or (Item.FalseText = '') or (Item.TrueText = Item.FalseText) then
+        raise OrmFault('boolean-texts', [Title, Found.Name]);
     if not OrmIsSqlName(Item.Column) then
       raise OrmFault('bad-column-name', [Title, Item.Column, Found.Name]);
     for Other := 0 to Result.Columns.Count - 1 do
@@ -627,6 +636,7 @@ begin
     raise OrmFault('key-nullable', [Title, Result.Key.Prop.Name]);
   if Result.Key.Prop.Kind <> okInteger then
     raise OrmFault('key-not-integer', [Title, Result.Key.Prop.Name]);
+  Result.ReadOnly := Declared.IsReadOnly();
   Result.Version := nil;
   if Declared.VersionName() <> '' then
   begin
@@ -711,6 +721,42 @@ begin
   end;
 end;
 
+{ How a column is stored: a Boolean with its two texts is a text. }
+function StoredKind(Column: TOrmColumn): TOrmKind;
+begin
+  if Column.TrueText <> '' then
+    Result := okText
+  else
+    Result := Column.Prop.Kind;
+end;
+
+function StoredValue(Column: TOrmColumn; const Value: TOrmValue): TOrmValue;
+begin
+  if Column.TrueText = '' then
+    Result := Value
+  else if Value.IntValue <> 0 then
+    Result := OrmText(Column.TrueText)
+  else
+    Result := OrmText(Column.FalseText);
+end;
+
+{ A column of the current row as the property wants it. False if it is NULL. A text that is not
+  the "true" one reads as false. }
+function ReadColumn(Db: TOrmDatabase; const Name: string; Column: TOrmColumn; out Value: TOrmValue): Boolean;
+begin
+  if Column.TrueText = '' then
+    Exit(Db.Read(Name, Column.Prop.Kind, Value));
+  Result := Db.Read(Name, okText, Value);
+  if Result then
+    Value := OrmBoolean(Value.Text = Column.TrueText);
+end;
+
+procedure NeedWritable(Plan: TOrmPlan; const What: string);
+begin
+  if Plan.ReadOnly then
+    raise OrmFault('read-only-class', [Plan.TypeName, What]);
+end;
+
 { The property of Entity stored in Column, to the parameter Param. }
 procedure BindColumn(Db: TOrmDatabase; const TypeName, Param: string; Entity: TObject; Column: TOrmColumn);
 var
@@ -724,7 +770,7 @@ begin
     Db.ParamNull(Param);
     Exit;
   end;
-  BindKind(Db, Param, Column.Prop.Kind, Value, TypeName + '.' + Column.Prop.Name);
+  BindKind(Db, Param, StoredKind(Column), StoredValue(Column, Value), TypeName + '.' + Column.Prop.Name);
 end;
 
 { The value of a property as text, to compare how it was with how it is. }
@@ -752,6 +798,7 @@ var
   WithKey: Boolean;
   Column: TOrmColumn;
 begin
+  NeedWritable(Plan, 'Save');
   Result := OrmLoad(Entity, Plan.Key.Prop).IntValue;
   { with a zero key the column is not written: the database gives the number }
   WithKey := Result <> 0;
@@ -921,7 +968,7 @@ begin
   for Index := 0 to Join.Related.Columns.Count - 1 do
   begin
     Column := Join.Related.Columns[Index];
-    if Db().Read(Join.Alias + '_' + Column.Column, Column.Prop.Kind, Value) then
+    if ReadColumn(Db(), Join.Alias + '_' + Column.Column, Column, Value) then
       OrmStore(Result, Column.Prop, Value);
   end;
   { a managed row receives the linked object the session manages }
@@ -963,8 +1010,8 @@ begin
   Item := TOrmBound.Create();
   Item.Param := 'w' + IntToStr(Bound.Count);
   Item.What := Target.TypeName + '.' + Target.Column.Prop.Name;
-  Item.Kind := Kind;
-  Item.Value := Value;
+  Item.Kind := StoredKind(Target.Column);
+  Item.Value := StoredValue(Target.Column, Value);
   Bound.Add(Item);
   Left := Target.SqlName;
   Right := ':' + Item.Param;
@@ -1299,7 +1346,7 @@ begin
     begin
       Row := TOrmCount.Create();
       Row.Kind := Target.Column.Prop.Kind;
-      Row.IsNull := not Db().Read('group_value', Row.Kind, Row.Value);
+      Row.IsNull := not ReadColumn(Db(), 'group_value', Target.Column, Row.Value);
       Row.Count := Db().FieldInt('row_count');
       Into.Add(Row);
       Db().Next();
@@ -1573,7 +1620,7 @@ var
   Value: TOrmValue;
 begin
   for Index := 0 to Source.Columns.Count - 1 do
-    if Db().Read(Source.Columns[Index].Column, Source.Columns[Index].Prop.Kind, Value) then
+    if ReadColumn(Db(), Source.Columns[Index].Column, Source.Columns[Index], Value) then
       OrmStore(Target, Source.Columns[Index].Prop, Value);
 end;
 
@@ -1865,6 +1912,9 @@ var
   Index: Int;
 begin
   Result := TList<Int>.Create();
+  { a read-only class: what changes in the object is never written }
+  if Found.Plan.ReadOnly then
+    Exit;
   for Index := 0 to Found.Plan.Columns.Count - 1 do
   begin
     { the version is the session's business: a number written by hand in a managed object is ignored }
@@ -1883,6 +1933,7 @@ var
   Column: TOrmColumn;
   ReadVersion: Int64;
 begin
+  NeedWritable(Found.Plan, 'Flush');
   Pairs := '';
   ReadVersion := 0;
   for Position := 0 to Changed.Count - 1 do
@@ -2356,6 +2407,7 @@ end;
 procedure TOrmDao.Remove(Entity: TObject);
 begin
   NeedFollowed(Entity, 'Remove');
+  NeedWritable(Plan(), 'Remove');
   Entities().Find(Plan().TypeName, KeyOf(Entity)).Removed := True;
 end;
 
@@ -2474,6 +2526,7 @@ var
   ReadVersion: Int64;
 begin
   NeedSameClass(Entity, 'Update');
+  NeedWritable(Plan(), 'Update');
   Result := False;
   Pairs := '';
   ReadVersion := 0;
@@ -2543,6 +2596,7 @@ end;
 
 function TOrmDao.Delete(KeyValue: Int64): Boolean;
 begin
+  NeedWritable(Plan(), 'Delete');
   Result := False;
   try
     Db().Prepare(Plan().Database, 'delete from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k');

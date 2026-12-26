@@ -25,6 +25,8 @@ so that the code reads familiar.
 | `many-to-one`, `one-to-many` | `Mapping.Reference('Author', 'AuthorId')`, `Mapping.Children('Books', 'AuthorId', 'Title')` |
 | `cascade`, `orphanRemoval` | `Mapping.Cascade('Books', 'save' or 'all')`, `Mapping.DeleteOrphans('Books')` |
 | `@Version` (optimistic locking) | `Mapping.Version('Version')`: every write asks for the version that was read and stores the next; a row written by someone else in the meantime raises the host's "stale" error (`EOrmStale`) |
+| `mutable="false"` (`@Immutable`) | `Mapping.ReadOnly()`: every write is refused, and the session never writes such an object |
+| `type="yes_no"`, `true_false` | `Mapping.BooleanAs('Active', 'Y', 'N')`: a Boolean stored as two texts |
 | `Disjunction`, `Projections` | `AnyOf(group)`; `CountBy`, `SumOf`, `SumFloatOf`, `CountFiltered` |
 | `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`…; `'Author.Name'` goes through a `Reference` (one link, a left join: Hibernate's alias on an association) |
 | `FlushMode.AUTO` | inside a transaction a query for managed objects flushes first |
@@ -119,6 +121,16 @@ has no object, does not ask (like a bulk delete in Hibernate). A row that does n
 `False` from `Update` and "no longer there" from `Flush`: stale means it exists with another
 version.
 
+### Read-only classes, Booleans as text
+
+    Into.ReadOnly();                     { a class that shows a part of a table, or a view }
+    Into.BooleanAs('Active', 'Y', 'N');  { the column holds 'Y' or 'N' }
+
+A read-only class is read as any other (`Get`, `Find`, queries, `Fetch`); `Save`, `Update`,
+`Delete`, `Persist` and `Remove` raise, and what changes in a managed object is never written. A
+Boolean stored as text is written, read, searched (`WhereBoolean`, the sample object) and counted
+(`CountBy`) as a Boolean; a text in the column that is neither of the two reads as false.
+
 ## The descriptor
 
 Hibernate finds the properties of a class by reflection. Blaise has none, so each mapped class needs
@@ -175,7 +187,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (16 tests)
+    ./build.sh            # compiles and runs the tests: OK (17 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

@@ -111,6 +111,8 @@ type
     procedure Session;
     procedure Cascade;
     procedure Versions;
+    procedure ReadOnlyAndTexts;
+    function Refused(const What: string; Given: TBook): string;
     function StaleOf(Books: TOrmDao; Given: TBook; Managed: Boolean): string;
     procedure OnServer(const Address: string);
     procedure RenameWork;
@@ -130,6 +132,7 @@ type
     procedure SessionOnSqlite;
     procedure CascadeOnSqlite;
     procedure VersionsOnSqlite;
+    procedure ReadOnlyAndTextsOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -145,6 +148,10 @@ var
   GKeyName: string;
   { the property of a book that is its version ('Pages' in the tests of the versions) }
   GVersion: string;
+  { a book is only read }
+  GReadOnly: Boolean;
+  { the two texts the "active" of an author is stored as, in the column of the note ('' = as a number) }
+  GTrueText, GFalseText: string;
 
 constructor TAuthor.Create;
 begin
@@ -181,7 +188,15 @@ begin
   Into.Database('main');
   if GKeyName <> '' then
     Into.Key(GKeyName);
-  Into.EmptyIsNull('Note');
+  if GTrueText <> '' then
+  begin
+    { the only free text column of the table plays the part: the note is not stored }
+    Into.Skip('Note');
+    Into.Column('Active', 'note');
+    Into.BooleanAs('Active', GTrueText, GFalseText);
+  end
+  else
+    Into.EmptyIsNull('Note');
   Into.Children('Books', 'AuthorId', 'Title');
   if GCascade <> '' then
     Into.Cascade('Books', GCascade);
@@ -280,6 +295,8 @@ begin
   Into.Reference('Author', 'AuthorId');
   if GVersion <> '' then
     Into.Version(GVersion);
+  if GReadOnly then
+    Into.ReadOnly();
 end;
 
 function TBookClass.Load(Entity: TObject; Found: TOrmProperty): TOrmValue;
@@ -380,6 +397,9 @@ begin
   GOrphans := False;
   GKeyName := '';
   GVersion := '';
+  GReadOnly := False;
+  GTrueText := '';
+  GFalseText := '';
   FConnection := nil;
   OrmUseTexts(nil);
 end;
@@ -1018,6 +1038,102 @@ begin
   end;
 end;
 
+{ The message of a write refused on a read-only class. }
+function TPasbernateTests.Refused(const What: string; Given: TBook): string;
+begin
+  Result := '';
+  try
+    if What = 'Save' then
+      FBooks.Save(Given)
+    else if What = 'Update' then
+      FBooks.Update(Given)
+    else if What = 'Delete' then
+      FBooks.Delete(Given.Id)
+    else
+      FBooks.Remove(Given);
+  except
+    on E: Exception do
+      Result := E.Message;
+  end;
+end;
+
+{ A class that is only read, and a Boolean stored as two texts. }
+procedure TPasbernateTests.ReadOnlyAndTexts;
+var
+  Fixed: TBook;
+  Read, Sample: TAuthor;
+  Found: TList<TObject>;
+  Counts: TList<TOrmCount>;
+  Message: string;
+begin
+  { read-only: nothing writes, by hand or through the session }
+  Run('insert into pb_books (title, author_id, pages) values (''Fixed'', 0, 10)');
+  GReadOnly := True;
+  NewUnitOfWork();
+  Fixed := TBook(FBooks.Require(1));
+  AssertEquals('Fixed', Fixed.Title);
+  Fixed.Title := 'Changed';
+  AssertEquals('', OrmSessionOf(FDatabase).Unwritten());
+  AssertEquals(0, FBooks.Flush());
+  AssertEquals('TBook is read-only: Remove is refused', Refused('Remove', Fixed));
+  AssertEquals('TBook is read-only: Update is refused', Refused('Update', Fixed));
+  AssertEquals('TBook is read-only: Delete is refused', Refused('Delete', Fixed));
+  AssertEquals('TBook is read-only: Save is refused', Refused('Save', Book('New', 0, 1)));
+  AssertEquals(1, Int(Number('select count(*) from pb_books')));
+  AssertEquals(1, Int(Number('select count(*) from pb_books where title = ''Fixed''')));
+  GReadOnly := False;
+  { a Boolean as two texts: written, read, searched, counted }
+  GTrueText := 'Y';
+  GFalseText := 'N';
+  NewUnitOfWork();
+  AssertTrue(FAuthors.Save(Author('Calvino', 1923, 4.8)) > 0);
+  Read := Author('Morante', 1912, 4.5);
+  Read.Active := False;
+  AssertTrue(FAuthors.Save(Read) > 0);
+  AssertEquals(1, Int(Number('select count(*) from pb_authors where name = ''Calvino'' and note = ''Y''')));
+  AssertEquals(1, Int(Number('select count(*) from pb_authors where name = ''Morante'' and note = ''N''')));
+  Read := TAuthor.Create();
+  AssertTrue(FAuthors.Get(1, Read));
+  AssertTrue(Read.Active);
+  AssertTrue(FAuthors.Get(2, Read));
+  AssertFalse(Read.Active);
+  Found := TList<TObject>.Create();
+  FAuthors.FindFiltered(TOrmExample.Create(nil).WhereBoolean('Active', True), Found);
+  AssertEquals('Calvino', Names(Found));
+  Sample := TAuthor.Create();
+  Sample.Active := True;
+  Found := TList<TObject>.Create();
+  FAuthors.FindFiltered(TOrmExample.Create(Sample), Found);
+  AssertEquals('Calvino', Names(Found));
+  Counts := TList<TOrmCount>.Create();
+  FAuthors.CountBy(nil, 'Active', Counts);
+  AssertEquals(2, Counts.Count);
+  AssertEquals('0:1 1:1', IntToStr(Counts[0].Value.IntValue) + ':' + IntToStr(Counts[0].Count) + ' '
+    + IntToStr(Counts[1].Value.IntValue) + ':' + IntToStr(Counts[1].Count));
+  { the session writes the text too; a text that is neither reads as false }
+  Read := TAuthor(FAuthors.Require(2));
+  Read.Active := True;
+  AssertEquals(1, FAuthors.Flush());
+  AssertEquals(2, Int(Number('select count(*) from pb_authors where note = ''Y''')));
+  Run('update pb_authors set note = ''maybe'' where id = 1');
+  Read := TAuthor.Create();
+  AssertTrue(FAuthors.Get(1, Read));
+  AssertFalse(Read.Active);
+  { two texts that cannot be told apart }
+  GFalseText := 'Y';
+  NewUnitOfWork();
+  Message := '';
+  try
+    FAuthors.Exists(1);
+  except
+    on E: Exception do
+      Message := E.Message;
+  end;
+  AssertEquals('TAuthor: «Active» is stored as text: it must be a Boolean, with two different texts, neither empty', Message);
+  GTrueText := '';
+  GFalseText := '';
+end;
+
 { Optimistic locking: the pages of a book play the version. }
 procedure TPasbernateTests.Versions;
 var
@@ -1120,6 +1236,8 @@ begin
   Cascade();
   Open(Address);
   Versions();
+  Open(Address);
+  ReadOnlyAndTexts();
   Run('drop table pb_books');
   Run('drop table pb_authors');
 end;
@@ -1164,6 +1282,12 @@ procedure TPasbernateTests.VersionsOnSqlite;
 begin
   Open(FFolder + '/versions.sqlite');
   Versions();
+end;
+
+procedure TPasbernateTests.ReadOnlyAndTextsOnSqlite;
+begin
+  Open(FFolder + '/readonly.sqlite');
+  ReadOnlyAndTexts();
 end;
 
 procedure TPasbernateTests.OnPostgres;
