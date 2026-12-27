@@ -36,7 +36,7 @@ so that the code reads familiar.
 | transaction commit flushes | `Database.Transact('main', @Work)`: flush, commit; an exception rolls back and clears the session |
 | reflection, proxies, bytecode enhancement | none: Blaise has no reflection. Each class has a **descriptor** (`TOrmClass`) that lists its properties and reads and writes them |
 
-Not there yet: transparent lazy loading (there is `Need`, below), updating or validating an existing schema, composite keys,
+Not there yet: transparent lazy loading (there is `Need`, below), applying a schema change by itself (there is the draft of it), composite keys,
 inheritance. The key is one integer.
 
 ## A first look
@@ -296,8 +296,32 @@ mapped classes, as Hibernate's SchemaExport (hbm2ddl) does:
     create index ix_pb_favourites_book_id on pb_favourites (book_id)
 
 It only writes the statements; running them, and when, is yours (a first installation, a test
-database, the draft of a migration). It is for a database that has no such tables: there is no
-`update` of an existing schema and no `validate`.
+database, the draft of a migration).
+
+For a database that is already there, two more functions, neither of which changes anything:
+
+    Gaps := OrmSchemaGaps(Database, Names);          { Hibernate's hbm2ddl "validate" }
+    for Index := 0 to Gaps.Count - 1 do
+      WriteLn(Gaps[Index].Text());
+
+    TAuthor: the database «main» has no table pb_authors
+    TAuthor.Favourites: the database «main» has no table pb_favourites (the table in the middle of the link)
+    TBook: the table pb_books of the database «main» has no columns author_id, pages
+
+    Draft := OrmSchemaDraft(Database, Names);        { what would bring the database to the classes }
+
+    create table pb_authors (…)
+    create table pb_favourites (…)
+    alter table pb_books add column author_id bigint
+    alter table pb_books add column pages bigint
+    create index ix_pb_favourites_book_id on pb_favourites (book_id)
+    create index ix_pb_books_author_id on pb_books (author_id)
+
+`OrmSchemaGaps` asks the database one question per table that reads no rows (`where 1 = 0`), and
+one per column only when that fails, so it needs no catalog and works the same everywhere. It
+looks at names, not at types, and what the database has in addition is not its business. Call it
+outside a transaction (on PostgreSQL a failed question would spoil one). `OrmSchemaDraft` is a
+draft to read, correct and save as a migration: there is no `update` that applies it for you.
 
 | | SQLite | PostgreSQL | MySQL, MariaDB |
 |---|---|---|---|
@@ -364,7 +388,7 @@ used with no DAO class of its own: `TOrmEntityDao.CreateFor(Database, 'TAuthor')
 
 | Unit | What it holds |
 |---|---|
-| `pasbernate.schema` | `OrmSchemaScript`: the `create table` statements from the mapped classes |
+| `pasbernate.schema` | `OrmSchemaScript`: the `create table` statements from the mapped classes; `OrmSchemaGaps`, `OrmSchemaDraft`: what the database lacks, and the statements for it |
 | `pasbernate.core` | `TOrmSession`, `TOrmDao`, `TOrmHql` (a written query), `TOrmExample`, `TOrmIdentityMap`, the plan of a class (`OrmPlanOf`), cascades |
 | `pasbernate.hql` | the query language: `HqlParse` reads a text into a tree (no classes, no database) |
 | `pasbernate.mapping` | `TOrmMapping`, mappings declared at start-up, `OrmColumnName`, `OrmIsSqlName` |

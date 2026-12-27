@@ -28,6 +28,31 @@ interface
 uses
   SysUtils, Generics.Collections, pasbernate.faults, pasbernate.meta, pasbernate.core;
 
+type
+  { Something the classes expect and the database does not have: a whole table (Columns is empty)
+    or some columns of a table that is there. LinkName is the many-to-many link when the table is
+    its table in the middle ('' otherwise). Detail is what the database said about the table. }
+  TOrmSchemaGap = class
+  public
+    TypeName, LinkName, Database, Table, Detail: string;
+    Columns: TList<String>;
+    Plan: TOrmPlan;
+    constructor Create;
+    { In words, without Detail: "TBook: the table pb_books of the database «main» has no columns author_id, pages". }
+    function Text: string;
+  end;
+
+{ The classes against the database, as Hibernate's hbm2ddl "validate": every table, every column,
+  every table in the middle the mappings name and the database does not have. It reads no rows
+  (a "where 1 = 0" for each question) and changes nothing. It looks at names, not at types; what
+  the database has in addition is not its business. Outside a transaction. }
+function OrmSchemaGaps(Db: TOrmDatabase; TypeNames: TList<String>): TList<TOrmSchemaGap>;
+{ The draft of what is missing: the statements that would bring the database to the classes, for
+  the developer to read, correct and save (as a migration, for instance). A table that is not
+  there: its create table and its indexes; columns that are not there: an "alter table … add
+  column" each, and the index if a link goes through one. Nothing is run. An empty list: nothing
+  is missing. }
+function OrmSchemaDraft(Db: TOrmDatabase; TypeNames: TList<String>): TList<String>;
 { The type of a column in that kind of database. }
 function OrmColumnType(Column: TOrmColumn; IsKey: Boolean; Dialect: TOrmDialect): string;
 { The statements, in the order to run them: the tables of the classes, the tables in the middle,
@@ -45,6 +70,187 @@ type
     Columns, Types: TList<String>;
     constructor Create(const TableName: string);
   end;
+
+constructor TOrmSchemaGap.Create;
+begin
+  Columns := TList<String>.Create();
+  LinkName := '';
+  Detail := '';
+end;
+
+function TOrmSchemaGap.Text: string;
+var
+  Who, Listed: string;
+  Index: Int;
+begin
+  Who := TypeName;
+  if LinkName <> '' then
+    Who := Who + '.' + LinkName;
+  if Columns.Count = 0 then
+  begin
+    if LinkName <> '' then
+      Exit(OrmFaultText('schema-no-middle', [Who, Database, Table]));
+    Exit(OrmFaultText('schema-no-table', [Who, Database, Table]));
+  end;
+  Listed := '';
+  for Index := 0 to Columns.Count - 1 do
+  begin
+    if Index > 0 then
+      Listed := Listed + ', ';
+    Listed := Listed + Columns[Index];
+  end;
+  if Columns.Count = 1 then
+    Result := OrmFaultText('schema-no-column', [Who, Database, Table, Listed])
+  else
+    Result := OrmFaultText('schema-no-columns', [Who, Database, Table, Listed]);
+end;
+
+function OrmSchemaGaps(Db: TOrmDatabase; TypeNames: TList<String>): TList<TOrmSchemaGap>;
+var
+  Index, Inner: Int;
+  Described: TOrmClass;
+  Plan: TOrmPlan;
+  Wanted: TList<String>;
+  Link: TOrmLink;
+
+  function Answers(const Database, Sql: string; out Said: string): Boolean;
+  begin
+    Result := True;
+    Said := '';
+    try
+      Db.Prepare(Database, Sql);
+      Db.EOF();
+    except
+      on E: Exception do
+      begin
+        Result := False;
+        Said := E.Message;
+      end;
+    end;
+  end;
+
+  procedure Look(const LinkName, Table: string; Columns: TList<String>);
+  var
+    Gap: TOrmSchemaGap;
+    Each: Int;
+    Said, All: string;
+  begin
+    Gap := TOrmSchemaGap.Create();
+    Gap.TypeName := Plan.TypeName;
+    Gap.Plan := Plan;
+    Gap.LinkName := LinkName;
+    Gap.Database := Plan.Database;
+    Gap.Table := Table;
+    if not Answers(Plan.Database, 'select count(*) as row_count from ' + Table + ' where 1 = 0', Said) then
+    begin
+      Gap.Detail := Said;
+      Result.Add(Gap);
+      Exit;
+    end;
+    All := '';
+    for Each := 0 to Columns.Count - 1 do
+    begin
+      if Each > 0 then
+        All := All + ', ';
+      All := All + Columns[Each];
+    end;
+    { one question for all the columns; one each only if that fails }
+    if Answers(Plan.Database, 'select ' + All + ' from ' + Table + ' where 1 = 0', Said) then
+      Exit;
+    for Each := 0 to Columns.Count - 1 do
+      if not Answers(Plan.Database, 'select ' + Columns[Each] + ' from ' + Table + ' where 1 = 0', Said) then
+        Gap.Columns.Add(Columns[Each]);
+    if Gap.Columns.Count > 0 then
+      Result.Add(Gap);
+  end;
+
+begin
+  Result := TList<TOrmSchemaGap>.Create();
+  for Index := 0 to TypeNames.Count - 1 do
+  begin
+    Described := OrmClassNamed(TypeNames[Index]);
+    Plan := nil;
+    if Described <> nil then
+      Plan := OrmPlanOf(Described.NewObject());
+    if Plan = nil then
+      raise OrmFault('schema-not-entity', [TypeNames[Index]]);
+    Wanted := TList<String>.Create();
+    for Inner := 0 to Plan.Columns.Count - 1 do
+      Wanted.Add(Plan.Columns[Inner].Column);
+    Look('', Plan.Table, Wanted);
+    for Inner := 0 to Plan.Links.Count - 1 do
+    begin
+      Link := Plan.Links[Inner];
+      if Link.Through = '' then
+        Continue;
+      Wanted := TList<String>.Create();
+      Wanted.Add(Link.OwnColumn);
+      Wanted.Add(Link.OtherColumn);
+      Look(Link.Nested.Name, Link.Through, Wanted);
+    end;
+  end;
+end;
+
+function OrmSchemaDraft(Db: TOrmDatabase; TypeNames: TList<String>): TList<String>;
+var
+  Gaps: TList<TOrmSchemaGap>;
+  Gap: TOrmSchemaGap;
+  Index, Inner, Each: Int;
+  Dialect: TOrmDialect;
+  Together, Whole, Indexes: TList<String>;
+  Described: TOrmClass;
+  Wanted: string;
+
+  procedure Once(Into: TList<String>; const Statement: string);
+  begin
+    if Into.IndexOf(Statement) < 0 then
+      Into.Add(Statement);
+  end;
+
+begin
+  Result := TList<String>.Create();
+  Indexes := TList<String>.Create();
+  Gaps := OrmSchemaGaps(Db, TypeNames);
+  for Index := 0 to Gaps.Count - 1 do
+  begin
+    Gap := Gaps[Index];
+    Dialect := Db.Dialect(Gap.Database);
+    { the whole script of the classes that live in the same database: what is missing is taken from there }
+    Together := TList<String>.Create();
+    for Inner := 0 to TypeNames.Count - 1 do
+    begin
+      Described := OrmClassNamed(TypeNames[Inner]);
+      if LowerCase(OrmPlanOf(Described.NewObject()).Database) = LowerCase(Gap.Database) then
+        Together.Add(TypeNames[Inner]);
+    end;
+    Whole := OrmSchemaScript(Together, Dialect);
+    if Gap.Columns.Count = 0 then
+    begin
+      for Inner := 0 to Whole.Count - 1 do
+        if Pos('create table ' + Gap.Table + ' (', Whole[Inner]) = 0 then
+          Once(Result, Whole[Inner])
+        else if (Pos('create index ', Whole[Inner]) = 0) and (Pos(' on ' + Gap.Table + ' (', Whole[Inner]) > 0) then
+          Once(Indexes, Whole[Inner]);
+      Continue;
+    end;
+    for Inner := 0 to Gap.Columns.Count - 1 do
+    begin
+      Wanted := 'bigint';
+      if Dialect = odSqlite then
+        Wanted := 'integer';
+      if Gap.LinkName = '' then
+        for Each := 0 to Gap.Plan.Columns.Count - 1 do
+          if Gap.Plan.Columns[Each].Column = Gap.Columns[Inner] then
+            Wanted := OrmColumnType(Gap.Plan.Columns[Each], Gap.Plan.Columns[Each] = Gap.Plan.Key, Dialect);
+      Once(Result, 'alter table ' + Gap.Table + ' add column ' + LowerCase(Gap.Columns[Inner]) + ' ' + Wanted);
+      Wanted := 'create index ix_' + Gap.Table + '_' + Gap.Columns[Inner] + ' on ' + Gap.Table + ' (' + Gap.Columns[Inner] + ')';
+      if Whole.IndexOf(Wanted) >= 0 then
+        Once(Indexes, Wanted);
+    end;
+  end;
+  for Index := 0 to Indexes.Count - 1 do
+    Result.Add(Indexes[Index]);
+end;
 
 constructor TSchemaTable.Create(const TableName: string);
 begin

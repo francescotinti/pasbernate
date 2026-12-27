@@ -202,6 +202,10 @@ initialization
   GEnglish.Add('no-named-query', '%1.NamedQuery: the class %2 declares no query named «%3»');
   GEnglish.Add('session-no-class', 'the session knows no class «%1»: nobody describes it');
   GEnglish.Add('hql-unknown-class', 'query, column %1: there is no class «%2»');
+  GEnglish.Add('schema-no-table', '%1: the database «%2» has no table %3');
+  GEnglish.Add('schema-no-middle', '%1: the database «%2» has no table %3 (the table in the middle of the link)');
+  GEnglish.Add('schema-no-column', '%1: the table %3 of the database «%2» has no column %4');
+  GEnglish.Add('schema-no-columns', '%1: the table %3 of the database «%2» has no columns %4');
   GEnglish.Add('schema-not-entity', 'schema: «%1» is not a mapped class (nobody describes it, or it declares no table)');
   GEnglish.Add('schema-two-types', 'schema: the column %2 of the table %1 is %3 for one class and %4 for another');
   GEnglish.Add('hql-param-unknown', 'the query has no parameter «:%1»');

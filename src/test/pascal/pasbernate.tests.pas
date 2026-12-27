@@ -1773,6 +1773,8 @@ var
   Index: Int;
   Session: TOrmSession;
   Calvino: TAuthor;
+  Gaps: TList<TOrmSchemaGap>;
+  Draft: TList<String>;
 begin
   Run('drop table pb_favourites');
   Run('drop table pb_books');
@@ -1801,6 +1803,35 @@ begin
   NewUnitOfWork();
   AssertEquals('Calvino', Writers(FAuthors.CreateQuery('select distinct a from TAuthor a join a.Favourites f where f.Title = ''La storia''')));
   AssertEquals(2, Int(FAuthors.CreateQuery('from TAuthor a where a.Born is null or a.Note is null').Count() - 2));
+  { the classes against the database: nothing is missing }
+  NewUnitOfWork();
+  AssertEquals(0, OrmSchemaGaps(FDatabase, Names).Count);
+  { a table gone, the table in the middle gone, a table with two columns less: said all together }
+  Run('drop table pb_favourites');
+  Run('drop table pb_books');
+  Run('drop table pb_authors');
+  Run(Copy(Script[1], 0, Pos(', author_id', Script[1])) + ')');
+  Gaps := OrmSchemaGaps(FDatabase, Names);
+  AssertEquals(3, Gaps.Count);
+  AssertEquals('TAuthor: the database «main» has no table pb_authors', Gaps[0].Text());
+  AssertTrue(Gaps[0].Detail <> '');
+  AssertEquals('TAuthor.Favourites: the database «main» has no table pb_favourites (the table in the middle of the link)', Gaps[1].Text());
+  AssertEquals('TBook: the table pb_books of the database «main» has no columns author_id, pages', Gaps[2].Text());
+  { the draft of what is missing: run as it is, it brings the database to the classes }
+  Draft := OrmSchemaDraft(FDatabase, Names);
+  AssertEquals(6, Draft.Count);
+  AssertEquals(Script[0], Draft[0]);
+  AssertEquals(Script[2], Draft[1]);
+  AssertEquals(0, Pos('alter table pb_books add column author_id ', Draft[2]));
+  AssertEquals(0, Pos('alter table pb_books add column pages ', Draft[3]));
+  AssertEquals('create index ix_pb_favourites_book_id on pb_favourites (book_id)', Draft[4]);
+  AssertEquals('create index ix_pb_books_author_id on pb_books (author_id)', Draft[5]);
+  for Index := 0 to Draft.Count - 1 do
+    Run(Draft[Index]);
+  NewUnitOfWork();
+  AssertEquals(0, OrmSchemaGaps(FDatabase, Names).Count);
+  AssertEquals(0, OrmSchemaDraft(FDatabase, Names).Count);
+  AssertTrue(FBooks.Save(Book('Menzogna e sortilegio', 2, 700)) > 0);
 end;
 
 procedure TPasbernateTests.TheSessionOnSqlite;
