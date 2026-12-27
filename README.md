@@ -36,7 +36,7 @@ so that the code reads familiar.
 | transaction commit flushes | `Database.Transact('main', @Work)`: flush, commit; an exception rolls back and clears the session |
 | reflection, proxies, bytecode enhancement | none: Blaise has no reflection. Each class has a **descriptor** (`TOrmClass`) that lists its properties and reads and writes them |
 
-Not there yet: transparent lazy loading (there is `Need`, below), schema generation, composite keys,
+Not there yet: transparent lazy loading (there is `Need`, below), updating or validating an existing schema, composite keys,
 inheritance. The key is one integer.
 
 ## A first look
