@@ -277,6 +277,45 @@ says its name, instead of failing the day someone uses it.
 a query from it any number of times: the tree is never written. A query written in the code
 (`CreateQuery`) is read every time: for one that runs often, give it a name.
 
+### The schema from the classes
+
+`OrmSchemaScript` (unit `pasbernate.schema`) writes the statements that create the tables of the
+mapped classes, as Hibernate's SchemaExport (hbm2ddl) does:
+
+    Names := TList<String>.Create();
+    Names.Add('TAuthor');
+    Names.Add('TBook');
+    Script := OrmSchemaScript(Names, odPostgres);        { or Database.Dialect('main') }
+    for Index := 0 to Script.Count - 1 do
+      Connection.Exec(Script[Index]);
+
+    create table pb_authors (id bigserial primary key, name text, note text, born date, active integer, rating double precision)
+    create table pb_books (id bigserial primary key, title text, author_id bigint, pages bigint)
+    create table pb_favourites (author_id bigint not null, book_id bigint not null, primary key (author_id, book_id))
+    create index ix_pb_books_author_id on pb_books (author_id)
+    create index ix_pb_favourites_book_id on pb_favourites (book_id)
+
+It only writes the statements; running them, and when, is yours (a first installation, a test
+database, the draft of a migration). It is for a database that has no such tables: there is no
+`update` of an existing schema and no `validate`.
+
+| | SQLite | PostgreSQL | MySQL, MariaDB |
+|---|---|---|---|
+| the key | `integer primary key` | `bigserial primary key` | `bigint auto_increment primary key` |
+| integer | `integer` | `bigint` | `bigint` |
+| Boolean | `integer` | `integer` | `integer` |
+| number | `real` | `double precision` | `double` |
+| text, Boolean stored as text | `text` | `text` | `text` |
+| date, time | `text` | `date`, `time` | `date`, `time` |
+| date with time | `text` | `timestamp` | `datetime(3)` |
+| instant | `text` | `timestamp with time zone` | `datetime(3)` |
+
+Two classes mapped on the same table give one table with the columns of both. Every many-to-many
+link gives its table in the middle; every column a link goes through gets an index. The mapping
+knows no lengths, `unique`, `not null`, defaults or foreign keys, so the script has none: every
+column but the key accepts NULL (as in Hibernate when nothing is said), and a text is `text`
+(on MySQL a `text` column cannot be `unique` without a length: add what you need by hand).
+
 ### Read-only classes, Booleans as text
 
     Into.ReadOnly();                     { a class that shows a part of a table, or a view }
@@ -325,6 +364,7 @@ used with no DAO class of its own: `TOrmEntityDao.CreateFor(Database, 'TAuthor')
 
 | Unit | What it holds |
 |---|---|
+| `pasbernate.schema` | `OrmSchemaScript`: the `create table` statements from the mapped classes |
 | `pasbernate.core` | `TOrmSession`, `TOrmDao`, `TOrmHql` (a written query), `TOrmExample`, `TOrmIdentityMap`, the plan of a class (`OrmPlanOf`), cascades |
 | `pasbernate.hql` | the query language: `HqlParse` reads a text into a tree (no classes, no database) |
 | `pasbernate.mapping` | `TOrmMapping`, mappings declared at start-up, `OrmColumnName`, `OrmIsSqlName` |
@@ -344,7 +384,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (23 tests)
+    ./build.sh            # compiles and runs the tests: OK (24 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

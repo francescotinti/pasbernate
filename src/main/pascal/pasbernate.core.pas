@@ -671,6 +671,8 @@ procedure OrmCheckLinks(Found: TOrmPlan);
 { The mapping of Entity (its Mapping method, then what the host declared), checked. Nil if the
   class does not declare a table: it is not an entity. An error in the mapping: EOrmMapping. }
 function OrmPlanOf(Entity: TObject): TOrmPlan;
+{ The plan of the class a link leads to (and the class): an error if it is not described or mapped. }
+function RelatedPlan(Found: TOrmPlan; Link: TOrmLink; out RelatedClass: TOrmClass): TOrmPlan;
 
 implementation
 

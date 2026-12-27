@@ -9,7 +9,7 @@ interface
 
 uses
   blaise.testing, SysUtils, StrUtils, Generics.Collections, DateUtils, IO.Files, basedb.target, basedb.connection,
-  pasbernate.faults, pasbernate.mapping, pasbernate.meta, pasbernate.core, pasbernate.basedb;
+  pasbernate.faults, pasbernate.mapping, pasbernate.meta, pasbernate.core, pasbernate.basedb, pasbernate.schema;
 
 type
   TBook = class;
@@ -124,6 +124,7 @@ type
     procedure QueryJoins;
     procedure QueryValues;
     procedure TheSession;
+    procedure SchemaFromTheClasses;
     function Table(Query: TOrmHql): string;
     function Titles(Books: TList<TBook>): string;
     function Refused(const What: string; Given: TBook): string;
@@ -153,6 +154,7 @@ type
     procedure QueryJoinsOnSqlite;
     procedure QueryValuesOnSqlite;
     procedure TheSessionOnSqlite;
+    procedure SchemaFromTheClassesOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -1660,6 +1662,8 @@ begin
   QueryValues();
   Open(Address);
   TheSession();
+  Open(Address);
+  SchemaFromTheClasses();
   Run('drop table pb_books');
   Run('drop table pb_authors');
   Run('drop table pb_favourites');
@@ -1723,6 +1727,80 @@ procedure TPasbernateTests.NeedOnSqlite;
 begin
   Open(FFolder + '/need.sqlite');
   NeedLoadsTogether();
+end;
+
+procedure TPasbernateTests.SchemaFromTheClassesOnSqlite;
+var
+  Names: TList<String>;
+  Script: TList<String>;
+  Message: string;
+begin
+  Open(FFolder + '/schema.sqlite');
+  SchemaFromTheClasses();
+  { the statements, word for word }
+  Names := TList<String>.Create();
+  Names.Add('TAuthor');
+  Names.Add('tbook');
+  Script := OrmSchemaScript(Names, odSqlite);
+  AssertEquals(5, Script.Count);
+  AssertEquals('create table pb_authors (id integer primary key, name text, note text, born text, active integer, rating real)', Script[0]);
+  AssertEquals('create table pb_books (id integer primary key, title text, author_id integer, pages integer)', Script[1]);
+  AssertEquals('create table pb_favourites (author_id integer not null, book_id integer not null, primary key (author_id, book_id))', Script[2]);
+  AssertEquals('create index ix_pb_books_author_id on pb_books (author_id)', Script[3]);
+  AssertEquals('create index ix_pb_favourites_book_id on pb_favourites (book_id)', Script[4]);
+  Script := OrmSchemaScript(Names, odPostgres);
+  AssertEquals('create table pb_authors (id bigserial primary key, name text, note text, born date, active integer, rating double precision)',
+    Script[0]);
+  Script := OrmSchemaScript(Names, odMysql);
+  AssertEquals('create table pb_books (id bigint auto_increment primary key, title text, author_id bigint, pages bigint) default charset=utf8mb4',
+    Script[1]);
+  Names.Add('TNobody');
+  Message := '';
+  try
+    OrmSchemaScript(Names, odSqlite);
+  except
+    on E: EOrmMapping do
+      Message := E.Message;
+  end;
+  AssertEquals('schema: «TNobody» is not a mapped class (nobody describes it, or it declares no table)', Message);
+end;
+
+{ The tables made from the classes, on a database that has none: then the usual work on them. }
+procedure TPasbernateTests.SchemaFromTheClasses;
+var
+  Names: TList<String>;
+  Script: TList<String>;
+  Index: Int;
+  Session: TOrmSession;
+  Calvino: TAuthor;
+begin
+  Run('drop table pb_favourites');
+  Run('drop table pb_books');
+  Run('drop table pb_authors');
+  Names := TList<String>.Create();
+  Names.Add('TAuthor');
+  Names.Add('TBook');
+  Script := OrmSchemaScript(Names, FDatabase.Dialect('main'));
+  for Index := 0 to Script.Count - 1 do
+    Run(Script[Index]);
+  NewUnitOfWork();
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  NewUnitOfWork();
+  Session := TOrmSession.Create(FDatabase);
+  Calvino := TAuthor(Session.CreateQuery('from TAuthor a join fetch a.Books where a.Name = :name').SetText('name', 'Calvino').First());
+  AssertEquals('Il barone', Calvino.Books[0].Title);
+  AssertEquals(1923, Calvino.Born.Year);
+  AssertTrue(Calvino.Active);
+  AssertTrue(Abs(Calvino.Rating - 4.5) < 0.001);
+  { the table in the middle: a favourite written by the session, read back }
+  FAuthors.LoadChildren(Calvino, 'Favourites');
+  Calvino.Favourites.Add(TBook(Session.Get('TBook', 2)));
+  Session.Flush();
+  NewUnitOfWork();
+  AssertEquals('Calvino', Writers(FAuthors.CreateQuery('select distinct a from TAuthor a join a.Favourites f where f.Title = ''La storia''')));
+  AssertEquals(2, Int(FAuthors.CreateQuery('from TAuthor a where a.Born is null or a.Note is null').Count() - 2));
 end;
 
 procedure TPasbernateTests.TheSessionOnSqlite;
