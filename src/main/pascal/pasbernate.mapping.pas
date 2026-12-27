@@ -43,6 +43,7 @@ type
     FOnlyListed, FReadOnly: Boolean;
     FBooleans, FTrueTexts, FFalseTexts: TList<String>;
     FFormulaNames, FFormulaTexts: TList<String>;
+    FWhere: string;
     function IndexOfBoolean(const Name: string): Int;
     FProperties, FColumns, FSkipped, FEmptyIsNull: TList<String>;
     FQueryNames, FQueryTexts: TList<String>;
@@ -81,6 +82,17 @@ type
          Into.Formula('PriceNow', 'case when :today between {alias}.sale_from and {alias}.sale_to
            then {alias}.sale_price else {alias}.price end'); *)
     procedure Formula(const PropertyName, Sql: string);
+    (* A fixed filter (Hibernate's @Where): a condition every read of the class carries, so that
+       the rows it leaves out do not exist for the class: by key, in searches and queries, as a
+       linked object, as an item of a list. It is written in the query language, on the
+       properties of the class alone, and checked when the mapping is read; a value is a whole
+       number, true or false, anything else a parameter given once for the unit of work, like
+       those of the formulas.
+         Into.Where('OnSale = true and Price >= :least');
+       It does not touch what is written: a row can be saved that the class will not find. Two
+       classes on the same table, one with the filter and one without, see the part and the whole. *)
+    procedure Where(const Sql: string);
+    function WhereText: string;
     { '' if the property is a column. Case-insensitive. }
     function FormulaOf(const PropertyName: string): string;
     function FormulaNames: TList<String>;
@@ -243,6 +255,7 @@ begin
   FEmptyIsNull := TList<String>.Create();
   FAssociations := TList<TOrmAssociation>.Create();
   FReadOnly := False;
+  FWhere := '';
   FBooleans := TList<String>.Create();
   FTrueTexts := TList<String>.Create();
   FFormulaNames := TList<String>.Create();
@@ -412,6 +425,16 @@ begin
   end;
 end;
 
+procedure TOrmMapping.Where(const Sql: string);
+begin
+  FWhere := Sql;
+end;
+
+function TOrmMapping.WhereText: string;
+begin
+  Result := FWhere;
+end;
+
 procedure TOrmMapping.Formula(const PropertyName, Sql: string);
 var
   Index: Int;
@@ -531,6 +554,8 @@ begin
     FOnlyListed := True;
   if Other.FReadOnly then
     FReadOnly := True;
+  if Other.FWhere <> '' then
+    FWhere := Other.FWhere;
   for Index := 0 to Other.FBooleans.Count - 1 do
     BooleanAs(Other.FBooleans[Index], Other.FTrueTexts[Index], Other.FFalseTexts[Index]);
   for Index := 0 to Other.FFormulaNames.Count - 1 do

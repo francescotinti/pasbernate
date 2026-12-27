@@ -202,6 +202,9 @@ initialization
   GEnglish.Add('no-named-query', '%1.NamedQuery: the class %2 declares no query named «%3»');
   GEnglish.Add('session-no-class', 'the session knows no class «%1»: nobody describes it');
   GEnglish.Add('hql-unknown-class', 'query, column %1: there is no class «%2»');
+  GEnglish.Add('where-filter', '%1: the fixed filter «%2»: %3');
+  GEnglish.Add('where-own', 'a fixed filter looks only at the properties of its own class, not through a link');
+  GEnglish.Add('where-value', 'in a fixed filter a value is a whole number, true or false: anything else is a parameter (:name), given once for the unit of work');
   GEnglish.Add('formula-param', 'formula: the parameter «%1» has no value (it is given once for the unit of work: FormulaInteger, FormulaText, FormulaDate)');
   GEnglish.Add('formula-not-stored', '%1: «%2» is computed (Formula): it cannot be the key or the column of a link');
   GEnglish.Add('schema-no-table', '%1: the database «%2» has no table %3');

@@ -128,6 +128,8 @@ type
     procedure TheSession;
     procedure SchemaFromTheClasses;
     procedure Formulas;
+    procedure FixedFilter;
+    function FilterFault(const Text: string): string;
     function Table(Query: TOrmHql): string;
     function Titles(Books: TList<TBook>): string;
     function Refused(const What: string; Given: TBook): string;
@@ -159,6 +161,7 @@ type
     procedure TheSessionOnSqlite;
     procedure SchemaFromTheClassesOnSqlite;
     procedure FormulasOnSqlite;
+    procedure FixedFilterOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -185,6 +188,8 @@ var
   GThroughCascade: Boolean;
   { how the weight of a book is computed ('' = the property is not stored at all) }
   GFormula: string;
+  { the fixed filter of the books ('' = none) }
+  GWhere: string;
 
 constructor TAuthor.Create;
 begin
@@ -345,6 +350,8 @@ begin
     Into.Formula('Weight', GFormula)
   else
     Into.Skip('Weight');
+  if GWhere <> '' then
+    Into.Where(GWhere);
   if GVersion <> '' then
     Into.Version(GVersion);
   if GReadOnly then
@@ -1681,6 +1688,8 @@ begin
   SchemaFromTheClasses();
   Open(Address);
   Formulas();
+  Open(Address);
+  FixedFilter();
   Run('drop table pb_books');
   Run('drop table pb_authors');
   Run('drop table pb_favourites');
@@ -1744,6 +1753,107 @@ procedure TPasbernateTests.NeedOnSqlite;
 begin
   Open(FFolder + '/need.sqlite');
   NeedLoadsTogether();
+end;
+
+function TPasbernateTests.FilterFault(const Text: string): string;
+begin
+  Result := '';
+  GWhere := Text;
+  try
+    try
+      OrmPlanOf(TBook.Create());
+    except
+      on E: EOrmMapping do
+        Result := E.Message;
+    end;
+  finally
+    GWhere := '';
+  end;
+end;
+
+procedure TPasbernateTests.FixedFilterOnSqlite;
+begin
+  Open(FFolder + '/filter.sqlite');
+  FixedFilter();
+end;
+
+{ The fixed filter of a class: the rows it leaves out do not exist for the class, however they are reached. }
+procedure TPasbernateTests.FixedFilter;
+var
+  Found: TList<TObject>;
+  Read: TBook;
+  Calvino: TAuthor;
+  Writers_: TList<TObject>;
+begin
+  SeedAuthors();
+  FBooks.Save(Book('Il barone', 1, 10));
+  FBooks.Save(Book('La storia', 2, 30));
+  FBooks.Save(Book('Marcovaldo', 1, 20));
+  FBooks.Save(Book('Un amore', 3, 5));
+  FConnection.Exec('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  FConnection.Exec('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  GWhere := 'Pages >= :least and AuthorId > 0';
+  try
+    NewUnitOfWork();
+    FBooks.FormulaInteger('least', 20);
+    Found := TList<TObject>.Create();
+    { by key, all, counted }
+    Read := TBook.Create();
+    AssertFalse(FBooks.Get(1, Read));
+    AssertTrue(FBooks.Get(2, Read));
+    AssertFalse(FBooks.Exists(1));
+    AssertTrue(FBooks.Find(4) = nil);
+    FBooks.FindAll(Found);
+    AssertEquals('La storia, Marcovaldo', Names(Found));
+    AssertEquals(2, Int(FBooks.Count()));
+    { searches and their counts }
+    Found.Clear();
+    FBooks.FindFiltered(TOrmExample.Create(nil).WhereInteger('AuthorId', ocEqual, 1), Found);
+    AssertEquals('Marcovaldo', Names(Found));
+    AssertEquals(2, Int(FBooks.CountFiltered(nil)));
+    AssertEquals(50, Int(FBooks.SumOf(nil, 'Pages')));
+    { the query language: the class of the query, a joined list, size and empty, a list through a table }
+    Found.Clear();
+    FBooks.CreateQuery('from TBook b order by b.Title').List(Found);
+    AssertEquals('La storia, Marcovaldo', Names(Found));
+    AssertEquals(1, Int(FBooks.CreateQuery('from TBook b where b.Author.Name = ''Calvino''').Count()));
+    AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery('select distinct a from TAuthor a join a.Books b order by a.Name')));
+    AssertEquals('Buzzati, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a where a.Books is empty order by a.Name')));
+    AssertEquals('Calvino', Writers(FAuthors.CreateQuery('from TAuthor a where size(a.Books) = 1 and a.Name like ''Calv%''')));
+    AssertEquals('Morante', Writers(FAuthors.CreateQuery('from TAuthor a where size(a.Favourites) = 1')));
+    AssertEquals('Morante', Writers(FAuthors.CreateQuery('select distinct a from TAuthor a join a.Favourites f where f.Pages > 0')));
+    { the lists of the linked objects: one to many and many to many }
+    Calvino := TAuthor(FAuthors.CreateQuery('from TAuthor a join fetch a.Books where a.Name = ''Calvino''').First());
+    AssertEquals(1, Calvino.Books.Count);
+    AssertEquals('Marcovaldo', Calvino.Books[0].Title);
+    Writers_ := TList<TObject>.Create();
+    FAuthors.CreateQuery('from TAuthor a where a.Name = ''Morante''').List(Writers_);
+    FAuthors.LoadChildren(Writers_[0], 'Favourites');
+    AssertEquals(1, TAuthor(Writers_[0]).Favourites.Count);
+    AssertEquals('Marcovaldo', TAuthor(Writers_[0]).Favourites[0].Title);
+    { what is written is written: a row the class does not see can be saved, and updated }
+    Read := Book('Racconto', 1, 3);
+    AssertTrue(FBooks.Save(Read) > 0);
+    Read.Pages := 4;
+    AssertTrue(FBooks.Update(Read));
+    AssertEquals(2, Int(FBooks.Count()));
+    FBooks.FormulaInteger('least', 1);
+    AssertEquals(5, Int(FBooks.Count()));
+  finally
+    GWhere := '';
+  end;
+  { without the filter, as before }
+  NewUnitOfWork();
+  AssertEquals(5, Int(FBooks.Count()));
+  { read and checked with the mapping: what does not hold is said there, with the text and the column }
+  AssertEquals('TBook: the fixed filter «from TBook where Pagine > 1»: query, column 18: the class TBook has no property «Pagine»', FilterFault('Pagine > 1'));
+  AssertEquals('TBook: the fixed filter «from TBook where Title = ''x''»: in a fixed filter a value is a whole number, true or false: anything else is a parameter (:name), given once for the unit of work',
+    FilterFault('Title = ''x'''));
+  AssertEquals('TBook: the fixed filter «from TBook where Author.Name = :name»: a fixed filter looks only at the properties of its own class, not through a link',
+    FilterFault('Author.Name = :name'));
+  AssertEquals('TBook: the fixed filter «from TBook where Pages >»: query, column 25: expected a value (a property, a number, a text, a parameter), found the end of the query',
+    FilterFault('Pages >'));
+  AssertEquals('', FilterFault('Title = :title and (Pages between 1 and 10 or AuthorId is null)'));
 end;
 
 procedure TPasbernateTests.FormulasOnSqlite;

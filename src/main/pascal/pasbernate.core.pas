@@ -87,6 +87,8 @@ type
     Queries: TList<THqlStatement>;
     { rows of this class are only read: every write is refused, and the session never writes them }
     ReadOnly: Boolean;
+    { the fixed filter of the class, as SQL kept like a formula ('' if there is none) }
+    Where: string;
     { all of them, key included, in the order of the properties of the class }
     Columns: TList<TOrmColumn>;
     { 'id, name, price_cents' }
@@ -397,6 +399,7 @@ type
     { Like Get, but the row must exist: otherwise the host's "row not found" error. }
     procedure Load(KeyValue: Int64; Target: TObject);
     function Exists(KeyValue: Int64): Boolean;
+    function RowThere(KeyValue: Int64; Seen: Boolean): Boolean;
     { All the rows, in key order, added to Into. }
     procedure FindAll(Into: TList<TObject>);
     function Count: Int64;
@@ -620,6 +623,8 @@ type
     FTables: TList<THqlTable>;
     FBound: TList<TOrmBound>;
     FChecking: Boolean;
+    { translating the fixed filter of a class: values are written in the text, parameters are those of the formulas }
+    FFilter: Boolean;
     FNoAggregates: Boolean;
     { the lists asked with "join fetch", and the conditions of those asked without "left" }
     FListFetches: TList<String>;
@@ -654,6 +659,10 @@ type
     constructor Create(Dao: TOrmDao; Statement: THqlStatement; Dialect: TOrmDialect);
     { A query that can only be checked (Check): there is no DAO, hence no database. }
     constructor CreateToCheck(Plan: TOrmPlan; Statement: THqlStatement);
+    (* The condition of the statement as the fixed filter of its class: SQL with the columns
+       written {alias}.column and the parameters as those of the formulas. Only the properties of
+       the class itself; a value is a whole number, true or false. *)
+    function FilterSql: string;
     function SetText(const Name, Value: string): TOrmHql;
     function SetInteger(const Name: string; Value: Int64): TOrmHql;
     function SetFloat(const Name: string; Value: Float64): TOrmHql;
@@ -743,6 +752,21 @@ begin
     Result := Prefix + Column.Column
   else
     Result := '(' + Replaced(Column.Formula, '{alias}.', Prefix) + ')';
+end;
+
+{ The fixed filter of the class for a table under that prefix: '' if the class has none. }
+function OrmFilterSql(Plan: TOrmPlan; const Prefix: string): string;
+begin
+  Result := '';
+  if Plan.Where <> '' then
+    Result := '(' + Replaced(Plan.Where, '{alias}.', Prefix) + ')';
+end;
+
+function OrmAndFilter(Plan: TOrmPlan; const Prefix: string): string;
+begin
+  Result := '';
+  if Plan.Where <> '' then
+    Result := ' and ' + OrmFilterSql(Plan, Prefix);
 end;
 
 function OrmSelectList(Plan: TOrmPlan; const Prefix, NamePrefix: string): string;
@@ -1028,6 +1052,7 @@ begin
   if Result.Key.Prop.Kind <> okInteger then
     raise OrmFault('key-not-integer', [Title, Result.Key.Prop.Name]);
   Result.ReadOnly := Declared.IsReadOnly();
+  Result.Where := '';
   Result.Version := nil;
   if Declared.VersionName() <> '' then
   begin
@@ -1049,6 +1074,17 @@ begin
         raise OrmFault('named-query', [Title, Declared.QueryNames()[Index], E.Message]);
     end;
     Result.QueryNames.Add(Declared.QueryNames()[Index]);
+  end;
+  { the fixed filter: a condition of the query language on the class alone, read and checked here }
+  if Declared.WhereText() <> '' then
+  begin
+    Title := 'from ' + Result.TypeName + ' where ' + Declared.WhereText();
+    try
+      Result.Where := TOrmHql.CreateToCheck(Result, HqlParse(Title)).FilterSql();
+    except
+      on E: EOrmMapping do
+        raise OrmFault('where-filter', [Result.TypeName, Title, E.Message]);
+    end;
   end;
 end;
 
@@ -1536,7 +1572,7 @@ begin
   begin
     Join := Query.Joins[Index];
     Result := Result + ' left join ' + Join.Related.Table + ' ' + Join.Alias + ' on ' + Join.Alias + '.' + Join.Related.Key.Column
-      + ' = t0.' + ColumnFor(Join.Link.By, Join.Link.Nested.Name).Column;
+      + ' = t0.' + ColumnFor(Join.Link.By, Join.Link.Nested.Name).Column + OrmAndFilter(Join.Related, Join.Alias + '.');
   end;
 end;
 
@@ -1606,8 +1642,14 @@ var
 begin
   Result := '';
   if Example = nil then
+  begin
+    if Plan().Where <> '' then
+      Result := ' where ' + OrmFilterSql(Plan(), Query.MainPrefix());
     Exit;
+  end;
   Parts := TList<String>.Create();
+  if Plan().Where <> '' then
+    Parts.Add(OrmFilterSql(Plan(), Query.MainPrefix()));
   if Example.Sample() <> nil then
   begin
     NeedSameClass(Example.Sample(), 'FindFiltered');
@@ -2054,6 +2096,7 @@ begin
   FFirst := 0;
   FMax := -1;
   FChecking := False;
+  FFilter := False;
 end;
 
 constructor TOrmHql.CreateToCheck(Plan: TOrmPlan; Statement: THqlStatement);
@@ -2067,6 +2110,7 @@ begin
   FFirst := 0;
   FMax := -1;
   FChecking := False;
+  FFilter := False;
 end;
 
 function TOrmHql.Stop(const Fault: string; At: Int; const First, Second: string): EOrmMapping;
@@ -2192,7 +2236,7 @@ begin
   Result.Fetched := False;
   { a path with dots never loses a row: a left join }
   Result.JoinSql := ' left join ' + Result.Plan.Table + ' ' + Result.Alias + ' on ' + Result.Alias + '.' + Result.Plan.Key.Column
-    + ' = ' + Parent.Alias + '.' + Parent.Plan.ColumnOf(Link.By).Column;
+    + ' = ' + Parent.Alias + '.' + Parent.Plan.ColumnOf(Link.By).Column + OrmAndFilter(Result.Plan, Result.Alias + '.');
   FTables.Add(Result);
 end;
 
@@ -2249,12 +2293,17 @@ begin
   LinkAt(Node, Owner, Link);
   if not Link.IsList then
     raise Stop('hql-not-list', Node.Position, Link.Nested.Name, '');
-  if Link.Through <> '' then
+  Related := RelatedPlan(Owner.Plan, Link, RelatedClass);
+  if (Link.Through <> '') and (Related.Where = '') then
     Exit('(select ' + What + ' from ' + Link.Through + ' e where e.' + Link.OwnColumn + ' = ' + Owner.Alias + '.'
       + Owner.Plan.Key.Column + ')');
-  Related := RelatedPlan(Owner.Plan, Link, RelatedClass);
+  { the items the class of the list does not see are not items }
+  if Link.Through <> '' then
+    Exit('(select ' + What + ' from ' + Link.Through + ' e join ' + Related.Table + ' ei on ei.' + Related.Key.Column + ' = e.'
+      + Link.OtherColumn + ' where e.' + Link.OwnColumn + ' = ' + Owner.Alias + '.' + Owner.Plan.Key.Column
+      + OrmAndFilter(Related, 'ei.') + ')');
   Result := '(select ' + What + ' from ' + Related.Table + ' e where e.' + Related.ColumnOf(Link.By).Column + ' = ' + Owner.Alias
-    + '.' + Owner.Plan.Key.Column + ')';
+    + '.' + Owner.Plan.Key.Column + OrmAndFilter(Related, 'e.') + ')';
 end;
 
 { A join written in the query: a linked object, or the items of a list (one row per item). }
@@ -2325,6 +2374,7 @@ begin
       + Owner.Plan.Key.Column + Word + Table.Plan.Table + ' ' + Table.Alias + ' on ' + Table.Alias + '.' + Table.Plan.Key.Column
       + ' = ' + Middle + '.' + Link.OtherColumn;
   end;
+  Table.JoinSql := Table.JoinSql + OrmAndFilter(Table.Plan, Table.Alias + '.');
   FTables.Add(Table);
   if Join.Extra <> nil then
   begin
@@ -2420,7 +2470,11 @@ begin
     Exit(Piece.Sql);
   { while checking, a parameter has no value yet: it goes with anything }
   if Piece.Kind = okOther then
+  begin
+    if FFilter then
+      Exit(':formula_' + Piece.Sql);
     Exit(':h');
+  end;
   Kind := Piece.Kind;
   Value := Piece.Value;
   if (Against <> nil) and not Against.IsValue then
@@ -2437,6 +2491,14 @@ begin
       Value := StoredValue(Against.Column, Value);
       Kind := StoredKind(Against.Column);
     end;
+  end;
+  if FFilter then
+  begin
+    { a fixed filter has no statement of its own to bind values to: they are written in the text,
+      so only what cannot be anything but a number }
+    if (Kind = okInteger) or (Kind = okBoolean) then
+      Exit(IntToStr(Value.IntValue));
+    raise OrmFault('where-value', []);
   end;
   Item := TOrmBound.Create();
   Item.Param := 'h' + IntToStr(FBound.Count);
@@ -2503,6 +2565,7 @@ begin
     hnParam:
       begin
         Result.IsValue := True;
+        Result.Sql := Node.Text;
         Item := nil;
         for Index := 0 to FValues.Count - 1 do
           if FValues[Index].Param = Node.Text then
@@ -2799,6 +2862,12 @@ begin
   for Index := 0 to FStatement.Joins.Count - 1 do
     JoinOf(FStatement.Joins[Index]);
   Conditions := FFetchConditions;
+  if FPlan.Where <> '' then
+  begin
+    if Conditions <> '' then
+      Conditions := Conditions + ' and ';
+    Conditions := Conditions + OrmFilterSql(FPlan, 't0.');
+  end;
   if FStatement.Where <> nil then
   begin
     if Conditions <> '' then
@@ -2894,6 +2963,24 @@ begin
   if FStatement.Distinct then
     Selected := 'distinct ' + Selected;
   Result := 'select ' + Selected + Extra + From + Conditions + Grouping + Order;
+end;
+
+function TOrmHql.FilterSql: string;
+var
+  Start: string;
+begin
+  FChecking := True;
+  FFilter := True;
+  try
+    Result := Translated(True);
+  finally
+    FChecking := False;
+    FFilter := False;
+  end;
+  if FTables.Count > 1 then
+    raise OrmFault('where-own', []);
+  Start := 'select count(*) as row_count from ' + FPlan.Table + ' t0 where ';
+  Result := Replaced(Copy(Result, Length(Start), Length(Result) - Length(Start)), 't0.', '{alias}.');
 end;
 
 procedure TOrmHql.Check;
@@ -3399,7 +3486,7 @@ begin
     end;
     try
       PrepareSql(Db(), Related.Database, 'select ' + OrmSelectList(Related, '', '') + ' from ' + Related.Table + ' where ' + Match.Column
-        + ' in (' + Marks + ') order by ' + Order);
+        + ' in (' + Marks + ')' + OrmAndFilter(Related, '') + ' order by ' + Order);
       for Index := Start to Last do
         Db().ParamInteger('k' + IntToStr(Index - Start), Keys[Index]);
       while not Db().EOF() do
@@ -3449,7 +3536,7 @@ begin
     try
       PrepareSql(Db(), Related.Database, 'select ' + Selected + ', j.' + Link.OwnColumn + ' as link_owner from ' + Related.Table
         + ' r join ' + Link.Through + ' j on j.' + Link.OtherColumn + ' = r.' + Related.Key.Column + ' where j.' + Link.OwnColumn
-        + ' in (' + Marks + ') order by ' + Order);
+        + ' in (' + Marks + ')' + OrmAndFilter(Related, 'r.') + ' order by ' + Order);
       for Index := Start to Last do
         Db().ParamInteger('k' + IntToStr(Index - Start), Keys[Index]);
       while not Db().EOF() do
@@ -4372,7 +4459,8 @@ begin
   NeedSameClass(Target, 'Get');
   Result := False;
   try
-    PrepareSql(Db(), Plan().Database, 'select ' + OrmSelectList(Plan(), '', '') + ' from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k');
+    PrepareSql(Db(), Plan().Database, 'select ' + OrmSelectList(Plan(), '', '') + ' from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k'
+      + OrmAndFilter(Plan(), ''));
     Db().ParamInteger('k', KeyValue);
     Result := not Db().EOF();
     if Result then
@@ -4394,9 +4482,21 @@ end;
 
 function TOrmDao.Exists(KeyValue: Int64): Boolean;
 begin
+  Result := RowThere(KeyValue, True);
+end;
+
+{ Whether the row is in the table; Seen: only if the class sees it (its fixed filter). A write
+  asks without the filter: what it wrote is there even if the class does not find it. }
+function TOrmDao.RowThere(KeyValue: Int64; Seen: Boolean): Boolean;
+var
+  Filter: string;
+begin
   Result := False;
+  Filter := '';
+  if Seen then
+    Filter := OrmAndFilter(Plan(), '');
   try
-    PrepareSql(Db(), Plan().Database, 'select ' + Plan().Key.Column + ' from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k');
+    PrepareSql(Db(), Plan().Database, 'select ' + Plan().Key.Column + ' from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k' + Filter);
     Db().ParamInteger('k', KeyValue);
     Result := not Db().EOF();
   except
@@ -4413,7 +4513,8 @@ var
   Entity: TObject;
 begin
   try
-    PrepareSql(Db(), Plan().Database, 'select ' + OrmSelectList(Plan(), '', '') + ' from ' + Plan().Table + ' order by ' + Plan().Key.Column);
+    PrepareSql(Db(), Plan().Database, 'select ' + OrmSelectList(Plan(), '', '') + ' from ' + Plan().Table + WhereOf(TOrmQuery.Create(), nil, nil)
+      + ' order by ' + Plan().Key.Column);
     while not Db().EOF() do
     begin
       Entity := NewEntity();
@@ -4434,7 +4535,7 @@ function TOrmDao.Count: Int64;
 begin
   Result := 0;
   try
-    PrepareSql(Db(), Plan().Database, 'select count(*) as row_count from ' + Plan().Table);
+    PrepareSql(Db(), Plan().Database, 'select count(*) as row_count from ' + Plan().Table + WhereOf(TOrmQuery.Create(), nil, nil));
     Result := Db().FieldInt('row_count');
   except
     on E: Exception do
@@ -4484,7 +4585,7 @@ begin
   end;
   { a key-only table has nothing to update: it is enough to know whether the row exists }
   if Pairs = '' then
-    Exit(Exists(KeyOf(Entity)));
+    Exit(RowThere(KeyOf(Entity), False));
   try
     PrepareSql(Db(), Plan().Database, 'update ' + Plan().Table + ' set ' + Pairs + ' where ' + Condition);
     for Index := 0 to Plan().Columns.Count - 1 do
@@ -4514,7 +4615,7 @@ begin
       OrmStore(Entity, Plan().Version.Prop, OrmInteger(ReadVersion + 1));
     Exit;
   end;
-  Result := Exists(KeyOf(Entity));
+  Result := RowThere(KeyOf(Entity), False);
   { with a version a write always changes the row: zero means someone else wrote first }
   if Result and (Plan().Version <> nil) then
     Db().Stale(OrmFaultText('row-stale', [Plan().TypeName, Plan().Key.Column, IntToStr(KeyOf(Entity)), IntToStr(ReadVersion)]));

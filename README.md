@@ -372,6 +372,23 @@ through a join. A parameter (`:today`) takes the value given with `FormulaIntege
 unit of work. A read that meets a formula whose parameter has no value is an error that names it.
 The key, the version and the column of a link cannot be formulas.
 
+### A fixed filter: `Where`
+
+A condition every read of the class carries: Hibernate's `@Where`.
+
+    Into.Where('OnSale = true and Price >= :least');
+
+The rows it leaves out do not exist for the class, however they are reached: by key (`Get`, `Find`,
+`Exists`), in searches, counts and queries, as a linked object (it reads as none), as an item of a
+list, in `size()` and `is empty`. It does not touch what is written: a row the class will not find
+can be saved and updated. Two classes on the same table, one with the filter and one without, see
+the part and the whole.
+
+It is written in the query language, on the properties of the class alone (formulas included, no
+links), and it is read and checked with the mapping: a name that does not exist stops there, with
+the text and the column. A value in it is a whole number, `true` or `false`; anything else is a
+parameter, given once for the unit of work like those of the formulas (`FormulaDate('today', …)`).
+
 ## The descriptor
 
 Hibernate finds the properties of a class by reflection. Blaise has none, so each mapped class needs
@@ -430,7 +447,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (25 tests)
+    ./build.sh            # compiles and runs the tests: OK (26 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary
