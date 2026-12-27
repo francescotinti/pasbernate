@@ -277,9 +277,10 @@ type
     { the links Need has loaded for this object, by lowercase property name: also the ones found
       empty, so that they are not read again }
     Needed: TList<String>;
-    { the managed objects that came from the same search: Need loads a link for all of them with
-      one read. Nil for an object that came alone (Find, Require, Persist) }
-    Batch: TList<TOrmTracked>;
+    { the keys of the managed objects that came from the same search (its own too): Need loads a
+      link for all of them with one read. Nil for an object that came alone (Find, Require,
+      Persist). Keys and not the objects: a list of objects holding each other is never freed }
+    Batch: TList<Int64>;
   end;
 
   { The objects managed during a unit of work (e.g. a web request, or one run of a job): there is
@@ -1849,9 +1850,9 @@ var
   Join: TOrmJoin;
   OwnClass: TOrmClass;
   Inner: Int;
-  Together: TList<TOrmTracked>;
+  Together: TList<Int64>;
 begin
-  Together := TList<TOrmTracked>.Create();
+  Together := TList<Int64>.Create();
   { inside a transaction a query for managed objects must find what has just changed:
     it is written first. Outside it is not: writing happens only when asked (Flush) }
   if Followed and Db().InTransaction(Plan().Database) then
@@ -1905,7 +1906,7 @@ begin
         { the objects of one search stay together: Need loads a link for all of them at once }
         Waiting := Entities().Find(Plan().TypeName, KeyOf(Entity));
         Waiting.Batch := Together;
-        Together.Add(Waiting);
+        Together.Add(Waiting.Key);
       end;
       for Index := 0 to Query.Joins.Count - 1 do
       begin
@@ -1940,10 +1941,10 @@ var
   Value: TOrmValue;
   Column: TOrmColumn;
   Waiting: TOrmTracked;
-  Together: TList<TOrmTracked>;
+  Together: TList<Int64>;
   Whole: string;
 begin
-  Together := TList<TOrmTracked>.Create();
+  Together := TList<Int64>.Create();
   { like Query: inside a transaction what has just changed is written first }
   if Db().InTransaction(Plan().Database) then
     Entities().Flush(Db(), Plan().Database);
@@ -1973,7 +1974,7 @@ begin
       Entity := Adopt(Plan(), Entity);
       Waiting := Entities().Find(Plan().TypeName, KeyOf(Entity));
       Waiting.Batch := Together;
-      Together.Add(Waiting);
+      Together.Add(Waiting.Key);
       { the linked objects of the fetched joins: each to its owner, the row or one read before }
       Read := TList<TObject>.Create();
       for Index := 0 to Fetches.Count - 1 do
@@ -3759,8 +3760,8 @@ begin
   if Found.Batch <> nil then
     for Index := 0 to Found.Batch.Count - 1 do
     begin
-      Other := Found.Batch[Index];
-      if (Other = Found) or Other.Gone or Other.Removed or (Other.Plan.TypeName <> Plan().TypeName) or Has(Other) then
+      Other := Entities().Find(Plan().TypeName, Found.Batch[Index]);
+      if (Other = nil) or (Other = Found) or Other.Gone or Other.Removed or Has(Other) then
         Continue;
       Wanted.Add(Other.Entity);
       Marked.Add(Other);
