@@ -163,6 +163,11 @@ type
 function OrmDeclareMapping(const ClassName: string): TOrmMapping;
 function OrmDeclaredMapping(const ClassName: string): TOrmMapping;
 procedure OrmResetMappings;
+{ A number that changes whenever the declared mappings do: whoever keeps something built from
+  them (the plans) compares it. A mapping changed after it was used is not noticed: call
+  OrmMappingsChanged. }
+function OrmMappingGeneration: Int;
+procedure OrmMappingsChanged;
 
 { PriceCents becomes price_cents, Id id, VATCode vat_code. }
 function OrmColumnName(const PropertyName: string): string;
@@ -175,6 +180,17 @@ implementation
 
 var
   GDeclared: TOrderedDictionary<string, TOrmMapping>;
+  GGeneration: Int;
+
+function OrmMappingGeneration: Int;
+begin
+  Result := GGeneration;
+end;
+
+procedure OrmMappingsChanged;
+begin
+  GGeneration := GGeneration + 1;
+end;
 
 function OrmDeclareMapping(const ClassName: string): TOrmMapping;
 begin
@@ -182,6 +198,7 @@ begin
     GDeclared := TOrderedDictionary<string, TOrmMapping>.Create();
   Result := TOrmMapping.Create();
   GDeclared[LowerCase(ClassName)] := Result;
+  OrmMappingsChanged();
 end;
 
 function OrmDeclaredMapping(const ClassName: string): TOrmMapping;
@@ -196,6 +213,7 @@ end;
 procedure OrmResetMappings;
 begin
   GDeclared := nil;
+  OrmMappingsChanged();
 end;
 
 function OrmColumnName(const PropertyName: string): string;

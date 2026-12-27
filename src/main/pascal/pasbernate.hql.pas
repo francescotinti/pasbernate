@@ -105,6 +105,9 @@ type
     Orders: TList<THqlOrder>;
     { the names of the parameters, lowercase, each once, in order of appearance }
     Params: TList<String>;
+    { for whoever translates it: the state of the mappings it was last found right for (0: never).
+      The only thing written after the reading, and writing it twice does no harm. }
+    CheckedFor: Int;
   end;
 
 { Reads a query. Raises EOrmMapping ('hql-syntax': column, what was expected, what was found). }
@@ -670,6 +673,7 @@ begin
   FSource := Source;
   FNext := 0;
   FStatement := THqlStatement.Create();
+  FStatement.CheckedFor := 0;
   FStatement.Source := Source;
   FStatement.Alias := '';
   FStatement.Where := nil;

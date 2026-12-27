@@ -389,6 +389,23 @@ links), and it is read and checked with the mapping: a name that does not exist 
 the text and the column. A value in it is a whole number, `true` or `false`; anything else is a
 parameter, given once for the unit of work like those of the formulas (`FormulaDate('today', …)`).
 
+## What is kept between units of work
+
+Three things are built once and shared by every thread, behind a lock:
+
+- **the plan of a class** (its mapping read and checked, the filter translated): built the first
+  time the class is used, thrown away when the declared mappings change (`OrmDeclareMapping`,
+  `OrmResetMappings`). A mapping changed *after* it was used is not noticed: declare the mappings at
+  startup, or call `OrmMappingsChanged`;
+- **a query written in the code** (`CreateQuery('from …')`): its text is read once, up to 512
+  different texts. Values belong in parameters: a text with the values written inside is a new text
+  at every call, read every time;
+- **the check of a query** against classes, properties and types: done once for each state of the
+  mappings.
+
+An object of a read-only class keeps no copy of its values (there is nothing to compare when the
+unit of work is flushed), as in Hibernate.
+
 ## The descriptor
 
 Hibernate finds the properties of a class by reflection. Blaise has none, so each mapped class needs

@@ -37,7 +37,7 @@ unit pasbernate.core;
 interface
 
 uses
-  SysUtils, StrUtils, Generics.Collections, DateUtils, pasbernate.faults, pasbernate.mapping, pasbernate.meta, pasbernate.hql;
+  SysUtils, StrUtils, Generics.Collections, DateUtils, basedb.lock, pasbernate.faults, pasbernate.mapping, pasbernate.meta, pasbernate.hql;
 
 type
 
@@ -53,6 +53,8 @@ type
     { a computed property: the SQL the database computes it from ('' for a real column). It is
       read under the name in Column and never written. }
     Formula: string;
+    { 'TBook.Title': how messages call it, composed once }
+    Title: string;
   end;
 
   { An association of the class: the object or list property, and the link. }
@@ -861,6 +863,8 @@ begin
       Result := Links[Index];
 end;
 
+function BuiltPlan(Entity: TObject): TOrmPlan; forward;
+
 { The plan of the class linked by Link. }
 function RelatedPlan(Found: TOrmPlan; Link: TOrmLink; out RelatedClass: TOrmClass): TOrmPlan;
 begin
@@ -870,6 +874,84 @@ begin
   Result := OrmPlanOf(RelatedClass.NewObject());
   if Result = nil then
     raise OrmFault('related-no-table', [Found.TypeName, Link.Nested.Name, Link.Nested.TypeName]);
+end;
+
+(* The plans already built, by class name in lower case: a plan does not change once it is built,
+   and building one costs as much as a small query (and more with a filter, which is translated).
+   Shared by every thread, hence the lock; it is not held while a plan is built, because a plan
+   can ask for another (a filter, a link). They are thrown away when the declared mappings change. *)
+var
+  GPlans: TDictionary<string, TOrmPlan>;
+  GPlansGeneration: Int;
+  GPlansLock: TDbLock;
+
+function OrmPlanOf(Entity: TObject): TOrmPlan;
+var
+  Name: string;
+  Generation: Int;
+begin
+  Name := LowerCase(Entity.ClassName);
+  Result := nil;
+  GPlansLock.Lock();
+  try
+    Generation := OrmMappingGeneration();
+    if (GPlans = nil) or (GPlansGeneration <> Generation) then
+    begin
+      GPlans := TDictionary<string, TOrmPlan>.Create();
+      GPlansGeneration := Generation;
+    end;
+    if not GPlans.TryGetValue(Name, Result) then
+      Result := nil;
+  finally
+    GPlansLock.Unlock();
+  end;
+  if Result <> nil then
+    Exit;
+  Result := BuiltPlan(Entity);
+  if Result = nil then
+    Exit;
+  GPlansLock.Lock();
+  try
+    { built from the mappings as they were when the work began: kept only if they still are }
+    if (GPlansGeneration = Generation) and (OrmMappingGeneration() = Generation) then
+      GPlans[Name] := Result;
+  finally
+    GPlansLock.Unlock();
+  end;
+end;
+
+(* The queries already read, by their text: reading one is tokens and a tree, and the tree does
+   not change once it is built, so the same text is read once for every thread. At most
+   MaxParsedQueries are kept: a program that writes values into its texts (where a parameter
+   belongs) makes a new text at every call, and those are read each time as before. *)
+const
+  MaxParsedQueries = 512;
+
+var
+  GQueries: TDictionary<string, THqlStatement>;
+
+function ParsedQuery(const Text: string): THqlStatement;
+begin
+  Result := nil;
+  GPlansLock.Lock();
+  try
+    if GQueries = nil then
+      GQueries := TDictionary<string, THqlStatement>.Create();
+    if not GQueries.TryGetValue(Text, Result) then
+      Result := nil;
+  finally
+    GPlansLock.Unlock();
+  end;
+  if Result <> nil then
+    Exit;
+  Result := HqlParse(Text);
+  GPlansLock.Lock();
+  try
+    if GQueries.Count < MaxParsedQueries then
+      GQueries[Text] := Result;
+  finally
+    GPlansLock.Unlock();
+  end;
 end;
 
 procedure OrmCheckLinks(Found: TOrmPlan);
@@ -905,7 +987,8 @@ begin
     end;
 end;
 
-function OrmPlanOf(Entity: TObject): TOrmPlan;
+{ The plan of a class, read from its mapping and checked: the work OrmPlanOf does once. }
+function BuiltPlan(Entity: TObject): TOrmPlan;
 var
   Nested: TList<TOrmNested>;
   Wanted: TOrmAssociation;
@@ -971,6 +1054,7 @@ begin
     Item.Column := Declared.ColumnOf(Found.Name);
     if Item.Column = '' then
       Item.Column := OrmColumnName(Found.Name);
+    Item.Title := Title + '.' + Found.Name;
     Item.EmptyIsNull := Declared.IsEmptyNull(Found.Name);
     Item.Formula := FormulaSql(Declared.FormulaOf(Found.Name));
     Item.TrueText := Declared.TrueTextOf(Found.Name);
@@ -1125,7 +1209,7 @@ function TOrmSession.CreateQuery(const Text: string): TOrmHql;
 var
   Statement: THqlStatement;
 begin
-  Statement := HqlParse(Text);
+  Statement := ParsedQuery(Text);
   if OrmClassNamed(Statement.EntityName) = nil then
     raise OrmFault('hql-unknown-class', [IntToStr(Statement.ClassPosition + 1), Statement.EntityName]);
   Result := DaoOf(Statement.EntityName).CreateQueryFor(Statement);
@@ -2080,7 +2164,7 @@ end;
 
 function TOrmDao.CreateQuery(const Text: string): TOrmHql;
 begin
-  Result := CreateQueryFor(HqlParse(Text));
+  Result := CreateQueryFor(ParsedQuery(Text));
 end;
 
 { ---- a query written as text ---- }
@@ -2987,12 +3071,18 @@ procedure TOrmHql.Check;
 begin
   if LowerCase(FStatement.EntityName) <> LowerCase(FPlan.TypeName) then
     raise OrmFault('hql-wrong-class', [FTitle, FStatement.EntityName, FPlan.TypeName]);
+  { classes, properties and types do not change until the mappings do: found right once, a
+    statement is not translated again just to be checked }
+  if (FDao <> nil) and (FStatement.CheckedFor = OrmMappingGeneration() + 1) then
+    Exit;
   FChecking := True;
   try
     Translated(False);
   finally
     FChecking := False;
   end;
+  if FDao <> nil then
+    FStatement.CheckedFor := OrmMappingGeneration() + 1;
 end;
 
 procedure TOrmHql.Rows(Into: TList<TOrmRow>);
@@ -3863,10 +3953,15 @@ var
 begin
   if Found.Plan.Version <> nil then
     Found.ReadVersion := OrmLoad(Found.Entity, Found.Plan.Version.Prop).IntValue;
+  { a read-only class is never written: there is nothing to compare with later (as in Hibernate,
+    where a read-only entity keeps no snapshot) }
+  Found.Snapshot := nil;
+  if Found.Plan.ReadOnly then
+    Exit;
   Found.Snapshot := TList<String>.Create();
   for Index := 0 to Found.Plan.Columns.Count - 1 do
     Found.Snapshot.Add(ValueText(Found.Plan.Columns[Index].Prop.Kind, OrmLoad(Found.Entity, Found.Plan.Columns[Index].Prop),
-      Found.Plan.TypeName + '.' + Found.Plan.Columns[Index].Prop.Name));
+      Found.Plan.Columns[Index].Title));
 end;
 
 { The columns of the plan (by position) whose value is no longer the remembered one. }
@@ -3884,7 +3979,7 @@ begin
     if (Found.Plan.Columns[Index] = Found.Plan.Version) or (Found.Plan.Columns[Index].Formula <> '') then
       Continue;
     if ValueText(Found.Plan.Columns[Index].Prop.Kind, OrmLoad(Found.Entity, Found.Plan.Columns[Index].Prop),
-        Found.Plan.TypeName + '.' + Found.Plan.Columns[Index].Prop.Name) <> Found.Snapshot[Index] then
+        Found.Plan.Columns[Index].Title) <> Found.Snapshot[Index] then
       Result.Add(Index);
   end;
 end;
@@ -4645,4 +4740,6 @@ begin
   end;
 end;
 
+initialization
+  GPlansLock := TDbLock.Create();
 end.

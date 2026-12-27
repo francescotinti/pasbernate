@@ -461,14 +461,23 @@ begin
   FFolder := ExcludeTrailingPathDelimiter(GetTempDir()) + '/pasbernate-' + IntToStr(GetProcessID());
   ForceDirectories(FFolder);
   GCascade := '';
+  OrmMappingsChanged();
   GOrphans := False;
+  OrmMappingsChanged();
   GKeyName := '';
+  OrmMappingsChanged();
   GVersion := '';
+  OrmMappingsChanged();
   GReadOnly := False;
+  OrmMappingsChanged();
   GTrueText := '';
+  OrmMappingsChanged();
   GFalseText := '';
+  OrmMappingsChanged();
   GThrough := 'pb_favourites';
+  OrmMappingsChanged();
   GThroughCascade := False;
+  OrmMappingsChanged();
   FConnection := nil;
   OrmUseTexts(nil);
 end;
@@ -606,6 +615,7 @@ function TPasbernateTests.FaultOf(const BadKey: string): string;
 begin
   Result := '';
   GKeyName := BadKey;
+  OrmMappingsChanged();
   try
     OrmPlanOf(TAuthor.Create());
   except
@@ -613,6 +623,7 @@ begin
       Result := E.Fault + '|' + E.Parts[0] + '|' + E.Parts[1] + '|' + E.Message;
   end;
   GKeyName := '';
+  OrmMappingsChanged();
 end;
 
 procedure TPasbernateTests.FaultsCarryCodeAndParts;
@@ -1070,7 +1081,9 @@ var
   Owner: TAuthor;
 begin
   GCascade := 'all';
+  OrmMappingsChanged();
   GOrphans := True;
+  OrmMappingsChanged();
   NewUnitOfWork();
   { the owner is born, and its books with it, each with the owner's key }
   FDatabase.Transact('main', @CascadeWork);
@@ -1092,7 +1105,9 @@ begin
   AssertEquals(0, Int(Number('select count(*) from pb_books')));
   AssertEquals(0, Int(Number('select count(*) from pb_authors')));
   GCascade := '';
+  OrmMappingsChanged();
   GOrphans := False;
+  OrmMappingsChanged();
 end;
 
 { The message of the "stale" error of a write: Update for a detached object, Flush for a managed one. }
@@ -1241,6 +1256,7 @@ begin
   AssertEquals('TBookDao.NamedQuery: the class TBook declares no query named «shorterThan»', Message);
   { one that does not hold is said where the mappings are checked: with the name of the query }
   GBrokenQuery := 'from TBook b where b.Titel = 1';
+  OrmMappingsChanged();
   Message := '';
   try
     OrmCheckLinks(OrmPlanOf(TBook.Create()));
@@ -1250,6 +1266,7 @@ begin
   end;
   AssertEquals('named-query: TBook: the query «broken»: query, column 20: the class TBook has no property «Titel»', Message);
   GBrokenQuery := 'from TBook where';
+  OrmMappingsChanged();
   Message := '';
   try
     OrmPlanOf(TBook.Create());
@@ -1258,6 +1275,7 @@ begin
       Message := E.Message;
   end;
   GBrokenQuery := '';
+  OrmMappingsChanged();
   AssertEquals('TBook: the query «broken»: query, column 17: expected a value (a property, a number, a text, a parameter), found the end of the query',
     Message);
   { what does not hold is said with the column }
@@ -1463,13 +1481,17 @@ begin
   AssertEquals(3, Int(Number('select count(*) from pb_books')));
   { declarations that do not stand }
   GThrough := 'no; drop';
+  OrmMappingsChanged();
   NewUnitOfWork();
   AssertEquals('bad-through|TAuthor|Favourites|TAuthor.Favourites: the table in the middle and its two columns must be SQL names (letters, digits and underscores)',
     FaultOf(''));
   GThrough := 'pb_favourites';
+  OrmMappingsChanged();
   GThroughCascade := True;
+  OrmMappingsChanged();
   AssertEquals('through-no-cascade|TAuthor|Favourites|TAuthor.Favourites: a many-to-many list has no cascade: its items are never written', FaultOf(''));
   GThroughCascade := False;
+  OrmMappingsChanged();
 end;
 
 { The message of a write refused on a read-only class. }
@@ -1503,6 +1525,7 @@ begin
   { read-only: nothing writes, by hand or through the session }
   Run('insert into pb_books (title, author_id, pages) values (''Fixed'', 0, 10)');
   GReadOnly := True;
+  OrmMappingsChanged();
   NewUnitOfWork();
   Fixed := TBook(FBooks.Require(1));
   AssertEquals('Fixed', Fixed.Title);
@@ -1516,9 +1539,12 @@ begin
   AssertEquals(1, Int(Number('select count(*) from pb_books')));
   AssertEquals(1, Int(Number('select count(*) from pb_books where title = ''Fixed''')));
   GReadOnly := False;
+  OrmMappingsChanged();
   { a Boolean as two texts: written, read, searched, counted }
   GTrueText := 'Y';
+  OrmMappingsChanged();
   GFalseText := 'N';
+  OrmMappingsChanged();
   NewUnitOfWork();
   AssertTrue(FAuthors.Save(Author('Calvino', 1923, 4.8)) > 0);
   Read := Author('Morante', 1912, 4.5);
@@ -1555,6 +1581,7 @@ begin
   AssertFalse(Read.Active);
   { two texts that cannot be told apart }
   GFalseText := 'Y';
+  OrmMappingsChanged();
   NewUnitOfWork();
   Message := '';
   try
@@ -1565,7 +1592,9 @@ begin
   end;
   AssertEquals('TAuthor: «Active» is stored as text: it must be a Boolean, with two different texts, neither empty', Message);
   GTrueText := '';
+  OrmMappingsChanged();
   GFalseText := '';
+  OrmMappingsChanged();
 end;
 
 { Optimistic locking: the pages of a book play the version. }
@@ -1575,6 +1604,7 @@ var
   Message: string;
 begin
   GVersion := 'Pages';
+  OrmMappingsChanged();
   NewUnitOfWork();
   AssertTrue(FBooks.Save(Book('Il barone rampante', 0, 0)) > 0);
   AssertTrue(FBooks.Save(Book('Il visconte dimezzato', 0, 7)) > 0);
@@ -1640,6 +1670,7 @@ begin
   AssertEquals(1, FBooks.Flush());
   { a version that cannot be one }
   GVersion := 'Title';
+  OrmMappingsChanged();
   NewUnitOfWork();
   Message := '';
   try
@@ -1650,6 +1681,7 @@ begin
   end;
   AssertEquals('TBook: the version «Title» must be an integer column, not the key, never NULL', Message);
   GVersion := '';
+  OrmMappingsChanged();
 end;
 
 procedure TPasbernateTests.OnServer(const Address: string);
@@ -1759,6 +1791,7 @@ function TPasbernateTests.FilterFault(const Text: string): string;
 begin
   Result := '';
   GWhere := Text;
+  OrmMappingsChanged();
   try
     try
       OrmPlanOf(TBook.Create());
@@ -1768,6 +1801,7 @@ begin
     end;
   finally
     GWhere := '';
+    OrmMappingsChanged();
   end;
 end;
 
@@ -1793,6 +1827,7 @@ begin
   FConnection.Exec('insert into pb_favourites (author_id, book_id) values (2, 1)');
   FConnection.Exec('insert into pb_favourites (author_id, book_id) values (2, 3)');
   GWhere := 'Pages >= :least and AuthorId > 0';
+  OrmMappingsChanged();
   try
     NewUnitOfWork();
     FBooks.FormulaInteger('least', 20);
@@ -1841,6 +1876,7 @@ begin
     AssertEquals(5, Int(FBooks.Count()));
   finally
     GWhere := '';
+    OrmMappingsChanged();
   end;
   { without the filter, as before }
   NewUnitOfWork();
@@ -1876,6 +1912,7 @@ begin
   FBooks.Save(Book('La storia', 2, 30));
   FBooks.Save(Book('Marcovaldo', 1, 20));
   GFormula := 'case when {alias}.pages >= :thick then {alias}.pages * 2 else {alias}.pages end';
+  OrmMappingsChanged();
   try
     NewUnitOfWork();
     AssertEquals('id, title, author_id, pages, weight', OrmPlanOf(TBook.Create()).ColumnList());
@@ -1942,8 +1979,10 @@ begin
     AssertEquals(0, OrmSchemaGaps(FDatabase, Names).Count);
     { a formula cannot be what a link goes through }
     GFormula := '';
+    OrmMappingsChanged();
   finally
     GFormula := '';
+    OrmMappingsChanged();
   end;
 end;
 
