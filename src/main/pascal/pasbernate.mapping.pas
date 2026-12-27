@@ -42,6 +42,7 @@ type
     FTable, FDatabase, FKey, FVersion: string;
     FOnlyListed, FReadOnly: Boolean;
     FBooleans, FTrueTexts, FFalseTexts: TList<String>;
+    FFormulaNames, FFormulaTexts: TList<String>;
     function IndexOfBoolean(const Name: string): Int;
     FProperties, FColumns, FSkipped, FEmptyIsNull: TList<String>;
     FQueryNames, FQueryTexts: TList<String>;
@@ -73,6 +74,16 @@ type
     { A Boolean property stored as text: BooleanAs('Active', 'Y', 'N'). A text that is neither
       reads as false. It is Hibernate's yes_no / true_false type. }
     procedure BooleanAs(const PropertyName, TrueText, FalseText: string);
+    (* A computed property (Hibernate's @Formula): it has no column, the database computes it at
+       every read from this piece of SQL, and it is never written. The columns of the class's own
+       table are written as {alias}.column; a parameter (:today) takes the value the unit of work
+       was given (Dao.FormulaDate('today', …)). It can be used in conditions and in orders.
+         Into.Formula('PriceNow', 'case when :today between {alias}.sale_from and {alias}.sale_to
+           then {alias}.sale_price else {alias}.price end'); *)
+    procedure Formula(const PropertyName, Sql: string);
+    { '' if the property is a column. Case-insensitive. }
+    function FormulaOf(const PropertyName: string): string;
+    function FormulaNames: TList<String>;
     { '' if the property is not stored as text. Case-insensitive. }
     function TrueTextOf(const PropertyName: string): string;
     function FalseTextOf(const PropertyName: string): string;
@@ -234,6 +245,8 @@ begin
   FReadOnly := False;
   FBooleans := TList<String>.Create();
   FTrueTexts := TList<String>.Create();
+  FFormulaNames := TList<String>.Create();
+  FFormulaTexts := TList<String>.Create();
   FFalseTexts := TList<String>.Create();
   FQueryNames := TList<String>.Create();
   FQueryTexts := TList<String>.Create();
@@ -399,6 +412,35 @@ begin
   end;
 end;
 
+procedure TOrmMapping.Formula(const PropertyName, Sql: string);
+var
+  Index: Int;
+begin
+  for Index := 0 to FFormulaNames.Count - 1 do
+    if LowerCase(FFormulaNames[Index]) = LowerCase(PropertyName) then
+    begin
+      FFormulaTexts[Index] := Sql;
+      Exit;
+    end;
+  FFormulaNames.Add(PropertyName);
+  FFormulaTexts.Add(Sql);
+end;
+
+function TOrmMapping.FormulaOf(const PropertyName: string): string;
+var
+  Index: Int;
+begin
+  Result := '';
+  for Index := 0 to FFormulaNames.Count - 1 do
+    if LowerCase(FFormulaNames[Index]) = LowerCase(PropertyName) then
+      Result := FFormulaTexts[Index];
+end;
+
+function TOrmMapping.FormulaNames: TList<String>;
+begin
+  Result := FFormulaNames;
+end;
+
 function TOrmMapping.TrueTextOf(const PropertyName: string): string;
 begin
   Result := '';
@@ -491,6 +533,8 @@ begin
     FReadOnly := True;
   for Index := 0 to Other.FBooleans.Count - 1 do
     BooleanAs(Other.FBooleans[Index], Other.FTrueTexts[Index], Other.FFalseTexts[Index]);
+  for Index := 0 to Other.FFormulaNames.Count - 1 do
+    Formula(Other.FFormulaNames[Index], Other.FFormulaTexts[Index]);
   for Index := 0 to Other.FProperties.Count - 1 do
     Column(Other.FProperties[Index], Other.FColumns[Index]);
   for Index := 0 to Other.FSkipped.Count - 1 do

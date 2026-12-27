@@ -350,6 +350,28 @@ A read-only class is read as any other (`Get`, `Find`, queries, `Fetch`); `Save`
 Boolean stored as text is written, read, searched (`WhereBoolean`, the sample object) and counted
 (`CountBy`) as a Boolean; a text in the column that is neither of the two reads as false.
 
+### Computed properties: `Formula`
+
+A property the database computes at every read, with no column of its own: Hibernate's `@Formula`.
+
+    Into.Formula('PriceNow', 'case when :today between {alias}.sale_from and {alias}.sale_to '
+      + 'then {alias}.sale_price else {alias}.price end');
+
+    Products.FormulaDate('today', Today);        { once, for the whole unit of work }
+    Products.CreateQuery('from TProduct p where p.PriceNow < 1000 order by p.PriceNow').List(Found);
+
+It is read with every row, however the row is reached (`Get`, `Find`, a search, a query, a linked
+object or list), and it can be used wherever a property can: criteria, orders, `SumOf`, the query
+language. It is never written: a value put in the object is ignored by `Save`, `Update` and the
+session, and it is not a column for the schema.
+
+The text is SQL, yours, for your database. The columns of the class's own table are written
+`{alias}.column`: the ORM puts the right table name in front, also when the class is reached
+through a join. A parameter (`:today`) takes the value given with `FormulaInteger`, `FormulaText`,
+`FormulaDate` (or `FormulaParam`) on any DAO or on the session: it holds for every DAO of the same
+unit of work. A read that meets a formula whose parameter has no value is an error that names it.
+The key, the version and the column of a link cannot be formulas.
+
 ## The descriptor
 
 Hibernate finds the properties of a class by reflection. Blaise has none, so each mapped class needs
@@ -408,7 +430,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (24 tests)
+    ./build.sh            # compiles and runs the tests: OK (25 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

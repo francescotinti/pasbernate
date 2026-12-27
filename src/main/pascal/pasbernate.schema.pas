@@ -176,7 +176,8 @@ begin
       raise OrmFault('schema-not-entity', [TypeNames[Index]]);
     Wanted := TList<String>.Create();
     for Inner := 0 to Plan.Columns.Count - 1 do
-      Wanted.Add(Plan.Columns[Inner].Column);
+      if Plan.Columns[Inner].Formula = '' then
+        Wanted.Add(Plan.Columns[Inner].Column);
     Look('', Plan.Table, Wanted);
     for Inner := 0 to Plan.Links.Count - 1 do
     begin
@@ -368,6 +369,9 @@ begin
     for Inner := 0 to Plan.Columns.Count - 1 do
     begin
       Column := Plan.Columns[Inner];
+      { what is computed has no column }
+      if Column.Formula <> '' then
+        Continue;
       ColumnType := OrmColumnType(Column, Column = Plan.Key, Dialect);
       Position := Table.Columns.IndexOf(LowerCase(Column.Column));
       if Position < 0 then

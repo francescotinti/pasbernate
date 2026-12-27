@@ -50,6 +50,9 @@ type
     EmptyIsNull: Boolean;
     { a Boolean stored as text: the two texts ('' and '' if it is stored as a number) }
     TrueText, FalseText: string;
+    { a computed property: the SQL the database computes it from ('' for a real column). It is
+      read under the name in Column and never written. }
+    Formula: string;
   end;
 
   { An association of the class: the object or list property, and the link. }
@@ -284,6 +287,7 @@ type
     { the same ones, in the order in which they became managed }
     FAll: TList<TOrmTracked>;
     FCount: Int;
+    FFormulaValues: TDictionary<string, TOrmBound>;
     function ChangedColumns(Found: TOrmTracked): TList<Int>;
     function CascadeLink(Db: TOrmDatabase; Found: TOrmTracked; Link: TOrmLink): Int;
     procedure RemoveChildren(Db: TOrmDatabase; Found: TOrmTracked);
@@ -293,6 +297,9 @@ type
     function NameOf(const TypeName: string; Key: Int64): string;
   public
     constructor Create;
+    { The values of the parameters of the formulas, for the whole unit of work. }
+    procedure SetFormulaValue(const Name: string; Kind: TOrmKind; const Value: TOrmValue);
+    function FormulaValue(const Name: string): TOrmBound;
     { Nil if that row is not managed. }
     function Find(const TypeName: string; Key: Int64): TOrmTracked;
     function Track(Plan: TOrmPlan; Entity: TObject; Key: Int64): TOrmTracked;
@@ -430,6 +437,13 @@ type
     function CreateQueryFor(Statement: THqlStatement): TOrmHql;
     { A query the class declares with a name (Mapping.NamedQuery): read once, with the mapping. }
     function NamedQuery(const Name: string): TOrmHql;
+    { The value of a parameter of the formulas (Mapping.Formula: ":today"), given once: it holds
+      for every DAO and every query of the same unit of work, until it is given again. A read
+      that meets a formula whose parameter has no value is an error. }
+    procedure FormulaParam(const Name: string; Kind: TOrmKind; const Value: TOrmValue);
+    procedure FormulaInteger(const Name: string; Value: Int64);
+    procedure FormulaText(const Name, Value: string);
+    procedure FormulaDate(const Name: string; const Value: TDate);
     { The same for all the objects of a list, with a single read (not one per object).
       Each object receives its own copy, even when the linked object is the same. }
     procedure LoadReferences(Entities: TList<TObject>; const PropertyName: string);
@@ -524,6 +538,11 @@ type
     function CreateQuery(const Text: string): TOrmHql;
     { A query the class declares with a name (Mapping.NamedQuery). }
     function NamedQuery(const TypeName, Name: string): TOrmHql;
+    { The value of a parameter of the formulas, for the whole unit of work (see TOrmDao). }
+    procedure FormulaParam(const Name: string; Kind: TOrmKind; const Value: TOrmValue);
+    procedure FormulaInteger(const Name: string; Value: Int64);
+    procedure FormulaText(const Name, Value: string);
+    procedure FormulaDate(const Name: string; const Value: TDate);
     { The object of that row, the same at every call; nil if the row is not there (Hibernate's get). }
     function Get(const TypeName: string; Key: Int64): TObject;
     { Like Get, but the row must be there: the host's "row not found" error otherwise. }
@@ -676,6 +695,115 @@ function RelatedPlan(Found: TOrmPlan; Link: TOrmLink; out RelatedClass: TOrmClas
 
 implementation
 
+procedure BindKind(Db: TOrmDatabase; const Param: string; Kind: TOrmKind; const Value: TOrmValue; const What: string); forward;
+
+function IsNameByte(Value: Byte): Boolean;
+begin
+  Result := ((Value >= 48) and (Value <= 57)) or ((Value >= 65) and (Value <= 90)) or ((Value >= 97) and (Value <= 122)) or (Value = 95);
+end;
+
+{ The text of a formula as it is kept: every parameter (:today) takes a name of its own
+  (:formula_today), so that it cannot be mistaken for those of the statement around it. A cast
+  written with two colons (x::date) is left alone. }
+function FormulaSql(const Text: string): string;
+var
+  Index: Int;
+begin
+  Result := '';
+  Index := 0;
+  while Index < Length(Text) do
+  begin
+    Result := Result + Copy(Text, Index, 1);
+    if (Text[Index] = 58) and (Index + 1 < Length(Text)) and IsNameByte(Text[Index + 1]) and ((Index = 0) or (Text[Index - 1] <> 58)) then
+      Result := Result + 'formula_';
+    Index := Index + 1;
+  end;
+end;
+
+function Replaced(const Text, What, With_: string): string;
+var
+  Rest: string;
+  Position: Int;
+begin
+  Result := '';
+  Rest := Text;
+  Position := Pos(What, Rest);
+  while Position >= 0 do
+  begin
+    Result := Result + Copy(Rest, 0, Position) + With_;
+    Rest := Copy(Rest, Position + Length(What), Length(Rest) - Position - Length(What));
+    Position := Pos(What, Rest);
+  end;
+  Result := Result + Rest;
+end;
+
+function OrmColumnSql(Column: TOrmColumn; const Prefix: string): string;
+begin
+  if Column.Formula = '' then
+    Result := Prefix + Column.Column
+  else
+    Result := '(' + Replaced(Column.Formula, '{alias}.', Prefix) + ')';
+end;
+
+function OrmSelectList(Plan: TOrmPlan; const Prefix, NamePrefix: string): string;
+var
+  Index: Int;
+  Column: TOrmColumn;
+begin
+  Result := '';
+  for Index := 0 to Plan.Columns.Count - 1 do
+  begin
+    Column := Plan.Columns[Index];
+    if Index > 0 then
+      Result := Result + ', ';
+    Result := Result + OrmColumnSql(Column, Prefix);
+    if (Column.Formula <> '') or (NamePrefix <> '') then
+      Result := Result + ' as ' + NamePrefix + Column.Column;
+  end;
+end;
+
+{ Every statement of the ORM is prepared here: the parameters of the formulas in it take the
+  values the unit of work was given. Each place a formula appears gets a parameter of its own
+  (the same name twice in a statement is not something every database accepts). }
+procedure PrepareSql(Db: TOrmDatabase; const Database, Sql: string);
+var
+  Position, Finish, Index: Int;
+  Whole, Rest: string;
+  Names: TList<String>;
+  Given: TOrmBound;
+begin
+  if Pos(':formula_', Sql) < 0 then
+  begin
+    Db.Prepare(Database, Sql);
+    Exit;
+  end;
+  Names := TList<String>.Create();
+  Whole := '';
+  Rest := Sql;
+  Position := Pos(':formula_', Rest);
+  while Position >= 0 do
+  begin
+    Finish := Position + 9;
+    while (Finish < Length(Rest)) and IsNameByte(Rest[Finish]) do
+      Finish := Finish + 1;
+    Names.Add(LowerCase(Copy(Rest, Position + 9, Finish - Position - 9)));
+    Whole := Whole + Copy(Rest, 0, Position) + ':formula_' + IntToStr(Names.Count - 1);
+    Rest := Copy(Rest, Finish, Length(Rest) - Finish);
+    Position := Pos(':formula_', Rest);
+  end;
+  Whole := Whole + Rest;
+  { said before asking the database: the name the developer wrote, not the one of the statement }
+  for Index := 0 to Names.Count - 1 do
+    if OrmIdentityMapOf(Db).FormulaValue(Names[Index]) = nil then
+      raise OrmFault('formula-param', [Names[Index]]);
+  Db.Prepare(Database, Whole);
+  for Index := 0 to Names.Count - 1 do
+  begin
+    Given := OrmIdentityMapOf(Db).FormulaValue(Names[Index]);
+    BindKind(Db, 'formula_' + IntToStr(Index), Given.Kind, Given.Value, 'formula ' + Names[Index]);
+  end;
+end;
+
 function TOrmPlan.ColumnList: string;
 var
   Index: Int;
@@ -820,6 +948,7 @@ begin
     if Item.Column = '' then
       Item.Column := OrmColumnName(Found.Name);
     Item.EmptyIsNull := Declared.IsEmptyNull(Found.Name);
+    Item.Formula := FormulaSql(Declared.FormulaOf(Found.Name));
     Item.TrueText := Declared.TrueTextOf(Found.Name);
     Item.FalseText := Declared.FalseTextOf(Found.Name);
     if (Item.TrueText <> '') or (Item.FalseText <> '') then
@@ -885,6 +1014,15 @@ begin
     end;
     Result.Links.Add(Link);
   end;
+  for Index := 0 to Declared.FormulaNames().Count - 1 do
+    if Result.ColumnOf(Declared.FormulaNames()[Index]) = nil then
+      raise OrmFault('no-such-property', [Title, Declared.FormulaNames()[Index]]);
+  { what is computed cannot be what rows are found or linked by }
+  if Result.Key.Formula <> '' then
+    raise OrmFault('formula-not-stored', [Title, Result.Key.Prop.Name]);
+  for Index := 0 to Result.Links.Count - 1 do
+    if not Result.Links[Index].IsList and (Result.ColumnOf(Result.Links[Index].By).Formula <> '') then
+      raise OrmFault('formula-not-stored', [Title, Result.Links[Index].By]);
   if Result.Key.EmptyIsNull then
     raise OrmFault('key-nullable', [Title, Result.Key.Prop.Name]);
   if Result.Key.Prop.Kind <> okInteger then
@@ -895,7 +1033,7 @@ begin
   begin
     Result.Version := Result.ColumnOf(Declared.VersionName());
     if (Result.Version = nil) or (Result.Version.Prop.Kind <> okInteger) or (Result.Version = Result.Key)
-        or Result.Version.EmptyIsNull then
+        or Result.Version.EmptyIsNull or (Result.Version.Formula <> '') then
       raise OrmFault('version-not-integer', [Title, Declared.VersionName()]);
   end;
   { the queries with a name are read here; their names and types are checked with the links,
@@ -960,6 +1098,46 @@ end;
 function TOrmSession.NamedQuery(const TypeName, Name: string): TOrmHql;
 begin
   Result := DaoOf(TypeName).NamedQuery(Name);
+end;
+
+procedure TOrmSession.FormulaParam(const Name: string; Kind: TOrmKind; const Value: TOrmValue);
+begin
+  OrmIdentityMapOf(FDatabase).SetFormulaValue(Name, Kind, Value);
+end;
+
+procedure TOrmSession.FormulaInteger(const Name: string; Value: Int64);
+begin
+  FormulaParam(Name, okInteger, OrmInteger(Value));
+end;
+
+procedure TOrmSession.FormulaText(const Name, Value: string);
+begin
+  FormulaParam(Name, okText, OrmText(Value));
+end;
+
+procedure TOrmSession.FormulaDate(const Name: string; const Value: TDate);
+begin
+  FormulaParam(Name, okDate, OrmDate(Value));
+end;
+
+procedure TOrmDao.FormulaParam(const Name: string; Kind: TOrmKind; const Value: TOrmValue);
+begin
+  Entities().SetFormulaValue(Name, Kind, Value);
+end;
+
+procedure TOrmDao.FormulaInteger(const Name: string; Value: Int64);
+begin
+  FormulaParam(Name, okInteger, OrmInteger(Value));
+end;
+
+procedure TOrmDao.FormulaText(const Name, Value: string);
+begin
+  FormulaParam(Name, okText, OrmText(Value));
+end;
+
+procedure TOrmDao.FormulaDate(const Name: string; const Value: TDate);
+begin
+  FormulaParam(Name, okDate, OrmDate(Value));
 end;
 
 function TOrmSession.Get(const TypeName: string; Key: Int64): TObject;
@@ -1177,7 +1355,7 @@ begin
   for Index := 0 to Plan.Columns.Count - 1 do
   begin
     Column := Plan.Columns[Index];
-    if (Column = Plan.Key) and not WithKey then
+    if ((Column = Plan.Key) and not WithKey) or (Column.Formula <> '') then
       Continue;
     if Position > 0 then
     begin
@@ -1189,11 +1367,11 @@ begin
     Position := Position + 1;
   end;
   try
-    Db.Prepare(Plan.Database, 'insert into ' + Plan.Table + ' (' + Names + ') values (' + Marks + ')');
+    PrepareSql(Db, Plan.Database, 'insert into ' + Plan.Table + ' (' + Names + ') values (' + Marks + ')');
     for Index := 0 to Plan.Columns.Count - 1 do
     begin
       Column := Plan.Columns[Index];
-      if (Column = Plan.Key) and not WithKey then
+      if ((Column = Plan.Key) and not WithKey) or (Column.Formula <> '') then
         Continue;
       BindColumn(Db, Plan.TypeName, 'p' + IntToStr(Index), Entity, Column);
     end;
@@ -1277,7 +1455,7 @@ function TOrmDao.MainTarget(Query: TOrmQuery; Column: TOrmColumn): TOrmTarget;
 begin
   Result := TOrmTarget.Create();
   Result.Column := Column;
-  Result.SqlName := Query.MainPrefix() + Column.Column;
+  Result.SqlName := OrmColumnSql(Column, Query.MainPrefix());
   Result.TypeName := Plan().TypeName;
 end;
 
@@ -1305,7 +1483,7 @@ begin
   Result.Column := Join.Related.ColumnOf(Rest);
   if Result.Column = nil then
     raise OrmFault('no-column-for', [Title(), What, Join.Related.TypeName, Rest]);
-  Result.SqlName := Join.Alias + '.' + Result.Column.Column;
+  Result.SqlName := OrmColumnSql(Result.Column, Join.Alias + '.');
   Result.TypeName := Join.Related.TypeName;
 end;
 
@@ -1561,30 +1739,22 @@ begin
     for Index := 0 to Example.Fetches().Count - 1 do
       JoinFor(Query, LinkFor(Example.Fetches()[Index], 'Fetch', False)).Fetched := True;
   OwnClass := OrmClassNamed(Plan().TypeName);
-  Selected := Plan().ColumnList();
+  Selected := OrmSelectList(Plan(), '', '');
   if Query.Joined then
   begin
-    Selected := '';
-    for Index := 0 to Plan().Columns.Count - 1 do
-    begin
-      if Index > 0 then
-        Selected := Selected + ', ';
-      Selected := Selected + 't0.' + Plan().Columns[Index].Column;
-    end;
+    Selected := OrmSelectList(Plan(), 't0.', '');
     for Index := 0 to Query.Joins.Count - 1 do
     begin
       Join := Query.Joins[Index];
       if Join.Fetched then
-        for Inner := 0 to Join.Related.Columns.Count - 1 do
-          Selected := Selected + ', ' + Join.Alias + '.' + Join.Related.Columns[Inner].Column + ' as ' + Join.Alias + '_'
-            + Join.Related.Columns[Inner].Column;
+        Selected := Selected + ', ' + OrmSelectList(Join.Related, Join.Alias + '.', Join.Alias + '_');
     end;
   end;
   Sql := 'select ' + Selected + FromOf(Query) + Conditions + Order;
   if Limit >= 0 then
     Sql := Sql + ' limit :row_limit offset :row_offset';
   try
-    Db().Prepare(Plan().Database, Sql);
+    PrepareSql(Db(), Plan().Database, Sql);
     for Index := 0 to Bound.Count - 1 do
       BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
     if Limit >= 0 then
@@ -1655,7 +1825,7 @@ begin
   if Limit >= 0 then
     Whole := Whole + ' limit :row_limit offset :row_offset';
   try
-    Db().Prepare(Plan().Database, Whole);
+    PrepareSql(Db(), Plan().Database, Whole);
     for Index := 0 to Bound.Count - 1 do
       BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
     if Limit >= 0 then
@@ -1724,7 +1894,7 @@ begin
   if Db().InTransaction(Plan().Database) then
     Entities().Flush(Db(), Plan().Database);
   try
-    Db().Prepare(Plan().Database, Sql);
+    PrepareSql(Db(), Plan().Database, Sql);
     for Index := 0 to Bound.Count - 1 do
       BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
     Result := Db().FieldInt('row_count');
@@ -1753,7 +1923,7 @@ begin
   if Limit >= 0 then
     Whole := Whole + ' limit :row_limit offset :row_offset';
   try
-    Db().Prepare(Plan().Database, Whole);
+    PrepareSql(Db(), Plan().Database, Whole);
     for Index := 0 to Bound.Count - 1 do
       BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
     if Limit >= 0 then
@@ -2203,7 +2373,7 @@ begin
     begin
       if Index < Node.Names.Count - 1 then
         raise Stop('hql-no-property', Node.Position, Current.Plan.TypeName + '.' + Column.Prop.Name, Node.Names[Index + 1]);
-      Result.Sql := Current.Alias + '.' + Column.Column;
+      Result.Sql := OrmColumnSql(Column, Current.Alias + '.');
       Result.Kind := Column.Prop.Kind;
       Result.Column := Column;
       Exit;
@@ -2713,19 +2883,12 @@ begin
     Exit('select count(*) as row_count' + From + Conditions);
   if Entities then
   begin
-    for Index := 0 to Main.Plan.Columns.Count - 1 do
-    begin
-      if Index > 0 then
-        Selected := Selected + ', ';
-      Selected := Selected + 't0.' + Main.Plan.Columns[Index].Column;
-    end;
+    Selected := OrmSelectList(Main.Plan, 't0.', '');
     for Index := 1 to FTables.Count - 1 do
     begin
       Table := FTables[Index];
       if Table.Fetched then
-        for Inner := 0 to Table.Plan.Columns.Count - 1 do
-          Selected := Selected + ', ' + Table.Alias + '.' + Table.Plan.Columns[Inner].Column + ' as ' + Table.Alias + '_'
-            + Table.Plan.Columns[Inner].Column;
+        Selected := Selected + ', ' + OrmSelectList(Table.Plan, Table.Alias + '.', Table.Alias + '_');
     end;
   end;
   if FStatement.Distinct then
@@ -2882,7 +3045,7 @@ begin
   Query.Joined := (Example <> nil) and Example.NamesLinks();
   Conditions := WhereOf(Query, Example, Bound);
   try
-    Db().Prepare(Plan().Database, 'select count(*) as row_count' + FromOf(Query) + Conditions);
+    PrepareSql(Db(), Plan().Database, 'select count(*) as row_count' + FromOf(Query) + Conditions);
     for Index := 0 to Bound.Count - 1 do
       BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
     Result := Db().FieldInt('row_count');
@@ -2911,7 +3074,7 @@ begin
   Target := TargetFor(Query, PropertyName, OrmFaultText('word-group', ['']));
   try
     { the rows without a value first, on every database }
-    Db().Prepare(Plan().Database, 'select ' + Target.SqlName + ' as group_value, count(*) as row_count' + FromOf(Query) + Conditions
+    PrepareSql(Db(), Plan().Database, 'select ' + Target.SqlName + ' as group_value, count(*) as row_count' + FromOf(Query) + Conditions
       + ' group by ' + Target.SqlName + ' order by case when ' + Target.SqlName + ' is null then 0 else 1 end, ' + Target.SqlName);
     for Index := 0 to Bound.Count - 1 do
       BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
@@ -2950,7 +3113,7 @@ begin
   if (Target.Column.Prop.Kind <> okInteger) and ((Kind = okInteger) or (Target.Column.Prop.Kind <> okFloat)) then
     raise OrmFault('sum-not-number', [Title(), What, Target.Column.Prop.Name, Target.TypeName]);
   try
-    Db().Prepare(Plan().Database, 'select ' + Operation + '(' + Target.SqlName + ') as row_value' + FromOf(Query) + Conditions);
+    PrepareSql(Db(), Plan().Database, 'select ' + Operation + '(' + Target.SqlName + ') as row_value' + FromOf(Query) + Conditions);
     for Index := 0 to Bound.Count - 1 do
       BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
     if not Db().EOF() then
@@ -3235,7 +3398,7 @@ begin
       Marks := Marks + ':k' + IntToStr(Index - Start);
     end;
     try
-      Db().Prepare(Related.Database, 'select ' + Related.ColumnList() + ' from ' + Related.Table + ' where ' + Match.Column
+      PrepareSql(Db(), Related.Database, 'select ' + OrmSelectList(Related, '', '') + ' from ' + Related.Table + ' where ' + Match.Column
         + ' in (' + Marks + ') order by ' + Order);
       for Index := Start to Last do
         Db().ParamInteger('k' + IntToStr(Index - Start), Keys[Index]);
@@ -3266,16 +3429,10 @@ var
   Marks, Selected, Order: string;
   Row: TObject;
 begin
-  Selected := '';
-  for Index := 0 to Related.Columns.Count - 1 do
-  begin
-    if Index > 0 then
-      Selected := Selected + ', ';
-    Selected := Selected + 'r.' + Related.Columns[Index].Column;
-  end;
+  Selected := OrmSelectList(Related, 'r.', '');
   Order := 'r.' + Related.Key.Column;
   if Link.OrderBy <> '' then
-    Order := 'r.' + Related.ColumnOf(Link.OrderBy).Column + ', ' + Order;
+    Order := OrmColumnSql(Related.ColumnOf(Link.OrderBy), 'r.') + ', ' + Order;
   Start := 0;
   while Start < Keys.Count do
   begin
@@ -3290,7 +3447,7 @@ begin
       Marks := Marks + ':k' + IntToStr(Index - Start);
     end;
     try
-      Db().Prepare(Related.Database, 'select ' + Selected + ', j.' + Link.OwnColumn + ' as link_owner from ' + Related.Table
+      PrepareSql(Db(), Related.Database, 'select ' + Selected + ', j.' + Link.OwnColumn + ' as link_owner from ' + Related.Table
         + ' r join ' + Link.Through + ' j on j.' + Link.OtherColumn + ' = r.' + Related.Key.Column + ' where j.' + Link.OwnColumn
         + ' in (' + Marks + ') order by ' + Order);
       for Index := Start to Last do
@@ -3498,7 +3655,7 @@ begin
   end;
   Order := Related.Key.Column;
   if Link.OrderBy <> '' then
-    Order := Related.ColumnOf(Link.OrderBy).Column + ', ' + Order;
+    Order := OrmColumnSql(Related.ColumnOf(Link.OrderBy), '') + ', ' + Order;
   Rows := TList<TObject>.Create();
   RowOwners := TList<Int64>.Create();
   if Link.Through <> '' then
@@ -3561,6 +3718,26 @@ begin
   FByKey := TOrderedDictionary<string, TOrmTracked>.Create();
   FAll := TList<TOrmTracked>.Create();
   FCount := 0;
+  FFormulaValues := TDictionary<string, TOrmBound>.Create();
+end;
+
+procedure TOrmIdentityMap.SetFormulaValue(const Name: string; Kind: TOrmKind; const Value: TOrmValue);
+var
+  Given: TOrmBound;
+begin
+  Given := TOrmBound.Create();
+  Given.Param := LowerCase(Name);
+  Given.What := 'formula ' + Name;
+  Given.Kind := Kind;
+  Given.Value := Value;
+  FFormulaValues[LowerCase(Name)] := Given;
+end;
+
+function TOrmIdentityMap.FormulaValue(const Name: string): TOrmBound;
+begin
+  Result := nil;
+  if not FFormulaValues.TryGetValue(LowerCase(Name), Result) then
+    Result := nil;
 end;
 
 function TOrmIdentityMap.NameOf(const TypeName: string; Key: Int64): string;
@@ -3617,7 +3794,7 @@ begin
   for Index := 0 to Found.Plan.Columns.Count - 1 do
   begin
     { the version is the session's business: a number written by hand in a managed object is ignored }
-    if Found.Plan.Columns[Index] = Found.Plan.Version then
+    if (Found.Plan.Columns[Index] = Found.Plan.Version) or (Found.Plan.Columns[Index].Formula <> '') then
       Continue;
     if ValueText(Found.Plan.Columns[Index].Prop.Kind, OrmLoad(Found.Entity, Found.Plan.Columns[Index].Prop),
         Found.Plan.TypeName + '.' + Found.Plan.Columns[Index].Prop.Name) <> Found.Snapshot[Index] then
@@ -3656,7 +3833,7 @@ begin
     Pairs := Pairs + Found.Plan.Version.Column + ' = :vnext';
     Condition := Condition + ' and ' + Found.Plan.Version.Column + ' = :vread';
   end;
-  Db.Prepare(Found.Plan.Database, 'update ' + Found.Plan.Table + ' set ' + Pairs + ' where ' + Condition);
+  PrepareSql(Db, Found.Plan.Database, 'update ' + Found.Plan.Table + ' set ' + Pairs + ' where ' + Condition);
   for Position := 0 to Changed.Count - 1 do
     if Found.Plan.Columns[Changed[Position]] <> Found.Plan.Version then
       BindColumn(Db, Found.Plan.TypeName, 'p' + IntToStr(Changed[Position]), Found.Entity, Found.Plan.Columns[Changed[Position]]);
@@ -3669,7 +3846,7 @@ begin
   if Db.Execute() = 0 then
   begin
     { MySQL says zero even when the values written are those already there: check whether the row exists }
-    Db.Prepare(Found.Plan.Database, 'select ' + Found.Plan.Key.Column + ' from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
+    PrepareSql(Db, Found.Plan.Database, 'select ' + Found.Plan.Key.Column + ' from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
     Db.ParamInteger('k', Found.Key);
     if Db.EOF() then
       Db.NotFound(OrmFaultText('row-gone', [Found.Plan.TypeName, Found.Plan.Key.Column, IntToStr(Found.Key)]));
@@ -3690,13 +3867,13 @@ var
   ReadVersion: Int64;
 begin
   ReadVersion := Found.ReadVersion;
-  Db.Prepare(Found.Plan.Database, 'delete from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k and '
+  PrepareSql(Db, Found.Plan.Database, 'delete from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k and '
     + Found.Plan.Version.Column + ' = :vread');
   Db.ParamInteger('k', Found.Key);
   Db.ParamInteger('vread', ReadVersion);
   if Db.Execute() > 0 then
     Exit;
-  Db.Prepare(Found.Plan.Database, 'select ' + Found.Plan.Key.Column + ' from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
+  PrepareSql(Db, Found.Plan.Database, 'select ' + Found.Plan.Key.Column + ' from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
   Db.ParamInteger('k', Found.Key);
   if not Db.EOF() then
     Db.Stale(OrmFaultText('row-stale', [Found.Plan.TypeName, Found.Plan.Key.Column, IntToStr(Found.Key), IntToStr(ReadVersion)]));
@@ -3786,7 +3963,7 @@ begin
           Still := True;
       if Still then
         Continue;
-      Db.Prepare(Related.Database, 'delete from ' + Related.Table + ' where ' + Related.Key.Column + ' = :k');
+      PrepareSql(Db, Related.Database, 'delete from ' + Related.Table + ' where ' + Related.Key.Column + ' = :k');
       Db.ParamInteger('k', Before[Index]);
       Db.Execute();
       Forget(Related.TypeName, Before[Index]);
@@ -3836,7 +4013,7 @@ begin
   for Index := 0 to After.Count - 1 do
     if Before.IndexOf(After[Index]) < 0 then
     begin
-      Db.Prepare(Found.Plan.Database, 'insert into ' + Link.Through + ' (' + Link.OwnColumn + ', ' + Link.OtherColumn + ') values (:own, :other)');
+      PrepareSql(Db, Found.Plan.Database, 'insert into ' + Link.Through + ' (' + Link.OwnColumn + ', ' + Link.OtherColumn + ') values (:own, :other)');
       Db.ParamInteger('own', Found.Key);
       Db.ParamInteger('other', After[Index]);
       Db.Execute();
@@ -3845,7 +4022,7 @@ begin
   for Index := 0 to Before.Count - 1 do
     if After.IndexOf(Before[Index]) < 0 then
     begin
-      Db.Prepare(Found.Plan.Database, 'delete from ' + Link.Through + ' where ' + Link.OwnColumn + ' = :own and ' + Link.OtherColumn + ' = :other');
+      PrepareSql(Db, Found.Plan.Database, 'delete from ' + Link.Through + ' where ' + Link.OwnColumn + ' = :own and ' + Link.OtherColumn + ' = :other');
       Db.ParamInteger('own', Found.Key);
       Db.ParamInteger('other', Before[Index]);
       Db.Execute();
@@ -3870,7 +4047,7 @@ begin
     if Link.Through <> '' then
     begin
       { many to many: the rows in the middle go with the row; the items stay }
-      Db.Prepare(Found.Plan.Database, 'delete from ' + Link.Through + ' where ' + Link.OwnColumn + ' = :k');
+      PrepareSql(Db, Found.Plan.Database, 'delete from ' + Link.Through + ' where ' + Link.OwnColumn + ' = :k');
       Db.ParamInteger('k', Found.Key);
       Db.Execute();
       Continue;
@@ -3879,7 +4056,7 @@ begin
       Continue;
     Related := RelatedPlan(Found.Plan, Link, RelatedClass);
     Match := Related.ColumnOf(Link.By);
-    Db.Prepare(Related.Database, 'delete from ' + Related.Table + ' where ' + Match.Column + ' = :k');
+    PrepareSql(Db, Related.Database, 'delete from ' + Related.Table + ' where ' + Match.Column + ' = :k');
     Db.ParamInteger('k', Found.Key);
     Db.Execute();
     { the managed objects of those rows no longer have a row }
@@ -3933,7 +4110,7 @@ begin
       RemoveChildren(Db, Found);
       if Found.Plan.Version = nil then
       begin
-        Db.Prepare(Found.Plan.Database, 'delete from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
+        PrepareSql(Db, Found.Plan.Database, 'delete from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
         Db.ParamInteger('k', Found.Key);
         Db.Execute();
       end
@@ -4195,7 +4372,7 @@ begin
   NeedSameClass(Target, 'Get');
   Result := False;
   try
-    Db().Prepare(Plan().Database, 'select ' + Plan().ColumnList() + ' from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k');
+    PrepareSql(Db(), Plan().Database, 'select ' + OrmSelectList(Plan(), '', '') + ' from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k');
     Db().ParamInteger('k', KeyValue);
     Result := not Db().EOF();
     if Result then
@@ -4219,7 +4396,7 @@ function TOrmDao.Exists(KeyValue: Int64): Boolean;
 begin
   Result := False;
   try
-    Db().Prepare(Plan().Database, 'select ' + Plan().Key.Column + ' from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k');
+    PrepareSql(Db(), Plan().Database, 'select ' + Plan().Key.Column + ' from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k');
     Db().ParamInteger('k', KeyValue);
     Result := not Db().EOF();
   except
@@ -4236,7 +4413,7 @@ var
   Entity: TObject;
 begin
   try
-    Db().Prepare(Plan().Database, 'select ' + Plan().ColumnList() + ' from ' + Plan().Table + ' order by ' + Plan().Key.Column);
+    PrepareSql(Db(), Plan().Database, 'select ' + OrmSelectList(Plan(), '', '') + ' from ' + Plan().Table + ' order by ' + Plan().Key.Column);
     while not Db().EOF() do
     begin
       Entity := NewEntity();
@@ -4257,7 +4434,7 @@ function TOrmDao.Count: Int64;
 begin
   Result := 0;
   try
-    Db().Prepare(Plan().Database, 'select count(*) as row_count from ' + Plan().Table);
+    PrepareSql(Db(), Plan().Database, 'select count(*) as row_count from ' + Plan().Table);
     Result := Db().FieldInt('row_count');
   except
     on E: Exception do
@@ -4289,7 +4466,7 @@ begin
   for Index := 0 to Plan().Columns.Count - 1 do
   begin
     Column := Plan().Columns[Index];
-    if (Column = Plan().Key) or (Column = Plan().Version) then
+    if (Column = Plan().Key) or (Column = Plan().Version) or (Column.Formula <> '') then
       Continue;
     if Pairs <> '' then
       Pairs := Pairs + ', ';
@@ -4309,11 +4486,11 @@ begin
   if Pairs = '' then
     Exit(Exists(KeyOf(Entity)));
   try
-    Db().Prepare(Plan().Database, 'update ' + Plan().Table + ' set ' + Pairs + ' where ' + Condition);
+    PrepareSql(Db(), Plan().Database, 'update ' + Plan().Table + ' set ' + Pairs + ' where ' + Condition);
     for Index := 0 to Plan().Columns.Count - 1 do
     begin
       Column := Plan().Columns[Index];
-      if (Column <> Plan().Key) and (Column <> Plan().Version) then
+      if (Column <> Plan().Key) and (Column <> Plan().Version) and (Column.Formula = '') then
         Bind('p' + IntToStr(Index), Entity, Column);
     end;
     Db().ParamInteger('k', KeyOf(Entity));
@@ -4355,7 +4532,7 @@ begin
   NeedWritable(Plan(), 'Delete');
   Result := False;
   try
-    Db().Prepare(Plan().Database, 'delete from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k');
+    PrepareSql(Db(), Plan().Database, 'delete from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k');
     Db().ParamInteger('k', KeyValue);
     Result := Db().Execute() > 0;
   except

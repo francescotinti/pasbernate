@@ -31,6 +31,8 @@ type
   public
     Id, AuthorId, Pages: Int64;
     Title: string;
+    { computed by the database when GFormula says how; not a column otherwise }
+    Weight: Int64;
     Author: TAuthor;
   end;
 
@@ -125,6 +127,7 @@ type
     procedure QueryValues;
     procedure TheSession;
     procedure SchemaFromTheClasses;
+    procedure Formulas;
     function Table(Query: TOrmHql): string;
     function Titles(Books: TList<TBook>): string;
     function Refused(const What: string; Given: TBook): string;
@@ -155,6 +158,7 @@ type
     procedure QueryValuesOnSqlite;
     procedure TheSessionOnSqlite;
     procedure SchemaFromTheClassesOnSqlite;
+    procedure FormulasOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -179,6 +183,8 @@ var
   { the table in the middle of the favourite books of an author, and whether its list asks for a cascade }
   GThrough: string;
   GThroughCascade: Boolean;
+  { how the weight of a book is computed ('' = the property is not stored at all) }
+  GFormula: string;
 
 constructor TAuthor.Create;
 begin
@@ -316,6 +322,7 @@ begin
   AddProperty('Title', okText, True, False);
   AddProperty('AuthorId', okInteger, True, False);
   AddProperty('Pages', okInteger, True, False);
+  AddProperty('Weight', okInteger, True, False);
   AddNested('Author', 'TAuthor', False, True, False);
 end;
 
@@ -334,6 +341,10 @@ begin
   Into.Table('pb_books');
   Into.Database('main');
   Into.Reference('Author', 'AuthorId');
+  if GFormula <> '' then
+    Into.Formula('Weight', GFormula)
+  else
+    Into.Skip('Weight');
   if GVersion <> '' then
     Into.Version(GVersion);
   if GReadOnly then
@@ -355,6 +366,8 @@ begin
     Result := OrmText(Given.Title)
   else if Found.LowerName = 'authorid' then
     Result := OrmInteger(Given.AuthorId)
+  else if Found.LowerName = 'weight' then
+    Result := OrmInteger(Given.Weight)
   else
     Result := OrmInteger(Given.Pages);
 end;
@@ -370,6 +383,8 @@ begin
     Given.Title := Value.Text
   else if Found.LowerName = 'authorid' then
     Given.AuthorId := Value.IntValue
+  else if Found.LowerName = 'weight' then
+    Given.Weight := Value.IntValue
   else
     Given.Pages := Value.IntValue;
 end;
@@ -1664,6 +1679,8 @@ begin
   TheSession();
   Open(Address);
   SchemaFromTheClasses();
+  Open(Address);
+  Formulas();
   Run('drop table pb_books');
   Run('drop table pb_authors');
   Run('drop table pb_favourites');
@@ -1727,6 +1744,97 @@ procedure TPasbernateTests.NeedOnSqlite;
 begin
   Open(FFolder + '/need.sqlite');
   NeedLoadsTogether();
+end;
+
+procedure TPasbernateTests.FormulasOnSqlite;
+begin
+  Open(FFolder + '/formulas.sqlite');
+  Formulas();
+end;
+
+{ A computed property: read with every row, usable in conditions and orders, never written. }
+procedure TPasbernateTests.Formulas;
+var
+  Found: TList<TObject>;
+  Read, Managed: TBook;
+  Message: string;
+  Names: TList<String>;
+  Calvino: TAuthor;
+begin
+  SeedAuthors();
+  FBooks.Save(Book('Il barone', 1, 10));
+  FBooks.Save(Book('La storia', 2, 30));
+  FBooks.Save(Book('Marcovaldo', 1, 20));
+  GFormula := 'case when {alias}.pages >= :thick then {alias}.pages * 2 else {alias}.pages end';
+  try
+    NewUnitOfWork();
+    AssertEquals('id, title, author_id, pages, weight', OrmPlanOf(TBook.Create()).ColumnList());
+    { the parameter has no value yet: said with its name, before the database is asked }
+    Message := '';
+    Found := TList<TObject>.Create();
+    try
+      FBooks.FindAll(Found);
+    except
+      on E: EOrmMapping do
+        Message := E.Fault + '|' + E.Message;
+    end;
+    AssertEquals('formula-param|formula: the parameter «thick» has no value (it is given once for the unit of work: FormulaInteger, FormulaText, FormulaDate)', Message);
+    { given once to one DAO, it holds for the others of the same unit of work }
+    FAuthors.FormulaInteger('thick', 20);
+    FBooks.FindAll(Found);
+    AssertEquals(3, Found.Count);
+    AssertEquals('10 60 40', IntToStr(TBook(Found[0]).Weight) + ' ' + IntToStr(TBook(Found[1]).Weight) + ' ' + IntToStr(TBook(Found[2]).Weight));
+    Read := TBook.Create();
+    AssertTrue(FBooks.Get(2, Read));
+    AssertEquals(60, Int(Read.Weight));
+    { in the criteria and in the order of a search }
+    Found.Clear();
+    FBooks.FindSorted(TOrmExample.Create(nil).WhereInteger('Weight', ocGreater, 30), 'Weight', True, 0, 10, Found);
+    AssertEquals('La storia, Marcovaldo', Self.Names(Found));
+    AssertEquals(100, Int(FBooks.SumOf(TOrmExample.Create(nil).WhereInteger('Weight', ocGreater, 30), 'Weight')));
+    { in the query language: conditions, order, values, through a join, more than once in a statement }
+    Found.Clear();
+    FBooks.CreateQuery('from TBook b where b.Weight > 15 and b.Weight < 50 order by b.Weight desc').List(Found);
+    AssertEquals('Marcovaldo', Self.Names(Found));
+    AssertEquals(110, Int(FBooks.CreateQuery('select sum(b.Weight) from TBook b').FirstRow().AsInteger(0)));
+    AssertEquals('Morante', Writers(FAuthors.CreateQuery('select distinct a from TAuthor a join a.Books b where b.Weight = 60')));
+    Found.Clear();
+    FBooks.CreateQuery('from TBook b join fetch b.Author where b.Author.Name = ''Calvino'' order by b.Weight').List(Found);
+    AssertEquals('Il barone, Marcovaldo', Self.Names(Found));
+    AssertEquals('Calvino 40', TBook(Found[1]).Author.Name + ' ' + IntToStr(TBook(Found[1]).Weight));
+    { in the lists of the linked objects, however they are loaded }
+    Calvino := TAuthor(FAuthors.CreateQuery('from TAuthor a join fetch a.Books where a.Name = ''Calvino''').First());
+    AssertEquals('10 40', IntToStr(Calvino.Books[0].Weight) + ' ' + IntToStr(Calvino.Books[1].Weight));
+    { the value changes with the parameter }
+    FBooks.FormulaInteger('thick', 10);
+    AssertTrue(FBooks.Get(1, Read));
+    AssertEquals(20, Int(Read.Weight));
+    FBooks.FormulaInteger('thick', 20);
+    { never written: a number put in the object is ignored by Update, Save and the session }
+    Read.Weight := 999;
+    Read.Pages := 11;
+    AssertTrue(FBooks.Update(Read));
+    Read := Book('Palomar', 1, 25);
+    Read.Weight := 7;
+    AssertEquals(4, Int(FBooks.Save(Read)));
+    NewUnitOfWork();
+    FBooks.FormulaInteger('thick', 20);
+    Managed := TBook(FBooks.Find(1));
+    AssertEquals(11, Int(Managed.Weight));
+    Managed.Weight := 500;
+    AssertEquals(0, FBooks.Flush());
+    AssertEquals(50, Int(TBook(FBooks.Find(4)).Weight));
+    { the schema: what is computed is not a column, and nothing is missing }
+    Names := TList<String>.Create();
+    Names.Add('TBook');
+    AssertEquals(0, Pos('create table pb_books (id ', OrmSchemaScript(Names, odSqlite)[0]));
+    AssertTrue(Pos('weight', OrmSchemaScript(Names, odSqlite)[0]) < 0);
+    AssertEquals(0, OrmSchemaGaps(FDatabase, Names).Count);
+    { a formula cannot be what a link goes through }
+    GFormula := '';
+  finally
+    GFormula := '';
+  end;
 end;
 
 procedure TPasbernateTests.SchemaFromTheClassesOnSqlite;

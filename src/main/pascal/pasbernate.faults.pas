@@ -202,6 +202,8 @@ initialization
   GEnglish.Add('no-named-query', '%1.NamedQuery: the class %2 declares no query named «%3»');
   GEnglish.Add('session-no-class', 'the session knows no class «%1»: nobody describes it');
   GEnglish.Add('hql-unknown-class', 'query, column %1: there is no class «%2»');
+  GEnglish.Add('formula-param', 'formula: the parameter «%1» has no value (it is given once for the unit of work: FormulaInteger, FormulaText, FormulaDate)');
+  GEnglish.Add('formula-not-stored', '%1: «%2» is computed (Formula): it cannot be the key or the column of a link');
   GEnglish.Add('schema-no-table', '%1: the database «%2» has no table %3');
   GEnglish.Add('schema-no-middle', '%1: the database «%2» has no table %3 (the table in the middle of the link)');
   GEnglish.Add('schema-no-column', '%1: the table %3 of the database «%2» has no column %4');
