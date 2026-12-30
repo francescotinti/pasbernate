@@ -429,10 +429,10 @@ To know:
   is refused (`enum-unknown`, with the class and the property). Names are found whatever their case.
 - In a search by example an enumeration at its first value (number 0) says nothing, like a zero.
 - A descriptor declares the property as `okEnum` and gives name and number together
-  (`OrmEnum(TState.NameOf(V), Ord(V))`); the generator writes this for you. **The unit of the
-  descriptors must have a name without dots** when a class has an enumerated property: the Blaise
-  compiler (v0.18 snapshot) gets the names of an enumeration wrong when they are asked from a unit
-  whose name has a dot, and the generator refuses to write one.
+  (`OrmEnum(TState.NameOf(V), Ord(V))`); the generator writes this for you. With a Blaise
+  older than its main branch of 2026-12-30 (commit `742b5a5`) the unit of the descriptors must have a
+  name without dots when a class has an enumerated property: those compilers get the names of an
+  enumeration wrong when they are asked from a unit whose name has a dot.
 
 ### Computed properties: `Formula`
 

@@ -738,15 +738,6 @@ begin
     Bodies := Bodies + Body(Classes, Described, Enums, Found, InheritsMapping(Classes, Found), Units);
     Registered := Registered + '  OrmClasses().Add(' + DescriptorName(Found) + '.Create());' + LineEnd;
   end;
-  { Blaise (v0.18 snapshot) miscompiles the names of an enumeration when they are asked from a
-    unit whose name has a dot: the descriptors of a class with an enumerated property go in a
-    unit with a plain name }
-  if (Pos('.', UnitName) >= 0) and (Pos('OrmEnum(', Bodies) >= 0) then
-  begin
-    Problem := 'the unit ' + UnitName + ' has a dot in its name and a described class has an enumerated property: '
-      + 'the Blaise compiler gets the names of an enumeration wrong in such a unit; give the unit a name without dots';
-    Exit;
-  end;
   UsedUnits := '';
   for Index := 0 to Units.Count - 1 do
     UsedUnits := UsedUnits + ', ' + Units[Index];

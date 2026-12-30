@@ -30,6 +30,16 @@ type
 
 implementation
 
+{ The number of the frequency called Name, -1 if there is none. }
+function FrequencyNumber(const Name: string): Int;
+var
+  Found: TFrequency;
+begin
+  Result := -1;
+  if TFrequency.TryFromName(Name, Found) then
+    Result := Ord(Found);
+end;
+
 procedure TGeneratorTests.SetUp;
 begin
   FFolder := ExcludeTrailingPathDelimiter(GetTempDir()) + '/pasbernate-gen-' + IntToStr(GetProcessID());
@@ -71,9 +81,14 @@ begin
   AssertTrue(OrmGenerateDescriptors(Sources, 'shelfdescriptors', False, Output, Problem));
   AssertEquals('', Problem);
   AssertTrue(Output = ReadFile('../src/test/pascal/shelfdescriptors.pas'));
-  { a class with an enumerated property: not in a unit with a dot in its name (a defect of the compiler) }
-  AssertFalse(OrmGenerateDescriptors(Sources, 'shelf.orm', False, Output, Problem));
-  AssertEquals(0, Pos('the unit shelf.orm has a dot in its name and a described class has an enumerated property', Problem));
+  { a unit with a dot in its name will do too: the compiler gave wrong names of an enumeration
+    there until the end of 2026, and this unit, which has a dot, asks for them }
+  AssertTrue(OrmGenerateDescriptors(Sources, 'shelf.orm', False, Output, Problem));
+  AssertTrue(Pos('unit shelf.orm;', Output) >= 0);
+  AssertEquals('fqMonthly|fqYearly', TFrequency.NameOf(fqMonthly) + '|' + TFrequency.NameOf(fqYearly));
+  AssertEquals('on sale', TMagazineState.NameOf(msOnSale));
+  AssertEquals(3, FrequencyNumber('fqYearly'));
+  AssertEquals(-1, FrequencyNumber('fqNever'));
 end;
 
 procedure TGeneratorTests.WhatIsDescribed;
