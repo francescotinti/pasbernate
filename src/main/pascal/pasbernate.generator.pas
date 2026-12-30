@@ -299,7 +299,7 @@ begin
 end;
 
 (* The classes declared in the interface part of a source; '' or what is wrong. *)
-function ReadSource(Source: TOrmSource; Classes: TList<TParsedClass>): string;
+function ReadSource(Source: TOrmSource; Classes: TList<TParsedClass>; Enums: TList<TParsedClass>): string;
 var
   Reader: TReader;
   Index, Position: Int;
@@ -326,6 +326,18 @@ begin
   Index := 0;
   while Index + 2 < Reader.Limit do
   begin
+    { an enumerated type, in either form: TName = (a, b) and TName = enum a = ('A'), b end }
+    if (Reader.Words[Index + 1] = '=') and IsName(Reader.Words[Index])
+      and (((Reader.Words[Index + 2] = '(') and IsName(Reader.Word(Index + 3)))
+        or ((Reader.Lower(Index + 2) = 'enum') and IsName(Reader.Word(Index + 3)))) then
+    begin
+      Found := TParsedClass.Create();
+      Found.Name := Reader.Words[Index];
+      Found.UnitName := OwnUnit;
+      Enums.Add(Found);
+      Index := Index + 3;
+      Continue;
+    end;
     if (Reader.Words[Index + 1] = '=') and (Reader.Lower(Index + 2) = 'class') and IsName(Reader.Words[Index])
       and (Reader.Word(Index + 3) <> ';') and (Reader.Lower(Index + 3) <> 'of') then
     begin
@@ -550,8 +562,11 @@ begin
   Result := Result + 'begin' + LineEnd + Body + 'end;' + LineEnd + LineEnd;
 end;
 
-function Body(Classes, Described: TList<TParsedClass>; Found: TParsedClass; WithMapping: Boolean): string;
+function Body(Classes, Described, Enums: TList<TParsedClass>; Found: TParsedClass; WithMapping: Boolean;
+  Units: TList<String>): string;
 var
+  Enum: TParsedClass;
+  EnumLocals, EnumVar: string;
   Members: TList<TMember>;
   Member: TMember;
   Linked: TParsedClass;
@@ -571,11 +586,44 @@ begin
   Counts := '';
   Items := '';
   Adds := '';
+  EnumLocals := '';
   for Index := 0 to Members.Count - 1 do
   begin
     Member := Members[Index];
     Lowered := LowerCase(Member.Name);
     Kind := KindWord(Member.TypeName);
+    Enum := ClassNamed(Enums, Member.TypeName);
+    if Enum <> nil then
+    begin
+      { name and number together out; a text or a number back in, checked against the type }
+      if Units.IndexOf(Enum.UnitName) < 0 then
+        Units.Add(Enum.UnitName);
+      EnumVar := 'Enum' + Member.Name;
+      Creates := Creates + '  AddProperty(' + Chr(39) + Member.Name + Chr(39) + ', okEnum, ' + TrueOrFalse(Member.Writable)
+        + ', ' + TrueOrFalse(Member.Hidden) + ');' + LineEnd;
+      Loads := Loads + '  if Found.LowerName = ' + Chr(39) + Lowered + Chr(39) + ' then' + LineEnd
+        + '    Exit(OrmEnum(' + Enum.Name + '.NameOf(Given.' + Member.Name + '), Ord(Given.' + Member.Name + ')));' + LineEnd;
+      if Member.Writable then
+      begin
+        EnumLocals := EnumLocals + '  ' + EnumVar + ': ' + Enum.Name + ';' + LineEnd;
+        Stores := Stores + '  if Found.LowerName = ' + Chr(39) + Lowered + Chr(39) + ' then' + LineEnd
+          + '  begin' + LineEnd
+          + '    ' + EnumVar + ' := Low(' + Enum.Name + ');' + LineEnd
+          + '    if Value.Kind = okInteger then' + LineEnd
+          + '    begin' + LineEnd
+          + '      if ' + Enum.Name + '.NameOf(' + Enum.Name + '(Value.IntValue)) <> ' + Chr(39) + Chr(39) + ' then' + LineEnd
+          + '        ' + EnumVar + ' := ' + Enum.Name + '(Value.IntValue)' + LineEnd
+          + '      else if Value.IntValue <> 0 then' + LineEnd
+          + '        raise OrmEnumRefused(' + Chr(39) + Found.Name + Chr(39) + ', ' + Chr(39) + Member.Name + Chr(39)
+          + ', IntToStr(Value.IntValue));' + LineEnd
+          + '    end' + LineEnd
+          + '    else if (Value.Text <> ' + Chr(39) + Chr(39) + ') and not ' + Enum.Name + '.TryFromName(Value.Text, ' + EnumVar + ') then' + LineEnd
+          + '      raise OrmEnumRefused(' + Chr(39) + Found.Name + Chr(39) + ', ' + Chr(39) + Member.Name + Chr(39) + ', Value.Text);' + LineEnd
+          + '    Given.' + Member.Name + ' := ' + EnumVar + ';' + LineEnd
+          + '  end;' + LineEnd;
+      end;
+      Continue;
+    end;
     if Kind <> '' then
     begin
       Creates := Creates + '  AddProperty(' + Chr(39) + Member.Name + Chr(39) + ', ' + Kind + ', ' + TrueOrFalse(Member.Writable)
@@ -622,7 +670,7 @@ begin
   Result := Result
     + Method(Found, 'function %Load(Entity: TObject; Found: TOrmProperty): TOrmValue;', Given,
       Cast + Loads + '  Result := OrmText(' + Chr(39) + Chr(39) + ');' + LineEnd)
-    + Method(Found, 'procedure %Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue);', Given, Cast + Stores)
+    + Method(Found, 'procedure %Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue);', Given + EnumLocals, Cast + Stores)
     + Method(Found, 'function %Child(Entity: TObject; const Name: string): TObject;', Given,
       Cast + '  Result := nil;' + LineEnd + Children)
     + Method(Found, 'procedure %SetChild(Entity: TObject; const Name: string; Value: TObject);', Given, Cast + SetChildren)
@@ -636,7 +684,7 @@ end;
 function OrmGenerateDescriptors(Sources: TList<TOrmSource>; const UnitName: string; All: Boolean;
   out Output, Problem: string): Boolean;
 var
-  Classes, Described: TList<TParsedClass>;
+  Classes, Described, Enums: TList<TParsedClass>;
   Units: TList<String>;
   Index, Other: Int;
   Found: TParsedClass;
@@ -646,9 +694,10 @@ begin
   Output := '';
   Problem := '';
   Classes := TList<TParsedClass>.Create();
+  Enums := TList<TParsedClass>.Create();
   for Index := 0 to Sources.Count - 1 do
   begin
-    Problem := ReadSource(Sources[Index], Classes);
+    Problem := ReadSource(Sources[Index], Classes, Enums);
     if Problem <> '' then
       Exit;
   end;
@@ -686,8 +735,17 @@ begin
     end;
     Names := Names + Found.Name;
     Types := Types + Heading(Found);
-    Bodies := Bodies + Body(Classes, Described, Found, InheritsMapping(Classes, Found));
+    Bodies := Bodies + Body(Classes, Described, Enums, Found, InheritsMapping(Classes, Found), Units);
     Registered := Registered + '  OrmClasses().Add(' + DescriptorName(Found) + '.Create());' + LineEnd;
+  end;
+  { Blaise (v0.18 snapshot) miscompiles the names of an enumeration when they are asked from a
+    unit whose name has a dot: the descriptors of a class with an enumerated property go in a
+    unit with a plain name }
+  if (Pos('.', UnitName) >= 0) and (Pos('OrmEnum(', Bodies) >= 0) then
+  begin
+    Problem := 'the unit ' + UnitName + ' has a dot in its name and a described class has an enumerated property: '
+      + 'the Blaise compiler gets the names of an enumeration wrong in such a unit; give the unit a name without dots';
+    Exit;
   end;
   UsedUnits := '';
   for Index := 0 to Units.Count - 1 do
@@ -697,7 +755,7 @@ begin
     + 'unit ' + UnitName + ';' + LineEnd + LineEnd
     + 'interface' + LineEnd + LineEnd
     + 'uses' + LineEnd
-    + '  SysUtils, Generics.Collections, DateUtils, pasbernate.mapping, pasbernate.meta' + UsedUnits + ';' + LineEnd + LineEnd
+    + '  SysUtils, Generics.Collections, DateUtils, pasbernate.mapping, pasbernate.meta, pasbernate.faults' + UsedUnits + ';' + LineEnd + LineEnd
     + 'type' + LineEnd + Types + LineEnd
     + 'implementation' + LineEnd + LineEnd
     + Bodies

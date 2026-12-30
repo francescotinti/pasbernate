@@ -1,12 +1,12 @@
 { The generator of the descriptors: what it writes from shelf.pas is the file in the repository
-  (shelf.orm.pas), and those descriptors work on a real SQLite database. }
+  (shelfdescriptors.pas), and those descriptors work on a real SQLite database. }
 unit pasbernate.generator.tests;
 
 interface
 
 uses
   blaise.testing, SysUtils, StrUtils, Generics.Collections, DateUtils, IO.Files, basedb.target, basedb.connection,
-  pasbernate.mapping, pasbernate.meta, pasbernate.core, pasbernate.basedb, pasbernate.generator, shelf, shelf.orm;
+  pasbernate.mapping, pasbernate.meta, pasbernate.core, pasbernate.basedb, pasbernate.generator, pasbernate.schema, pasbernate.faults, shelf, shelfdescriptors;
 
 type
   TGeneratorTests = class(TTestCase)
@@ -68,9 +68,12 @@ begin
   Source.FileName := 'shelf.pas';
   Source.Text := ReadFile('../src/test/pascal/shelf.pas');
   Sources.Add(Source);
-  AssertTrue(OrmGenerateDescriptors(Sources, 'shelf.orm', False, Output, Problem));
+  AssertTrue(OrmGenerateDescriptors(Sources, 'shelfdescriptors', False, Output, Problem));
   AssertEquals('', Problem);
-  AssertTrue(Output = ReadFile('../src/test/pascal/shelf.orm.pas'));
+  AssertTrue(Output = ReadFile('../src/test/pascal/shelfdescriptors.pas'));
+  { a class with an enumerated property: not in a unit with a dot in its name (a defect of the compiler) }
+  AssertFalse(OrmGenerateDescriptors(Sources, 'shelf.orm', False, Output, Problem));
+  AssertEquals(0, Pos('the unit shelf.orm has a dot in its name and a described class has an enumerated property', Problem));
 end;
 
 procedure TGeneratorTests.WhatIsDescribed;
@@ -179,19 +182,22 @@ var
   Connection: TDbConnection;
   Found: TOrmPlan;
   Read: TPublisher;
-  Issue: TMagazine;
+  Issue, Sample: TMagazine;
   Statement: TDbStatement;
+  Several: TList<TObject>;
+  Names: TList<String>;
+  Refusal: string;
 begin
   Found := OrmPlanOf(TPublisher.Create());
   AssertEquals('id, founded, name', Found.ColumnList());
   OrmCheckLinks(Found);
-  AssertEquals('id, publisher_id, title, price, monthly, issues', OrmPlanOf(TMagazine.Create()).ColumnList());
+  AssertEquals('id, publisher_id, title, price, monthly, state, frequency, weight_grams, issues', OrmPlanOf(TMagazine.Create()).ColumnList());
   Target := DbParseTarget('main', FFolder + '/shelf.sqlite');
   DbLoadDriver(Target.Kind);
   Connection := TDbConnection.Create('main', Target, 0, 2000);
   Connection.Exec('create table pb_publishers (id integer primary key, founded text, name text)');
   Connection.Exec('create table pb_magazines (id integer primary key, publisher_id integer, title text, price real, '
-    + 'monthly integer, issues integer)');
+    + 'monthly integer, state text, frequency integer, weight_grams real, issues integer)');
   NewUnitOfWork(Connection);
   FDatabase.Transact('main', @BirthWork);
   AssertTrue(FOwner.Id > 0);
@@ -216,6 +222,80 @@ begin
   FMagazines.Load(Read.Magazines[1].Id, Issue);
   AssertTrue(FMagazines.LoadReference(Issue, 'Publisher'));
   AssertEquals('Einaudi', Issue.Publisher.Name);
+  { ---- enumerations and a converter ---- }
+  { a new row has the first value of each: its name in one column, its number in the other }
+  Statement := Connection.Prepare('select count(*) from pb_magazines where state = ''draft'' and frequency = 0 and weight_grams = 0');
+  AssertTrue(Statement.Next());
+  AssertEquals(2, Int(Statement.AsInteger(0)));
+  Statement.Close();
+  { changed in a managed object: one update, with the name, the number and the kilograms }
+  NewUnitOfWork(Connection);
+  Issue := TMagazine(FMagazines.Find(Read.Magazines[1].Id));
+  Issue.State := msOnSale;
+  Issue.Frequency := fqMonthly;
+  Issue.WeightGrams := 250;
+  AssertEquals(1, FMagazines.Flush());
+  AssertEquals(0, FMagazines.Flush());
+  Statement := Connection.Prepare('select count(*) from pb_magazines where state = ''on sale'' and frequency = 2 and weight_grams = 0.25');
+  AssertTrue(Statement.Next());
+  AssertEquals(1, Int(Statement.AsInteger(0)));
+  Statement.Close();
+  { read back into the types of the class }
+  NewUnitOfWork(Connection);
+  Issue := TMagazine(FMagazines.Find(Read.Magazines[1].Id));
+  AssertTrue(Issue.State = msOnSale);
+  AssertTrue(Issue.Frequency = fqMonthly);
+  AssertEquals(250, Int(Issue.WeightGrams));
+  { conditions and queries speak of the column: the name, the number, the kilograms }
+  Several := TList<TObject>.Create();
+  FMagazines.FindFiltered(TOrmExample.Create(nil).WhereText('State', ocEqual, 'on sale'), Several);
+  AssertEquals(1, Several.Count);
+  Several := TList<TObject>.Create();
+  FMagazines.FindFiltered(TOrmExample.Create(nil).WhereInteger('Frequency', ocEqual, Ord(fqMonthly)), Several);
+  AssertEquals(1, Several.Count);
+  AssertEquals(1, Int(FMagazines.CreateQuery('from TMagazine m where m.State = ''on sale'' and m.Frequency = 2 and m.WeightGrams < 1').Count()));
+  AssertEquals(1, Int(FMagazines.CreateQuery('from TMagazine m where m.State = :state').SetText('state', 'draft').Count()));
+  { by example: an enumeration counts when it is not at its first value }
+  Sample := TMagazine.Create();
+  Several := TList<TObject>.Create();
+  FMagazines.FindFiltered(TOrmExample.Create(Sample), Several);
+  AssertEquals(2, Several.Count);
+  Sample.State := msOnSale;
+  Several := TList<TObject>.Create();
+  FMagazines.FindFiltered(TOrmExample.Create(Sample), Several);
+  AssertEquals(1, Several.Count);
+  AssertEquals('Linea', TMagazine(Several[0]).Title);
+  { the schema: the columns have the types of the table, not of the class }
+  Names := TList<String>.Create();
+  Names.Add('TMagazine');
+  AssertEquals('create table pb_magazines (id integer primary key, publisher_id integer, title text, price real, monthly integer, '
+    + 'state text, frequency integer, weight_grams real, issues integer)', OrmSchemaScript(Names, odSqlite)[0]);
+  { NULL reads as the first value; a text that is no value is refused, with the class and the property }
+  Connection.Exec('update pb_magazines set state = null, frequency = null, weight_grams = null where title = ''Arco''');
+  Connection.Exec('update pb_magazines set state = ''lost'' where title = ''Linea''');
+  NewUnitOfWork(Connection);
+  Issue := TMagazine(FMagazines.Find(Read.Magazines[0].Id));
+  AssertTrue(Issue.State = msDraft);
+  AssertTrue(Issue.Frequency = fqUnknown);
+  AssertEquals(0, Int(Issue.WeightGrams));
+  Refusal := '';
+  try
+    FMagazines.Find(Read.Magazines[1].Id);
+  except
+    on E: EOrmMapping do
+      Refusal := E.Fault + ': ' + E.Message;
+  end;
+  AssertEquals('enum-unknown: TMagazine: «lost» is not a value of the property «State»', Refusal);
+  Connection.Exec('update pb_magazines set state = ''CLOSED'', frequency = 9 where title = ''Linea''');
+  NewUnitOfWork(Connection);
+  Refusal := '';
+  try
+    FMagazines.Find(Read.Magazines[1].Id);
+  except
+    on E: EOrmMapping do
+      Refusal := E.Fault + ': ' + E.Message;
+  end;
+  AssertEquals('enum-unknown: TMagazine: «9» is not a value of the property «Frequency»', Refusal);
   Connection.Close();
 end;
 

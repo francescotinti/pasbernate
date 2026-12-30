@@ -178,6 +178,7 @@ type
     function City(const Name, CountryCode: string): TCity;
     function CityNames(Cities: TList<TCity>): string;
     function LinkFault(const By: string): string;
+    function ConverterFault(const What: string): string;
     procedure TextKeyLinks;
     procedure Crud;
     procedure ByExample;
@@ -236,6 +237,7 @@ type
     procedure FixedFilterOnSqlite;
     procedure TextKeysOnSqlite;
     procedure TextKeyLinksOnSqlite;
+    procedure ConvertersThatDoNotStand;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -269,6 +271,8 @@ var
   GCityBy: string;
   { the country of a city is written with the city }
   GCountryCascade: Boolean;
+  { what the mapping of a country says wrongly about converters ('' = nothing) }
+  GWrongConverter: string;
 
 constructor TAuthor.Create;
 begin
@@ -539,6 +543,12 @@ begin
     Into.DeleteOrphans('Cities');
   end;
   Into.ManyToMany('Twins', 'pb_twins', 'country_code', 'city_id', 'Name');
+  if GWrongConverter = 'enum' then
+    Into.EnumByNumber('Name')
+  else if GWrongConverter = 'object' then
+    Into.Convert('Name', TCountry.Create())
+  else if GWrongConverter = 'missing' then
+    Into.EnumByName('Flag');
 end;
 
 function TCountryClass.Load(Entity: TObject; Found: TOrmProperty): TOrmValue;
@@ -691,7 +701,7 @@ begin
   else if LowerCase(TypeName) = 'tbook' then
     Result := Books
   else
-    { the classes described by the generator (shelf.orm) }
+    { the classes described by the generator (shelfdescriptors) }
     Result := OrmClasses().Find(TypeName);
 end;
 
@@ -744,6 +754,7 @@ begin
   GCityCascade := '';
   GCityBy := 'CountryCode';
   GCountryCascade := False;
+  GWrongConverter := '';
   OrmMappingsChanged();
   FConnection := nil;
   OrmUseTexts(nil);
@@ -2232,6 +2243,31 @@ begin
   end;
   GCityBy := 'CountryCode';
   OrmMappingsChanged();
+end;
+
+{ What the plan of a country is refused for when its mapping says What about converters. }
+function TPasbernateTests.ConverterFault(const What: string): string;
+begin
+  Result := '';
+  GWrongConverter := What;
+  OrmMappingsChanged();
+  try
+    OrmPlanOf(TCountry.Create());
+  except
+    on E: EOrmMapping do
+      Result := E.Fault + ': ' + E.Message;
+  end;
+  GWrongConverter := '';
+  OrmMappingsChanged();
+end;
+
+procedure TPasbernateTests.ConvertersThatDoNotStand;
+begin
+  AssertEquals('enum-not: TCountry: the property «Name» is not of an enumerated type: EnumByName and EnumByNumber are for those',
+    ConverterFault('enum'));
+  AssertEquals('converter-not: TCountry: the converter of the property «Name» is not a TOrmConverter', ConverterFault('object'));
+  AssertEquals(0, Pos('no-such-property: ', ConverterFault('missing')));
+  AssertEquals('', ConverterFault(''));
 end;
 
 { Links to and from a class whose key is a text: the linked object, the list, the table in the middle. }

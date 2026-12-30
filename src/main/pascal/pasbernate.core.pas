@@ -1038,6 +1038,8 @@ var
   Index, Other: Int;
   Title, KeyName: string;
   Described: TOrmClass;
+  Given: TObject;
+  Converter: TOrmConverter;
 begin
   Result := nil;
   Title := Entity.ClassName;
@@ -1085,6 +1087,35 @@ begin
     end;
     if Found.Kind = okOther then
       raise OrmFault('unstorable-type', [Title, Found.Name]);
+    { a converter stands between the property and its column: from here on the plan holds the
+      property as the table sees it. An enumeration always has one: by name unless it is said }
+    Given := Declared.ConverterOf(Found.Name);
+    Converter := nil;
+    if Given <> nil then
+    begin
+      if not (Given is TOrmConverter) then
+        raise OrmFault('converter-not', [Title, Found.Name]);
+      Converter := TOrmConverter(Given);
+    end
+    else if Declared.EnumFormOf(Found.Name) <> '' then
+    begin
+      if Found.Kind <> okEnum then
+        raise OrmFault('enum-not', [Title, Found.Name]);
+      if Declared.EnumFormOf(Found.Name) = 'number' then
+        Converter := TOrmEnumByNumber.Create()
+      else
+        Converter := TOrmEnumByName.Create();
+    end
+    else if Found.Kind = okEnum then
+      Converter := TOrmEnumByName.Create();
+    if Converter <> nil then
+    begin
+      if (Converter.ColumnKind() = okOther) or (Converter.ColumnKind() = okEnum) then
+        raise OrmFault('converter-kind', [Title, Found.Name]);
+      if Declared.TrueTextOf(Found.Name) <> '' then
+        raise OrmFault('converter-and-texts', [Title, Found.Name]);
+      Found := OrmConverted(Found, Converter);
+    end;
     Item := TOrmColumn.Create();
     Item.Prop := Found;
     Item.Column := Declared.ColumnOf(Found.Name);
@@ -1857,6 +1888,12 @@ begin
           okDateTime: Counts := Value.DateTime.Date.Year <> 0;
         else
           Counts := False;
+        end;
+        { an enumeration at its first value says nothing, like a zero; and it is never "contains" }
+        if (Column.Prop.Source <> nil) and (Column.Prop.Source.Kind = okEnum) then
+        begin
+          Counts := Column.Prop.Owner.Load(Example.Sample(), Column.Prop.Source).IntValue <> 0;
+          Compare := ocEqual;
         end;
         if Counts then
           Parts.Add(Condition(MainTarget(Query, Column), Compare, Column.Prop.Kind, Value, Example.IsIgnoreCase(), Bound));

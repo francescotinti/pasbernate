@@ -385,6 +385,45 @@ A read-only class is read as any other (`Get`, `Find`, queries, `Fetch`); `Save`
 Boolean stored as text is written, read, searched (`WhereBoolean`, the sample object) and counted
 (`CountBy`) as a Boolean; a text in the column that is neither of the two reads as false.
 
+### Enumerations and converters
+
+A property of an enumerated type is stored as the **name** of its value, in a text column
+(JPA's `@Enumerated(STRING)`), unless the mapping says `Into.EnumByNumber('Frequency')`: then it is
+its number, in an integer column. The name is what Blaise calls the name: the identifier, or the
+display name of the `enum … end` form, so a table can hold the texts a reader sees.
+
+    TMagazineState = enum
+      msDraft = ('draft'),
+      msOnSale = ('on sale')
+    end;
+
+    Magazine.State := msOnSale;                // update pb_magazines set state = 'on sale' …
+
+A **converter** stands between a property and a column of another type (JPA's
+`AttributeConverter`): a class with three methods, declared with `Into.Convert`.
+
+    TGramsAsKilograms = class(TOrmConverter)   // grams in the class, kilograms in the table
+      function ColumnKind: TOrmKind; override;                 // okFloat
+      function ToColumn(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue; override;
+      function ToProperty(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue; override;
+    end;
+
+    Into.Convert('WeightGrams', TGramsAsKilograms.Create());
+
+To know:
+
+- From the mapping on, the library sees the **column**: conditions, orders and queries on a
+  converted property are written with the values of the column (`WhereText('State', ocEqual,
+  'on sale')`, `m.Frequency = 2`, `m.WeightGrams < 1`), and the schema has the type of the column.
+- A NULL column reads as the first value of the enumeration; a text or a number that is no value
+  is refused (`enum-unknown`, with the class and the property). Names are found whatever their case.
+- In a search by example an enumeration at its first value (number 0) says nothing, like a zero.
+- A descriptor declares the property as `okEnum` and gives name and number together
+  (`OrmEnum(TState.NameOf(V), Ord(V))`); the generator writes this for you. **The unit of the
+  descriptors must have a name without dots** when a class has an enumerated property: the Blaise
+  compiler (v0.18 snapshot) gets the names of an enumeration wrong when they are asked from a unit
+  whose name has a dot, and the generator refuses to write one.
+
 ### Computed properties: `Formula`
 
 A property the database computes at every read, with no column of its own: Hibernate's `@Formula`.
@@ -450,7 +489,7 @@ create an object, and the linked objects and lists. Classes are found by name th
 
 You do not write descriptors: the generator does, from your sources.
 
-    tools/descriptors/target/pasbernate-descriptors --unit=myapp.orm --output=src/main/pascal/myapp.orm.pas \
+    tools/descriptors/target/pasbernate-descriptors --unit=myapporm --output=src/main/pascal/myapporm.pas \
         src/main/pascal/models/*.pas
 
 It reads the units, finds the classes with a `Mapping` method (`--all`: every class) and writes one
@@ -467,7 +506,7 @@ With PasBuild, `plugins/pasbuild-generate` (a plugin that runs the programs writ
 PasBuild has no such phase) does it as `pasbuild generate`; in `pasbuild-plugins.properties`, next to
 `project.xml`:
 
-    generate.myapp = path/to/pasbernate-descriptors --unit=myapp.orm --output=src/main/pascal/myapp.orm.pas src/main/pascal/models/*.pas
+    generate.myapp = path/to/pasbernate-descriptors --unit=myapporm --output=src/main/pascal/myapporm.pas src/main/pascal/models/*.pas
 
 To build the generator: `./build.sh install` here, then `pasbuild compile` in `tools/descriptors`.
 
@@ -499,7 +538,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (28 tests)
+    ./build.sh            # compiles and runs the tests: OK (29 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

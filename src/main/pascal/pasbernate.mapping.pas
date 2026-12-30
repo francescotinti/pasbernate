@@ -42,6 +42,12 @@ type
     FTable, FDatabase, FKey, FVersion: string;
     FOnlyListed, FReadOnly: Boolean;
     FBooleans, FTrueTexts, FFalseTexts: TList<String>;
+    { the properties with a converter: the name, the converter (nil for the two forms of an
+      enumeration) and the form ('name', 'number', '' with a converter) }
+    FConverted, FEnumForms: TList<String>;
+    FConverters: TList<TObject>;
+    function IndexOfConverted(const Name: string): Int;
+    procedure SetConverted(const PropertyName, Form: string; Converter: TObject);
     FFormulaNames, FFormulaTexts: TList<String>;
     FWhere: string;
     function IndexOfBoolean(const Name: string): Int;
@@ -75,6 +81,20 @@ type
     { A Boolean property stored as text: BooleanAs('Active', 'Y', 'N'). A text that is neither
       reads as false. It is Hibernate's yes_no / true_false type. }
     procedure BooleanAs(const PropertyName, TrueText, FalseText: string);
+    { A converter between a property and its column (JPA's AttributeConverter): the property has
+      one type in the class and another in the table. Converter is a TOrmConverter (unit
+      pasbernate.meta). From there on the library sees the column: conditions, orders and queries
+      on the property are written with the values of the column.
+        Into.Convert('WeightGrams', TGramsAsKilograms.Create()); }
+    procedure Convert(const PropertyName: string; Converter: TObject);
+    { A property of an enumerated type is stored as the name of its value (the default: a text
+      column) or as its number (an integer column). JPA's @Enumerated(STRING) and (ORDINAL). }
+    procedure EnumByName(const PropertyName: string);
+    procedure EnumByNumber(const PropertyName: string);
+    { nil if the property has no converter of its own; 'name', 'number' or '' for EnumFormOf. }
+    function ConverterOf(const PropertyName: string): TObject;
+    function EnumFormOf(const PropertyName: string): string;
+    function ConvertedNames: TList<String>;
     (* A computed property (Hibernate's @Formula): it has no column, the database computes it at
        every read from this piece of SQL, and it is never written. The columns of the class's own
        table are written as {alias}.column; a parameter (:today) takes the value the unit of work
@@ -274,6 +294,9 @@ begin
   FAssociations := TList<TOrmAssociation>.Create();
   FReadOnly := False;
   FWhere := '';
+  FConverted := TList<String>.Create();
+  FEnumForms := TList<String>.Create();
+  FConverters := TList<TObject>.Create();
   FBooleans := TList<String>.Create();
   FTrueTexts := TList<String>.Create();
   FFormulaNames := TList<String>.Create();
@@ -423,6 +446,72 @@ begin
   for Index := 0 to FBooleans.Count - 1 do
     if LowerCase(FBooleans[Index]) = LowerCase(Name) then
       Result := Index;
+end;
+
+function TOrmMapping.IndexOfConverted(const Name: string): Int;
+var
+  Index: Int;
+begin
+  Result := -1;
+  for Index := 0 to FConverted.Count - 1 do
+    if LowerCase(FConverted[Index]) = LowerCase(Name) then
+      Result := Index;
+end;
+
+procedure TOrmMapping.SetConverted(const PropertyName, Form: string; Converter: TObject);
+var
+  Index: Int;
+begin
+  Index := IndexOfConverted(PropertyName);
+  if Index < 0 then
+  begin
+    FConverted.Add(PropertyName);
+    FEnumForms.Add(Form);
+    FConverters.Add(Converter);
+  end
+  else
+  begin
+    FEnumForms[Index] := Form;
+    FConverters[Index] := Converter;
+  end;
+end;
+
+procedure TOrmMapping.Convert(const PropertyName: string; Converter: TObject);
+begin
+  SetConverted(PropertyName, '', Converter);
+end;
+
+procedure TOrmMapping.EnumByName(const PropertyName: string);
+begin
+  SetConverted(PropertyName, 'name', nil);
+end;
+
+procedure TOrmMapping.EnumByNumber(const PropertyName: string);
+begin
+  SetConverted(PropertyName, 'number', nil);
+end;
+
+function TOrmMapping.ConverterOf(const PropertyName: string): TObject;
+begin
+  Result := nil;
+  if IndexOfConverted(PropertyName) >= 0 then
+    Result := FConverters[IndexOfConverted(PropertyName)];
+end;
+
+function TOrmMapping.EnumFormOf(const PropertyName: string): string;
+begin
+  Result := '';
+  if IndexOfConverted(PropertyName) >= 0 then
+    Result := FEnumForms[IndexOfConverted(PropertyName)];
+end;
+
+function TOrmMapping.ConvertedNames: TList<String>;
+var
+  Index: Int;
+begin
+  Result := TList<String>.Create();
+  for Index := 0 to FConverted.Count - 1 do
+    Result.Add(FConverted[Index]);
 end;
 
 procedure TOrmMapping.BooleanAs(const PropertyName, TrueText, FalseText: string);
@@ -576,6 +665,8 @@ begin
     FWhere := Other.FWhere;
   for Index := 0 to Other.FBooleans.Count - 1 do
     BooleanAs(Other.FBooleans[Index], Other.FTrueTexts[Index], Other.FFalseTexts[Index]);
+  for Index := 0 to Other.FConverted.Count - 1 do
+    SetConverted(Other.FConverted[Index], Other.FEnumForms[Index], Other.FConverters[Index]);
   for Index := 0 to Other.FFormulaNames.Count - 1 do
     Formula(Other.FFormulaNames[Index], Other.FFormulaTexts[Index]);
   for Index := 0 to Other.FProperties.Count - 1 do
@@ -670,6 +761,8 @@ begin
     Result.Add(FEmptyIsNull[Index]);
   for Index := 0 to FBooleans.Count - 1 do
     Result.Add(FBooleans[Index]);
+  for Index := 0 to FConverted.Count - 1 do
+    Result.Add(FConverted[Index]);
   if FVersion <> '' then
     Result.Add(FVersion);
 end;

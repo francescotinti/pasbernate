@@ -1,11 +1,11 @@
 (* Written by the pasbernate generator: do not edit, run it again.
    Descriptors of: TPublisher, TMagazine. *)
-unit shelf.orm;
+unit shelfdescriptors;
 
 interface
 
 uses
-  SysUtils, Generics.Collections, DateUtils, pasbernate.mapping, pasbernate.meta, shelf;
+  SysUtils, Generics.Collections, DateUtils, pasbernate.mapping, pasbernate.meta, pasbernate.faults, shelf;
 
 type
   TPublisherOrm = class(TOrmClass)
@@ -150,6 +150,9 @@ begin
   AddProperty('Title', okText, True, True);
   AddProperty('Price', okFloat, True, True);
   AddProperty('Monthly', okBoolean, True, True);
+  AddProperty('State', okEnum, True, True);
+  AddProperty('Frequency', okEnum, True, True);
+  AddProperty('WeightGrams', okInteger, True, True);
   AddNested('Publisher', 'TPublisher', False, True, True);
   AddProperty('Issues', okInteger, True, False);
 end;
@@ -184,6 +187,12 @@ begin
     Exit(OrmFloat(Given.Price));
   if Found.LowerName = 'monthly' then
     Exit(OrmBoolean(Given.Monthly));
+  if Found.LowerName = 'state' then
+    Exit(OrmEnum(TMagazineState.NameOf(Given.State), Ord(Given.State)));
+  if Found.LowerName = 'frequency' then
+    Exit(OrmEnum(TFrequency.NameOf(Given.Frequency), Ord(Given.Frequency)));
+  if Found.LowerName = 'weightgrams' then
+    Exit(OrmInteger(Given.WeightGrams));
   if Found.LowerName = 'issues' then
     Exit(OrmInteger(Given.Issues));
   Result := OrmText('');
@@ -192,6 +201,8 @@ end;
 procedure TMagazineOrm.Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue);
 var
   Given: TMagazine;
+  EnumState: TMagazineState;
+  EnumFrequency: TFrequency;
 begin
   Given := TMagazine(Entity);
   if Found.LowerName = 'id' then
@@ -204,6 +215,36 @@ begin
     Given.Price := Value.FloatValue;
   if Found.LowerName = 'monthly' then
     Given.Monthly := Value.IntValue <> 0;
+  if Found.LowerName = 'state' then
+  begin
+    EnumState := Low(TMagazineState);
+    if Value.Kind = okInteger then
+    begin
+      if TMagazineState.NameOf(TMagazineState(Value.IntValue)) <> '' then
+        EnumState := TMagazineState(Value.IntValue)
+      else if Value.IntValue <> 0 then
+        raise OrmEnumRefused('TMagazine', 'State', IntToStr(Value.IntValue));
+    end
+    else if (Value.Text <> '') and not TMagazineState.TryFromName(Value.Text, EnumState) then
+      raise OrmEnumRefused('TMagazine', 'State', Value.Text);
+    Given.State := EnumState;
+  end;
+  if Found.LowerName = 'frequency' then
+  begin
+    EnumFrequency := Low(TFrequency);
+    if Value.Kind = okInteger then
+    begin
+      if TFrequency.NameOf(TFrequency(Value.IntValue)) <> '' then
+        EnumFrequency := TFrequency(Value.IntValue)
+      else if Value.IntValue <> 0 then
+        raise OrmEnumRefused('TMagazine', 'Frequency', IntToStr(Value.IntValue));
+    end
+    else if (Value.Text <> '') and not TFrequency.TryFromName(Value.Text, EnumFrequency) then
+      raise OrmEnumRefused('TMagazine', 'Frequency', Value.Text);
+    Given.Frequency := EnumFrequency;
+  end;
+  if Found.LowerName = 'weightgrams' then
+    Given.WeightGrams := Value.IntValue;
   if Found.LowerName = 'issues' then
     Given.Issues := Int(Value.IntValue);
 end;

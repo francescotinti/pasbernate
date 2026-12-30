@@ -24,6 +24,10 @@ type
   end;
 
 procedure OrmUseTexts(Texts: TOrmTexts);
+{ For a descriptor: what was read from the table is not a value of an enumerated property.
+  Given is the text, or the number written as text.
+    raise OrmEnumRefused('TOrder', 'State', Given); }
+function OrmEnumRefused(const TypeName, PropertyName, Given: string): EOrmMapping;
 { Template with %1 … %9 replaced by the parts. }
 function OrmFill(const Template: string; Parts: TList<String>): string;
 { The text of a fault: the host's, or the English one; the code itself if nobody knows it. }
@@ -104,6 +108,11 @@ begin
   Result.Parts := Given;
 end;
 
+function OrmEnumRefused(const TypeName, PropertyName, Given: string): EOrmMapping;
+begin
+  Result := OrmFault('enum-unknown', [TypeName, PropertyName, Given]);
+end;
+
 initialization
   GEnglish := TDictionary<string, string>.Create();
   GEnglish.Add('related-not-described', '%1.%2: the class %3 is not among the described ones');
@@ -136,6 +145,11 @@ initialization
   GEnglish.Add('read-only-class', '%1 is read-only: %2 is refused');
   GEnglish.Add('version-not-integer', '%1: the version «%2» must be an integer column, not the key, never NULL');
   GEnglish.Add('key-kind', '%1: the key «%2» must be an integer or a text');
+  GEnglish.Add('converter-not', '%1: the converter of the property «%2» is not a TOrmConverter');
+  GEnglish.Add('converter-kind', '%1: the converter of the property «%2» must give a column of a simple type');
+  GEnglish.Add('converter-and-texts', '%1: the property «%2» has a converter and the two texts of a Boolean: one or the other');
+  GEnglish.Add('enum-not', '%1: the property «%2» is not of an enumerated type: EnumByName and EnumByNumber are for those');
+  GEnglish.Add('enum-unknown', '%1: «%3» is not a value of the property «%2»');
   GEnglish.Add('key-missing', '%1: the key «%2» is a text and the program gives it: it is empty');
   GEnglish.Add('key-is-text', '%1.%2: the key of the class is a text: the method for it is %2ByText');
   GEnglish.Add('key-is-integer', '%1.%2: the key of the class is a number: the method for it has no «ByText»');

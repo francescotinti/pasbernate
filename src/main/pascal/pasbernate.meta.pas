@@ -18,7 +18,9 @@ uses
   SysUtils, Generics.Collections, DateUtils, pasbernate.mapping;
 
 type
-  TOrmKind = (okText, okInteger, okBoolean, okFloat, okDate, okTime, okDateTime, okInstant, okOther);
+  { okEnum: a property of an enumerated type. Its value carries the name (Text) and the number
+    (IntValue) together; it is stored as one or the other, through a converter. }
+  TOrmKind = (okText, okInteger, okBoolean, okFloat, okDate, okTime, okDateTime, okInstant, okOther, okEnum);
 
   { The value of a property: the field of its Kind applies (a Boolean is in IntValue, 0 or 1). }
   TOrmValue = record
@@ -33,6 +35,36 @@ type
   end;
 
   TOrmClass = class;
+  TOrmProperty = class;
+
+  { Between a property and its column, when the two are not of the same type (JPA's
+    AttributeConverter). Declared with Mapping.Convert. ColumnKind is one of the simple kinds;
+    ToColumn receives the value of the property, ToProperty the value read from the column (a
+    NULL column arrives as zero or the empty text). Declared is the property of the class, for the
+    messages. A converter keeps no state of its own: one serves every object. }
+  TOrmConverter = class
+  public
+    function ColumnKind: TOrmKind; virtual; abstract;
+    function ToColumn(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue; virtual; abstract;
+    function ToProperty(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue; virtual; abstract;
+  end;
+
+  { The two forms of an enumeration: the name of the value in a text column, its number in an
+    integer one. The descriptor gives name and number together (OrmEnum) and receives back a text
+    or an integer, which it turns into the value (or refuses: OrmEnumRefused). }
+  TOrmEnumByName = class(TOrmConverter)
+  public
+    function ColumnKind: TOrmKind; override;
+    function ToColumn(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue; override;
+    function ToProperty(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue; override;
+  end;
+
+  TOrmEnumByNumber = class(TOrmConverter)
+  public
+    function ColumnKind: TOrmKind; override;
+    function ToColumn(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue; override;
+    function ToProperty(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue; override;
+  end;
 
   { A property of a simple type. }
   TOrmProperty = class
@@ -43,6 +75,11 @@ type
     { stored but not shown by the host (e.g. a property of the public section) }
     Hidden: Boolean;
     Owner: TOrmClass;
+    { A converted property as the table sees it: Kind is the kind of the column, Source the
+      property of the class, Converter what stands between the two. Both nil for a property of
+      the descriptor itself. OrmLoad and OrmStore go through the converter. }
+    Source: TOrmProperty;
+    Converter: TOrmConverter;
   end;
 
   { A property that is another object, or a list of objects. }
@@ -140,6 +177,10 @@ function OrmInteger(Number: Int64): TOrmValue;
 function OrmFloat(Number: Float64): TOrmValue;
 function OrmBoolean(Flag: Boolean): TOrmValue;
 function OrmText(const Text: string): TOrmValue;
+{ The value of an enumerated property, for a descriptor: OrmEnum(TState.NameOf(V), Ord(V)). }
+function OrmEnum(const Name: string; Number: Int64): TOrmValue;
+{ The property as the table sees it through Converter (see TOrmProperty.Source). }
+function OrmConverted(Source: TOrmProperty; Converter: TOrmConverter): TOrmProperty;
 function OrmDate(const Value: TDate): TOrmValue;
 function OrmTime(const Value: TTime): TOrmValue;
 function OrmDateTime(const Value: TDateTime): TOrmValue;
@@ -302,12 +343,68 @@ end;
 
 function OrmLoad(Entity: TObject; Found: TOrmProperty): TOrmValue;
 begin
-  Result := Found.Owner.Load(Entity, Found);
+  if Found.Converter = nil then
+    Result := Found.Owner.Load(Entity, Found)
+  else
+    Result := Found.Converter.ToColumn(Found.Source, Found.Owner.Load(Entity, Found.Source));
 end;
 
 procedure OrmStore(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue);
 begin
-  Found.Owner.Store(Entity, Found, Value);
+  if Found.Converter = nil then
+    Found.Owner.Store(Entity, Found, Value)
+  else
+    Found.Owner.Store(Entity, Found.Source, Found.Converter.ToProperty(Found.Source, Value));
+end;
+
+function OrmEnum(const Name: string; Number: Int64): TOrmValue;
+begin
+  Result := Plain(okEnum);
+  Result.Text := Name;
+  Result.IntValue := Number;
+end;
+
+function OrmConverted(Source: TOrmProperty; Converter: TOrmConverter): TOrmProperty;
+begin
+  Result := TOrmProperty.Create();
+  Result.Name := Source.Name;
+  Result.LowerName := Source.LowerName;
+  Result.Kind := Converter.ColumnKind();
+  Result.Writable := Source.Writable;
+  Result.Hidden := Source.Hidden;
+  Result.Owner := Source.Owner;
+  Result.Source := Source;
+  Result.Converter := Converter;
+end;
+
+function TOrmEnumByName.ColumnKind: TOrmKind;
+begin
+  Result := okText;
+end;
+
+function TOrmEnumByName.ToColumn(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue;
+begin
+  Result := OrmText(Value.Text);
+end;
+
+function TOrmEnumByName.ToProperty(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue;
+begin
+  Result := OrmText(Value.Text);
+end;
+
+function TOrmEnumByNumber.ColumnKind: TOrmKind;
+begin
+  Result := okInteger;
+end;
+
+function TOrmEnumByNumber.ToColumn(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue;
+begin
+  Result := OrmInteger(Value.IntValue);
+end;
+
+function TOrmEnumByNumber.ToProperty(Declared: TOrmProperty; const Value: TOrmValue): TOrmValue;
+begin
+  Result := OrmInteger(Value.IntValue);
 end;
 
 end.
