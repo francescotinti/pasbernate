@@ -346,6 +346,30 @@ var
       Indexes.Add(Wanted);
   end;
 
+  { The type of a column that holds the key of Key's class. }
+  function KeyLinkType(Key: TOrmColumn): string;
+  begin
+    if Key.Prop.Kind <> okText then
+      Exit(LinkType);
+    if Dialect = odMysql then
+      Exit('varchar(190)');
+    Result := 'text';
+  end;
+
+  { A text column that holds a key is indexed: MySQL wants a length for it. }
+  procedure KeyLinkColumn(const TableName, ColumnName: string; Key: TOrmColumn);
+  var
+    Found: TSchemaTable;
+    Position: Int;
+  begin
+    Found := TableNamed(Tables, TableName);
+    if (Found = nil) or (Key.Prop.Kind <> okText) then
+      Exit;
+    Position := Found.Columns.IndexOf(LowerCase(ColumnName));
+    if Position >= 0 then
+      Found.Types[Position] := KeyLinkType(Key);
+  end;
+
 begin
   Result := TList<String>.Create();
   Tables := TList<TSchemaTable>.Create();
@@ -405,15 +429,23 @@ begin
           Table := TSchemaTable.Create(Link.Through);
           Table.Columns.Add(Link.OwnColumn);
           Table.Columns.Add(Link.OtherColumn);
+          Table.Types.Add(KeyLinkType(Plan.Key));
+          Table.Types.Add(KeyLinkType(Related.Key));
           Middles.Add(Table);
           IndexOn(Link.Through, Link.OtherColumn);
         end;
       end
       else if not Link.IsList then
-        IndexOn(Plan.Table, Plan.ColumnOf(Link.By).Column)
+      begin
+        KeyLinkColumn(Plan.Table, Plan.ColumnOf(Link.By).Column, Related.Key);
+        IndexOn(Plan.Table, Plan.ColumnOf(Link.By).Column);
+      end
       else if TableNamed(Tables, Related.Table) <> nil then
+      begin
         { the column is in the table of the items: indexed only if that table is created here }
+        KeyLinkColumn(Related.Table, Related.ColumnOf(Link.By).Column, Plan.Key);
         IndexOn(Related.Table, Related.ColumnOf(Link.By).Column);
+      end;
     end;
   end;
   for Index := 0 to Tables.Count - 1 do
@@ -434,8 +466,8 @@ begin
   for Index := 0 to Middles.Count - 1 do
   begin
     Table := Middles[Index];
-    Result.Add('create table ' + Table.Name + ' (' + Table.Columns[0] + ' ' + LinkType + ' not null, ' + Table.Columns[1] + ' '
-      + LinkType + ' not null, primary key (' + Table.Columns[0] + ', ' + Table.Columns[1] + '))');
+    Result.Add('create table ' + Table.Name + ' (' + Table.Columns[0] + ' ' + Table.Types[0] + ' not null, ' + Table.Columns[1] + ' '
+      + Table.Types[1] + ' not null, primary key (' + Table.Columns[0] + ', ' + Table.Columns[1] + '))');
   end;
   for Index := 0 to Indexes.Count - 1 do
     Result.Add(Indexes[Index]);

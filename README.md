@@ -128,7 +128,13 @@ or `c.id`), the schema (`text primary key`; `varchar(190) primary key` on MySQL)
 To know: the database never chooses a text key, so there is no "new or already there?" to read
 from the key: `SaveOrUpdate` tries the update first. MySQL and MariaDB compare texts without
 looking at case while the session does: `'IT'` and `'it'` are one row there and two objects here.
-A link to a class with a text key is not there yet.
+Links work with a text key as with a number: the column of a `Reference` holds the code (a string
+property, `EmptyIsNull` for "no country"), a list goes by the code its items carry, the table in
+the middle of a `ManyToMany` holds it, and `Fetch`, `Need` and the joins of the query language go
+through it. The column of a link and the key it points to must be of the same kind. With a cascade,
+a linked object with a text key has its key before it has a row: the session asks the table
+whether the row is there (one read) and inserts it if not. In the schema a column that holds a
+text key is `text` (`varchar(190)` on MySQL, where it is indexed).
 
 ### Versions
 
@@ -493,13 +499,13 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (27 tests)
+    ./build.sh            # compiles and runs the tests: OK (28 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary
 folder; with `PASBERNATE_TEST_PG`, `PASBERNATE_TEST_MYSQL` (MariaDB) and `PASBERNATE_TEST_MYSQL8`
 (MySQL), addresses like `postgres://user:password@host:port/database`, the same scenarios run against
-real servers (the tables `pb_authors`, `pb_books`, `pb_favourites` and `pb_countries` are created and dropped).
+real servers (the tables `pb_authors`, `pb_books`, `pb_favourites`, `pb_countries`, `pb_cities` and `pb_twins` are created and dropped).
 
 ## License
 

@@ -108,7 +108,9 @@ initialization
   GEnglish := TDictionary<string, string>.Create();
   GEnglish.Add('related-not-described', '%1.%2: the class %3 is not among the described ones');
   GEnglish.Add('related-no-table', '%1.%2: the class %3 does not declare a table');
-  GEnglish.Add('link-not-integer-of', '%1.%2: the link «%3» is not an integer property with a column of the class %4');
+  GEnglish.Add('link-not-key-of', '%1.%2: the link «%3» is not an integer or text property with a column of the class %4');
+  GEnglish.Add('link-kind-of', '%1.%2: the link «%3» of the class %4 and the key of %1 are not of the same kind (number, text)');
+  GEnglish.Add('link-kind', '%1.%2: the link «%3» and the key of the class %4 are not of the same kind (number, text)');
   GEnglish.Add('order-not-column', '%1.%2: the order «%3» is not a property with a column of the class %4');
   GEnglish.Add('not-described', 'the class %1 is not among the described ones (nobody knows its properties)');
   GEnglish.Add('bad-table-name', '%1: «%2» is not a table name (letters, digits and underscores)');
@@ -125,7 +127,7 @@ initialization
   GEnglish.Add('link-read-only', '%1: the property «%2» is read-only: the DAO could not fill it');
   GEnglish.Add('reference-cascade', '%1.%2: for a linked object (Reference) the cascade is only «save»: removing a row does not remove the one it points to');
   GEnglish.Add('orphans-need-list', '%1.%2: «orphans» is for a list (Children) declared with cascade');
-  GEnglish.Add('link-not-integer', '%1.%2: the link «%3» is not an integer property with a column of the class');
+  GEnglish.Add('link-not-key', '%1.%2: the link «%3» is not an integer or text property with a column of the class');
   GEnglish.Add('key-nullable', '%1: the key «%2» cannot be NULL');
   GEnglish.Add('bad-through', '%1.%2: the table in the middle and its two columns must be SQL names (letters, digits and underscores)');
   GEnglish.Add('through-no-cascade', '%1.%2: a many-to-many list has no cascade: its items are never written');

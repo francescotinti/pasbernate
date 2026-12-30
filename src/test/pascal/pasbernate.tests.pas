@@ -68,9 +68,39 @@ type
   end;
 
   { A class whose key is a text the program gives: the code of a country. }
+  TCity = class;
+
   TCountry = class
   public
     Code, Name, Zone: string;
+    { its cities: the rows of pb_cities that carry its code }
+    Cities: TList<TCity>;
+    { many to many, through pb_twins: cities of any country }
+    Twins: TList<TCity>;
+    constructor Create;
+  end;
+
+  { A class with a number key that links to one with a text key. }
+  TCity = class
+  public
+    Id: Int64;
+    Name, CountryCode: string;
+    Country: TCountry;
+  end;
+
+  TCityClass = class(TOrmClass)
+  public
+    constructor Create;
+    function TypeName: string; override;
+    function NewObject: TObject; override;
+    procedure Declare(Entity: TObject; Into: TOrmMapping); override;
+    function Load(Entity: TObject; Found: TOrmProperty): TOrmValue; override;
+    procedure Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue); override;
+    function Child(Entity: TObject; const Name: string): TObject; override;
+    procedure SetChild(Entity: TObject; const Name: string; Value: TObject); override;
+    function ItemCount(Entity: TObject; const Name: string): Int; override;
+    function Item(Entity: TObject; const Name: string; Index: Int): TObject; override;
+    procedure AddItem(Entity: TObject; const Name: string; Value: TObject); override;
   end;
 
   TCountryClass = class(TOrmClass)
@@ -93,6 +123,7 @@ type
     Authors: TAuthorClass;
     Books: TBookClass;
     Countries: TCountryClass;
+    Cities: TCityClass;
     function Find(const TypeName: string): TOrmClass; override;
   end;
 
@@ -112,6 +143,11 @@ type
     function NewEntity: TObject; override;
   end;
 
+  TCityDao = class(TOrmDao)
+  protected
+    function NewEntity: TObject; override;
+  end;
+
   TItalianTexts = class(TOrmTexts)
   public
     function Compose(const Fault: string; Parts: TList<String>): string; override;
@@ -125,6 +161,7 @@ type
     FAuthors: TAuthorDao;
     FBooks: TBookDao;
     FCountries: TCountryDao;
+    FCities: TCityDao;
     FWorkAuthor: TAuthor;
     procedure Open(const Address: string);
     procedure NewUnitOfWork;
@@ -138,6 +175,10 @@ type
     function Country(const Code, Name, Zone: string): TCountry;
     function KeyFault(Dao: TOrmDao; const What: string): string;
     procedure TextKeys;
+    function City(const Name, CountryCode: string): TCity;
+    function CityNames(Cities: TList<TCity>): string;
+    function LinkFault(const By: string): string;
+    procedure TextKeyLinks;
     procedure Crud;
     procedure ByExample;
     procedure Links;
@@ -194,6 +235,7 @@ type
     procedure FormulasOnSqlite;
     procedure FixedFilterOnSqlite;
     procedure TextKeysOnSqlite;
+    procedure TextKeyLinksOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -222,6 +264,11 @@ var
   GFormula: string;
   { the fixed filter of the books ('' = none) }
   GWhere: string;
+  { how the list of cities of a country is declared ('' = no cascade), and the property a city links by }
+  GCityCascade: string;
+  GCityBy: string;
+  { the country of a city is written with the city }
+  GCountryCascade: Boolean;
 
 constructor TAuthor.Create;
 begin
@@ -460,6 +507,14 @@ begin
   AddProperty('Code', okText, True, False);
   AddProperty('Name', okText, True, False);
   AddProperty('Zone', okText, True, False);
+  AddNested('Cities', 'TCity', True, True, False);
+  AddNested('Twins', 'TCity', True, True, False);
+end;
+
+constructor TCountry.Create;
+begin
+  Cities := TList<TCity>.Create();
+  Twins := TList<TCity>.Create();
 end;
 
 function TCountryClass.TypeName: string;
@@ -477,6 +532,13 @@ begin
   Into.Table('pb_countries');
   Into.Database('main');
   Into.Key('Code');
+  Into.Children('Cities', 'CountryCode', 'Name');
+  if GCityCascade <> '' then
+  begin
+    Into.Cascade('Cities', GCityCascade);
+    Into.DeleteOrphans('Cities');
+  end;
+  Into.ManyToMany('Twins', 'pb_twins', 'country_code', 'city_id', 'Name');
 end;
 
 function TCountryClass.Load(Entity: TObject; Found: TOrmProperty): TOrmValue;
@@ -510,16 +572,106 @@ end;
 
 function TCountryClass.ItemCount(Entity: TObject; const Name: string): Int;
 begin
-  Result := 0;
+  if Name = 'twins' then
+    Result := TCountry(Entity).Twins.Count
+  else
+    Result := TCountry(Entity).Cities.Count;
 end;
 
 function TCountryClass.Item(Entity: TObject; const Name: string; Index: Int): TObject;
 begin
-  Result := nil;
+  if Name = 'twins' then
+    Result := TCountry(Entity).Twins[Index]
+  else
+    Result := TCountry(Entity).Cities[Index];
 end;
 
 procedure TCountryClass.AddItem(Entity: TObject; const Name: string; Value: TObject);
 begin
+  if Name = 'twins' then
+    TCountry(Entity).Twins.Add(TCity(Value))
+  else
+    TCountry(Entity).Cities.Add(TCity(Value));
+end;
+
+{ ---------- TCityClass ---------- }
+
+constructor TCityClass.Create;
+begin
+  inherited Create();
+  AddProperty('Id', okInteger, True, False);
+  AddProperty('Name', okText, True, False);
+  AddProperty('CountryCode', okText, True, False);
+  AddNested('Country', 'TCountry', False, True, False);
+end;
+
+function TCityClass.TypeName: string;
+begin
+  Result := 'TCity';
+end;
+
+function TCityClass.NewObject: TObject;
+begin
+  Result := TCity.Create();
+end;
+
+procedure TCityClass.Declare(Entity: TObject; Into: TOrmMapping);
+begin
+  Into.Table('pb_cities');
+  Into.Database('main');
+  Into.EmptyIsNull('CountryCode');
+  Into.Reference('Country', GCityBy);
+  if GCountryCascade then
+    Into.Cascade('Country', 'save');
+end;
+
+function TCityClass.Load(Entity: TObject; Found: TOrmProperty): TOrmValue;
+begin
+  if Found.LowerName = 'id' then
+    Result := OrmInteger(TCity(Entity).Id)
+  else if Found.LowerName = 'name' then
+    Result := OrmText(TCity(Entity).Name)
+  else
+    Result := OrmText(TCity(Entity).CountryCode);
+end;
+
+procedure TCityClass.Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue);
+begin
+  if Found.LowerName = 'id' then
+    TCity(Entity).Id := Value.IntValue
+  else if Found.LowerName = 'name' then
+    TCity(Entity).Name := Value.Text
+  else
+    TCity(Entity).CountryCode := Value.Text;
+end;
+
+function TCityClass.Child(Entity: TObject; const Name: string): TObject;
+begin
+  Result := TCity(Entity).Country;
+end;
+
+procedure TCityClass.SetChild(Entity: TObject; const Name: string; Value: TObject);
+begin
+  TCity(Entity).Country := TCountry(Value);
+end;
+
+function TCityClass.ItemCount(Entity: TObject; const Name: string): Int;
+begin
+  Result := 0;
+end;
+
+function TCityClass.Item(Entity: TObject; const Name: string; Index: Int): TObject;
+begin
+  Result := nil;
+end;
+
+procedure TCityClass.AddItem(Entity: TObject; const Name: string; Value: TObject);
+begin
+end;
+
+function TCityDao.NewEntity: TObject;
+begin
+  Result := TCity.Create();
 end;
 
 function TCountryDao.NewEntity: TObject;
@@ -532,6 +684,8 @@ begin
   Result := nil;
   if LowerCase(TypeName) = 'tcountry' then
     Result := Countries
+  else if LowerCase(TypeName) = 'tcity' then
+    Result := Cities
   else if LowerCase(TypeName) = 'tauthor' then
     Result := Authors
   else if LowerCase(TypeName) = 'tbook' then
@@ -587,6 +741,10 @@ begin
   OrmMappingsChanged();
   GThroughCascade := False;
   OrmMappingsChanged();
+  GCityCascade := '';
+  GCityBy := 'CountryCode';
+  GCountryCascade := False;
+  OrmMappingsChanged();
   FConnection := nil;
   OrmUseTexts(nil);
 end;
@@ -629,10 +787,23 @@ begin
   Run('drop table if exists pb_books');
   Run('drop table if exists pb_authors');
   Run('drop table if exists pb_countries');
+  Run('drop table if exists pb_cities');
+  Run('drop table if exists pb_twins');
   if Target.Kind = dkMysql then
-    Run('create table pb_countries (code varchar(8) primary key, name varchar(190), zone varchar(190)) default charset=utf8mb4')
+  begin
+    Run('create table pb_countries (code varchar(8) primary key, name varchar(190), zone varchar(190)) default charset=utf8mb4');
+    Run('create table pb_cities (id integer auto_increment primary key, name varchar(190), country_code varchar(8)) default charset=utf8mb4');
+    Run('create table pb_twins (country_code varchar(8) not null, city_id integer not null) default charset=utf8mb4');
+  end
   else
+  begin
     Run('create table pb_countries (code text primary key, name text, zone text)');
+    if Target.Kind = dkPostgres then
+      Run('create table pb_cities (id serial primary key, name text, country_code text)')
+    else
+      Run('create table pb_cities (id integer primary key, name text, country_code text)');
+    Run('create table pb_twins (country_code text not null, city_id integer not null)');
+  end;
   if Target.Kind = dkPostgres then
   begin
     Run('create table pb_authors (id serial primary key, name text not null unique, note text, born date, '
@@ -663,6 +834,7 @@ begin
   FAuthors := TAuthorDao.Create(FDatabase);
   FBooks := TBookDao.Create(FDatabase);
   FCountries := TCountryDao.Create(FDatabase);
+  FCities := TCityDao.Create(FDatabase);
 end;
 
 function TPasbernateTests.Author(const Name: string; Year: Int; Rating: Float64): TAuthor;
@@ -1839,7 +2011,11 @@ begin
   FixedFilter();
   Open(Address);
   TextKeys();
+  Open(Address);
+  TextKeyLinks();
   Run('drop table pb_countries');
+  Run('drop table pb_cities');
+  Run('drop table pb_twins');
   Run('drop table pb_books');
   Run('drop table pb_authors');
   Run('drop table pb_favourites');
@@ -2020,6 +2196,204 @@ begin
   AssertEquals('create table pb_countries (code text primary key, name text, zone text)', OrmSchemaScript(Names, odPostgres)[0]);
   AssertEquals(0, Pos('create table pb_countries (code varchar(190) primary key, name text, zone text)', OrmSchemaScript(Names, odMysql)[0]));
   AssertEquals(0, OrmSchemaGaps(FDatabase, Names).Count);
+end;
+
+function TPasbernateTests.City(const Name, CountryCode: string): TCity;
+begin
+  Result := TCity.Create();
+  Result.Name := Name;
+  Result.CountryCode := CountryCode;
+end;
+
+function TPasbernateTests.CityNames(Cities: TList<TCity>): string;
+var
+  Index: Int;
+begin
+  Result := '';
+  for Index := 0 to Cities.Count - 1 do
+  begin
+    if Index > 0 then
+      Result := Result + ', ';
+    Result := Result + Cities[Index].Name;
+  end;
+end;
+
+{ What the links of a city declared through that property are refused for. }
+function TPasbernateTests.LinkFault(const By: string): string;
+begin
+  Result := '';
+  GCityBy := By;
+  OrmMappingsChanged();
+  try
+    OrmCheckLinks(OrmPlanOf(TCity.Create()));
+  except
+    on E: EOrmMapping do
+      Result := E.Fault + ': ' + E.Message;
+  end;
+  GCityBy := 'CountryCode';
+  OrmMappingsChanged();
+end;
+
+{ Links to and from a class whose key is a text: the linked object, the list, the table in the middle. }
+procedure TPasbernateTests.TextKeyLinks;
+var
+  Italy, France: TCountry;
+  Rome, Milan, Lyon, Nowhere: TCity;
+  Found: TList<TObject>;
+  Together: TList<TObject>;
+  Names, Script: TList<String>;
+  Rows: TList<TOrmRow>;
+begin
+  { the column of a link holds a key of the same kind as the key it points to }
+  AssertEquals('link-kind: TCity.Country: the link «Id» and the key of the class TCountry are not of the same kind (number, text)', LinkFault('Id'));
+  AssertEquals('', LinkFault('CountryCode'));
+  FCountries.Save(Country('IT', 'Italia', 'home'));
+  FCountries.Save(Country('FR', 'Francia', 'eu'));
+  FCountries.Save(Country('SM', 'San Marino', 'eu'));
+  AssertTrue(FCities.Save(City('Roma', 'IT')) > 0);
+  AssertTrue(FCities.Save(City('Milano', 'IT')) > 0);
+  AssertTrue(FCities.Save(City('Lione', 'FR')) > 0);
+  AssertTrue(FCities.Save(City('Atlantide', '')) > 0);
+  { an empty link is NULL in the table }
+  AssertEquals(1, Int(Number('select count(*) from pb_cities where country_code is null')));
+  { ---- detached objects: the linked object, and the list ---- }
+  Rome := TCity.Create();
+  AssertTrue(FCities.Get(1, Rome));
+  AssertTrue(FCities.LoadReference(Rome, 'Country'));
+  AssertEquals('Italia', Rome.Country.Name);
+  Nowhere := TCity.Create();
+  AssertTrue(FCities.Get(4, Nowhere));
+  AssertFalse(FCities.LoadReference(Nowhere, 'Country'));
+  Italy := TCountry.Create();
+  AssertTrue(FCountries.GetByText('IT', Italy));
+  FCountries.LoadChildren(Italy, 'Cities');
+  AssertEquals('Milano, Roma', CityNames(Italy.Cities));
+  { ---- the session ---- }
+  NewUnitOfWork();
+  { Need loads the link for all the objects of the same search with one read, and the same row is the same object }
+  Found := TList<TObject>.Create();
+  FCities.Query(TOrmExample.Create(nil).OrderBy('Id'), Found);
+  AssertEquals(4, Found.Count);
+  AssertEquals(4, FCities.Need(Found[0], 'Country'));
+  Rome := TCity(Found[0]);
+  Milan := TCity(Found[1]);
+  Lyon := TCity(Found[2]);
+  AssertEquals('Italia', Rome.Country.Name);
+  AssertTrue(Rome.Country = Milan.Country);
+  AssertEquals('Francia', Lyon.Country.Name);
+  AssertTrue(TCity(Found[3]).Country = nil);
+  AssertTrue(Rome.Country = FCountries.FindByText('IT'));
+  { the list of a managed country: its managed cities }
+  Italy := TCountry(FCountries.FindByText('IT'));
+  AssertEquals(1, FCountries.Need(Italy, 'Cities'));
+  AssertEquals('Milano, Roma', CityNames(Italy.Cities));
+  AssertTrue(Italy.Cities[1] = Rome);
+  { a fetched link: one read, with a join on the text key }
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FCities.Query(TOrmExample.Create(nil).Fetch('Country').WhereText('Country.Zone', ocEqual, 'home').OrderBy('Name'), Found);
+  AssertEquals(2, Found.Count);
+  AssertEquals('Milano Italia', TCity(Found[0]).Name + ' ' + TCity(Found[0]).Country.Name);
+  AssertTrue(TCity(Found[0]).Country = TCity(Found[1]).Country);
+  { the written language: through the link, the key of the linked object without a join, join fetch, a list }
+  AssertEquals('Lione', TCity(FCities.CreateQuery('from TCity c where c.Country.Name = :name').SetText('name', 'Francia').First()).Name);
+  AssertEquals(2, Int(FCities.CreateQuery('from TCity c where c.Country.id = :code').SetText('code', 'IT').Count()));
+  AssertEquals(2, Int(FCities.CreateQuery('from TCity c where c.Country.Code = ''IT''').Count()));
+  Together := TList<TObject>.Create();
+  FCities.CreateQuery('from TCity c join fetch c.Country order by c.Name').List(Together);
+  AssertEquals(3, Together.Count);
+  AssertEquals('Lione Francia', TCity(Together[0]).Name + ' ' + TCity(Together[0]).Country.Name);
+  AssertEquals('Italia', TCountry(FCountries.CreateQuery('select distinct n from TCountry n join n.Cities c where c.Name = ''Roma''').First()).Name);
+  Rows := TList<TOrmRow>.Create();
+  FCountries.CreateQuery('select n.Code, count(c) from TCountry n join n.Cities c group by n.Code order by n.Code').Rows(Rows);
+  AssertEquals(2, Rows.Count);
+  AssertEquals('FR 1', Rows[0].AsText(0) + ' ' + IntToStr(Rows[0].AsInteger(1)));
+  AssertEquals('IT 2', Rows[1].AsText(0) + ' ' + IntToStr(Rows[1].AsInteger(1)));
+  { ---- cascade: the cities of a country written with it ---- }
+  GCityCascade := 'all';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  { a new country with its cities: the text key goes into each city }
+  France := Country('ES', 'Spagna', 'eu');
+  France.Cities.Add(City('Madrid', ''));
+  France.Cities.Add(City('Siviglia', ''));
+  FCountries.Persist(France);
+  AssertEquals(2, Int(Number('select count(*) from pb_cities where country_code = ''ES''')));
+  AssertEquals('ES', France.Cities[0].CountryCode);
+  { one more, one removed: an insert and a delete at the Flush }
+  France.Cities.Add(City('Bilbao', ''));
+  France.Cities.Delete(0);
+  AssertEquals(2, FCountries.Flush());
+  AssertEquals(1, Int(Number('select count(*) from pb_cities where name = ''Bilbao'' and country_code = ''ES''')));
+  AssertEquals(0, Int(Number('select count(*) from pb_cities where name = ''Madrid''')));
+  { the country removed: its cities go with it }
+  FCountries.Remove(France);
+  AssertTrue(FCountries.Flush() > 0);
+  AssertEquals(0, Int(Number('select count(*) from pb_cities where country_code = ''ES''')));
+  AssertEquals(0, Int(Number('select count(*) from pb_countries where code = ''ES''')));
+  GCityCascade := '';
+  OrmMappingsChanged();
+  { a linked object with a text key written with its owner: it has its key before it has a row, so
+    the table is asked; the second city finds the row there and only takes the code }
+  GCountryCascade := True;
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  Nowhere := City('Lisbona', '');
+  Nowhere.Country := Country('PT', 'Portogallo', 'eu');
+  AssertTrue(FCities.Persist(Nowhere) > 0);
+  AssertEquals('PT', Nowhere.CountryCode);
+  { the code went into the city after its row was written: the Flush writes that column }
+  AssertEquals(1, FCities.Flush());
+  AssertEquals(1, Int(Number('select count(*) from pb_countries where code = ''PT'' and name = ''Portogallo''')));
+  AssertTrue(FCountries.FindByText('PT') = Nowhere.Country);
+  NewUnitOfWork();
+  Nowhere := City('Porto', '');
+  Nowhere.Country := Country('PT', 'Portogallo', 'eu');
+  AssertTrue(FCities.Persist(Nowhere) > 0);
+  AssertEquals(1, FCities.Flush());
+  AssertEquals(2, Int(Number('select count(*) from pb_cities where country_code = ''PT''')));
+  AssertEquals(1, Int(Number('select count(*) from pb_countries where code = ''PT''')));
+  GCountryCascade := False;
+  OrmMappingsChanged();
+  { ---- many to many: the table in the middle holds the text key of the owner ---- }
+  NewUnitOfWork();
+  Italy := TCountry(FCountries.FindByText('IT'));
+  AssertEquals(1, FCountries.Need(Italy, 'Twins'));
+  AssertEquals(0, Italy.Twins.Count);
+  Italy.Twins.Add(TCity(FCities.Find(3)));
+  Italy.Twins.Add(TCity(FCities.Find(1)));
+  AssertEquals(2, FCountries.Flush());
+  AssertEquals(2, Int(Number('select count(*) from pb_twins where country_code = ''IT''')));
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FCountries.Query(TOrmExample.Create(nil).WhereText('Code', ocNotEqual, 'PT').OrderBy('Code'), Found);
+  AssertEquals(3, FCountries.Need(Found[1], 'Twins'));
+  AssertEquals('Lione, Roma', CityNames(TCountry(Found[1]).Twins));
+  AssertEquals(0, TCountry(Found[0]).Twins.Count);
+  TCountry(Found[1]).Twins.Delete(0);
+  AssertEquals(1, FCountries.Flush());
+  AssertEquals(1, Int(Number('select count(*) from pb_twins')));
+  AssertEquals('Italia', TCountry(FCountries.CreateQuery('select distinct n from TCountry n join n.Twins t where t.Name = ''Roma''').First()).Name);
+  FCountries.Remove(Found[1]);
+  AssertTrue(FCountries.Flush() > 0);
+  AssertEquals(0, Int(Number('select count(*) from pb_twins')));
+  { ---- the schema: the columns that hold a text key ---- }
+  Names := TList<String>.Create();
+  Names.Add('TCountry');
+  Names.Add('TCity');
+  Script := OrmSchemaScript(Names, odSqlite);
+  AssertEquals('create table pb_cities (id integer primary key, name text, country_code text)', Script[1]);
+  AssertEquals('create table pb_twins (country_code text not null, city_id integer not null, primary key (country_code, city_id))', Script[2]);
+  Script := OrmSchemaScript(Names, odMysql);
+  AssertEquals('create table pb_cities (id bigint auto_increment primary key, name text, country_code varchar(190)) default charset=utf8mb4', Script[1]);
+  AssertEquals(0, Pos('create table pb_twins (country_code varchar(190) not null, city_id bigint not null, primary key (country_code, city_id))', Script[2]));
+  AssertEquals(0, OrmSchemaGaps(FDatabase, Names).Count);
+end;
+
+procedure TPasbernateTests.TextKeyLinksOnSqlite;
+begin
+  Open(FFolder + '/textkeylinks.sqlite');
+  TextKeyLinks();
 end;
 
 procedure TPasbernateTests.TextKeysOnSqlite;
@@ -2725,6 +3099,7 @@ initialization
   GRegistry.Authors := TAuthorClass.Create();
   GRegistry.Books := TBookClass.Create();
   GRegistry.Countries := TCountryClass.Create();
+  GRegistry.Cities := TCityClass.Create();
   OrmUseRegistry(GRegistry);
   RegisterTest(TPasbernateTests);
 

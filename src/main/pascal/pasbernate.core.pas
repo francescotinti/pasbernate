@@ -301,6 +301,7 @@ type
     procedure RemoveVersioned(Db: TOrmDatabase; Found: TOrmTracked);
     function SyncThrough(Db: TOrmDatabase; Found: TOrmTracked; Link: TOrmLink): Int;
     function NameOf(const TypeName, Key: string): string;
+    function IsNewWithTextKey(Db: TOrmDatabase; Related: TOrmPlan; const Key: string): Boolean;
   public
     constructor Create;
     { The values of the parameters of the formulas, for the whole unit of work. }
@@ -995,12 +996,19 @@ begin
     Link := Found.Links[Index];
     Related := RelatedPlan(Found, Link, RelatedClass);
     if not Link.IsList then
+    begin
+      { the column of the link holds the key of the linked object: the same kind, number or text }
+      if Found.ColumnOf(Link.By).Prop.Kind <> Related.Key.Prop.Kind then
+        raise OrmFault('link-kind', [Found.TypeName, Link.Nested.Name, Link.By, Related.TypeName]);
       Continue;
+    end;
     if Link.Through = '' then
     begin
       Match := Related.ColumnOf(Link.By);
-      if (Match = nil) or (Match.Prop.Kind <> okInteger) then
-        raise OrmFault('link-not-integer-of', [Found.TypeName, Link.Nested.Name, Link.By, Related.TypeName]);
+      if (Match = nil) or ((Match.Prop.Kind <> okInteger) and (Match.Prop.Kind <> okText)) then
+        raise OrmFault('link-not-key-of', [Found.TypeName, Link.Nested.Name, Link.By, Related.TypeName]);
+      if Match.Prop.Kind <> Found.Key.Prop.Kind then
+        raise OrmFault('link-kind-of', [Found.TypeName, Link.Nested.Name, Link.By, Related.TypeName]);
     end;
     if (Link.OrderBy <> '') and (Related.ColumnOf(Link.OrderBy) = nil) then
       raise OrmFault('order-not-column', [Found.TypeName, Link.Nested.Name, Link.OrderBy, Related.TypeName]);
@@ -1145,8 +1153,8 @@ begin
     if not Link.IsList then
     begin
       Match := Result.ColumnOf(Link.By);
-      if (Match = nil) or (Match.Prop.Kind <> okInteger) then
-        raise OrmFault('link-not-integer', [Title, Link.Nested.Name, Link.By]);
+      if (Match = nil) or ((Match.Prop.Kind <> okInteger) and (Match.Prop.Kind <> okText)) then
+        raise OrmFault('link-not-key', [Title, Link.Nested.Name, Link.By]);
     end;
     Result.Links.Add(Link);
   end;
@@ -4150,6 +4158,18 @@ begin
     Db.Stale(OrmFaultText('row-stale', [Found.Plan.TypeName, Found.Plan.Key.Column, Found.Key, IntToStr(ReadVersion)]));
 end;
 
+{ A text key is given by the program, so an object that has one may still have no row: true if the
+  class has a text key, the session does not manage that row and the table does not have it. With
+  a number key the question is not asked: a key that is there says the row is there. }
+function TOrmIdentityMap.IsNewWithTextKey(Db: TOrmDatabase; Related: TOrmPlan; const Key: string): Boolean;
+begin
+  if (Related.Key.Prop.Kind <> okText) or (Find(Related.TypeName, Key) <> nil) then
+    Exit(False);
+  PrepareSql(Db, Related.Database, 'select ' + Related.Key.Column + ' from ' + Related.Table + ' where ' + Related.Key.Column + ' = :k');
+  BindKey(Db, 'k', Related.Key, Key);
+  Result := Db.EOF();
+end;
+
 procedure TOrmIdentityMap.KnowList(Found: TOrmTracked; const PropertyName: string; Keys: TList<String>);
 begin
   Found.Known[LowerCase(PropertyName)] := Keys;
@@ -4178,7 +4198,7 @@ begin
     if Child = nil then
       Exit;
     ChildKey := OrmKeyOf(Child, Related.Key);
-    if ChildKey = '' then
+    if (ChildKey = '') or IsNewWithTextKey(Db, Related, ChildKey) then
     begin
       ChildKey := InsertRow(Db, Related, Child);
       Track(Related, Child, ChildKey);
@@ -4199,7 +4219,7 @@ begin
     Child := OwnClass.Item(Found.Entity, Link.Nested.LowerName, Index);
     OrmStore(Child, Match.Prop, OrmKeyValue(Found.Plan.Key.Prop.Kind, Found.Key));
     ChildKey := OrmKeyOf(Child, Related.Key);
-    if ChildKey = '' then
+    if (ChildKey = '') or IsNewWithTextKey(Db, Related, ChildKey) then
     begin
       ChildKey := InsertRow(Db, Related, Child);
       Track(Related, Child, ChildKey);
