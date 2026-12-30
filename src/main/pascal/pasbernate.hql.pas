@@ -23,7 +23,7 @@ type
     hnPath, hnInteger, hnFloat, hnText, hnBoolean, hnNull, hnParam, hnFunction, hnAggregate, hnNegate, hnArithmetic,
     hnSubquery, hnQuantified,
     { conditions }
-    hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsEmpty, hnAnd, hnOr, hnNot, hnExists);
+    hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsEmpty, hnAnd, hnOr, hnNot, hnExists, hnMember);
 
   THqlStatement = class;
 
@@ -44,6 +44,7 @@ type
     hnBetween     Children[0], Children[1] (low), Children[2] (high), Negated
     hnIsNull      Children[0], Negated
     hnIsEmpty     Children[0] (the path of a list), Negated
+    hnMember      Children[0] (an object or its key), Children[1] (the path of a list), Negated
     hnAnd, hnOr   Children[0], Children[1]       hnNot  Children[0] }
   THqlNode = class
   public
@@ -192,7 +193,7 @@ end;
 function THqlNode.IsCondition: Boolean;
 begin
   Result := (Kind = hnCompare) or (Kind = hnLike) or (Kind = hnIn) or (Kind = hnBetween) or (Kind = hnIsNull)
-    or (Kind = hnIsEmpty) or (Kind = hnAnd) or (Kind = hnOr) or (Kind = hnNot) or (Kind = hnExists);
+    or (Kind = hnIsEmpty) or (Kind = hnAnd) or (Kind = hnOr) or (Kind = hnNot) or (Kind = hnExists) or (Kind = hnMember);
 end;
 
 function IsLetter(Sign: Byte): Boolean;
@@ -515,9 +516,17 @@ begin
       NeedWord('null');
     Exit;
   end;
-  Negated := IsWord('not') and (IsWordAfter('like') or IsWordAfter('in') or IsWordAfter('between'));
+  Negated := IsWord('not') and (IsWordAfter('like') or IsWordAfter('in') or IsWordAfter('between') or IsWordAfter('member'));
   if Negated then
     Take();
+  if AcceptWord('member') then
+  begin
+    { x member of a.Books: x is one of the items of the list }
+    AcceptWord('of');
+    Result := Pair(hnMember, At, Left, ParseSum());
+    Result.Negated := Negated;
+    Exit;
+  end;
   if AcceptWord('like') then
   begin
     Result := Pair(hnLike, At, Left, ParseSum());
@@ -528,6 +537,16 @@ begin
     Result := THqlNode.Create(hnIn, At);
     Result.Negated := Negated;
     Result.Children.Add(Left);
+    if IsWord('elements') and IsSymbolAfter('(') then
+    begin
+      { x in elements(a.Books): the same as member of }
+      Take();
+      Take();
+      Result := Pair(hnMember, At, Left, ParseSum());
+      Result.Negated := Negated;
+      NeedSymbol(')');
+      Exit;
+    end;
     NeedSymbol('(');
     if StartsQuery() then
       { in (select …): the values are the rows of a subquery }
@@ -646,6 +665,16 @@ begin
         end
         else if Token.Lower = 'null' then
           Result := THqlNode.Create(hnNull, Token.Position)
+        else if (Token.Lower = 'exists') and IsWord('elements') and IsSymbolAfter('(') then
+        begin
+          { exists elements(a.Books): the list is not empty }
+          Take();
+          Take();
+          Result := THqlNode.Create(hnIsEmpty, Token.Position);
+          Result.Children.Add(ParseSum());
+          Result.Negated := True;
+          NeedSymbol(')');
+        end
         else if (Token.Lower = 'exists') and IsSymbol('(') then
         begin
           Take();

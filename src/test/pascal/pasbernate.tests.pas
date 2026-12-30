@@ -1592,7 +1592,7 @@ begin
   AssertEquals('hql-not-condition: query, column 20: a condition is expected here (a comparison, like, in, between, is null)',
     QueryFault('from TBook b where b.Pages'));
   AssertEquals('hql-entity-path: query, column 20: «Author» is a linked object, not a value: name one of its properties',
-    QueryFault('from TBook b where b.Author = 1'));
+    QueryFault('from TBook b where b.Author > 1'));
   AssertEquals('hql-null-compare: query, column 28: null is tested with «is null» and «is not null»', QueryFault('from TBook b where b.Pages = null'));
   AssertEquals('hql-unknown-function: query, column 20: unknown function «foo» (there are lower, upper, trim, length, coalesce, size)',
     QueryFault('from TBook b where foo(b.Title) = 1'));
@@ -3180,6 +3180,29 @@ begin
     'from TAuthor a where a.Rating < 4.6 and not (a.id <> all (select b.Author.id from TBook b where b.Pages > 6))')));
   AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery(
     'from TAuthor a where 25 <= any (select sum(b.Pages) from TBook b where b.Author.id = a.id group by b.Author.id) order by a.Name')));
+  { objects compared as objects: by their keys }
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where exists (from TBook b where b.Author = a) order by a.Name')));
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a in (select b.Author from TBook b where b.Pages >= 20) order by a.Name')));
+  AssertEquals('Buzzati, Calandra', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a <> all (select b.Author from TBook b where b.Pages > 6) order by a.Name')));
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Author = :who').SetInteger('who', 2)));
+  { the book of nobody has 0 in the column, not NULL }
+  AssertEquals(0, Int(FBooks.CreateQuery('from TBook b where b.Author is null').Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b where b.Author is not null').Count()));
+  AssertEquals(4, Int(FAuthors.CreateQuery('from TAuthor a where a.id in (select b from TBook b)').Count()));
+  { member of, in elements(): one of the items of a list; exists elements(): the list has items }
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery('from TAuthor a where :book member of a.Favourites').SetInteger('book', 3)));
+  AssertEquals('Calandra, Calvino', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where :book not member of a.Favourites order by a.Name').SetInteger('book', 1)));
+  AssertEquals('Il barone, La storia', Shelf(FBooks.CreateQuery(
+    'from TBook b where exists (from TAuthor a where b member of a.Favourites) order by b.Title')));
+  AssertEquals('Il barone, Il visconte', Shelf(FBooks.CreateQuery(
+    'from TBook b where exists (from TAuthor a where b in elements(a.Books) and a.Name = ''Calvino'') order by b.Title')));
+  AssertEquals('Anonimo, La storia', Shelf(FBooks.CreateQuery(
+    'from TBook b where not exists (from TAuthor a where b in elements(a.Books) and a.Name = ''Calvino'') order by b.Title')));
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery('from TAuthor a where exists elements(a.Books) order by a.Name')));
   { a subquery among the values of select }
   AssertEquals('Buzzati:0|Calandra:0|Calvino:2|Morante:1|', Table(FAuthors.CreateQuery(
     'select a.Name, (select count(*) from TBook b where b.Author.id = a.id) from TAuthor a order by a.Name')));
@@ -3195,7 +3218,11 @@ begin
   AssertEquals('hql-unknown-class', FaultCode(FAuthors, 'from TAuthor a where exists (from TNobody n)'));
   AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a.Name in (select b.Pages from TBook b)'));
   AssertEquals('hql-no-property', FaultCode(FAuthors, 'from TAuthor a where exists (from TBook b where b.Writer = 1)'));
-  AssertEquals('hql-entity-path', FaultCode(FAuthors, 'from TAuthor a where a.id in (select b from TBook b)'));
+  AssertEquals('hql-entity-path', FaultCode(FAuthors, 'from TAuthor a where upper(a) = ''X'''));
+  AssertEquals('hql-entity-path', FaultCode(FBooks, 'from TBook b where b.Author > 1'));
+  AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a in (select b from TBook b)'));
+  AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a member of a.Books'));
+  AssertEquals('hql-not-list', FaultCode(FBooks, 'from TBook b where b member of b.Author'));
   AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where a.id in (select b.id from TBook b order by b.id)'));
   AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where exists (from TBook b join fetch b.Author)'));
   AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where exists (a.id)'));

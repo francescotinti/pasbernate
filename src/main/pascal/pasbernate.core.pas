@@ -625,6 +625,8 @@ type
     IsValue: Boolean;
     Value: TOrmValue;
     Position: Int;
+    { for an object compared by its key (b.Author = a): its class and its table }
+    EntityName, EntityTable: string;
   end;
 
   { A query written as text, ready to receive its parameters and to be run: it comes from
@@ -659,6 +661,7 @@ type
     FOuter: TList<TList<THqlTable>>;
     FAliases: Int;
     FChosenName: string;
+    FEntityAsKey: Boolean;
     FBound: TList<TOrmBound>;
     FChecking: Boolean;
     { translating the fixed filter of a class: values are written in the text, parameters are those of the formulas }
@@ -683,6 +686,8 @@ type
     procedure LinkAt(Node: THqlNode; out Owner: THqlTable; out Link: TOrmLink);
     { '(select What from the items of the list of this owner)'. }
     function ItemsOf(Node: THqlNode; const What: string): string;
+    function ItemsWith(Node: THqlNode; const What: string; Member: THqlPiece): string;
+    function OperandOf(Node: THqlNode): THqlPiece;
     procedure JoinOf(Join: THqlJoin);
     function Fetches: TList<THqlTable>;
     function PathOf(Node: THqlNode): THqlPiece;
@@ -2577,7 +2582,7 @@ begin
       Chosen := '1'
     else
     begin
-      Selected := ValueOf(Sub.Selected[0].Value);
+      Selected := OperandOf(Sub.Selected[0].Value);
       Chosen := Written(Selected, nil);
       if Sub.Distinct then
         Chosen := 'distinct ' + Chosen;
@@ -2621,11 +2626,39 @@ begin
 end;
 
 function TOrmHql.ItemsOf(Node: THqlNode; const What: string): string;
+begin
+  Result := ItemsWith(Node, What, nil);
+end;
+
+{ A value or a path as an operand of a comparison: there an object stands for its key. }
+function TOrmHql.OperandOf(Node: THqlNode): THqlPiece;
+begin
+  FEntityAsKey := Node.Kind = hnPath;
+  try
+    Result := ValueOf(Node);
+  finally
+    FEntityAsKey := False;
+  end;
+end;
+
+{ The items of a list as a subquery; with Member only the item that is that object. }
+function TOrmHql.ItemsWith(Node: THqlNode; const What: string; Member: THqlPiece): string;
 var
   Owner: THqlTable;
   Link: TOrmLink;
   Related: TOrmPlan;
   RelatedClass: TOrmClass;
+  Item: THqlPiece;
+  Only: string;
+
+  { " and <the key of the item> = <the member>", or nothing }
+  function Is_(const KeySql: string): string;
+  begin
+    Result := '';
+    if Member <> nil then
+      Result := ' and ' + KeySql + ' = ' + Only;
+  end;
+
 begin
   if Node.Kind <> hnPath then
     raise Stop('hql-not-list', Node.Position, '', '');
@@ -2633,16 +2666,29 @@ begin
   if not Link.IsList then
     raise Stop('hql-not-list', Node.Position, Link.Nested.Name, '');
   Related := RelatedPlan(Owner.Plan, Link, RelatedClass);
+  Only := '';
+  if Member <> nil then
+  begin
+    Item := THqlPiece.Create();
+    Item.Position := Node.Position;
+    Item.IsValue := False;
+    Item.Kind := Related.Key.Prop.Kind;
+    Item.Column := Related.Key;
+    Item.EntityName := Related.TypeName;
+    Item.EntityTable := Related.Table;
+    NeedTogether(Item, Member);
+    Only := Written(Member, Item);
+  end;
   if (Link.Through <> '') and (Related.Where = '') then
     Exit('(select ' + What + ' from ' + Link.Through + ' e where e.' + Link.OwnColumn + ' = ' + Owner.Alias + '.'
-      + Owner.Plan.Key.Column + ')');
+      + Owner.Plan.Key.Column + Is_('e.' + Link.OtherColumn) + ')');
   { the items the class of the list does not see are not items }
   if Link.Through <> '' then
     Exit('(select ' + What + ' from ' + Link.Through + ' e join ' + Related.Table + ' ei on ei.' + Related.Key.Column + ' = e.'
       + Link.OtherColumn + ' where e.' + Link.OwnColumn + ' = ' + Owner.Alias + '.' + Owner.Plan.Key.Column
-      + OrmAndFilter(Related, 'ei.') + ')');
+      + OrmAndFilter(Related, 'ei.') + Is_('ei.' + Related.Key.Column) + ')');
   Result := '(select ' + What + ' from ' + Related.Table + ' e where e.' + Related.ColumnOf(Link.By).Column + ' = ' + Owner.Alias
-    + '.' + Owner.Plan.Key.Column + OrmAndFilter(Related, 'e.') + ')';
+    + '.' + Owner.Plan.Key.Column + OrmAndFilter(Related, 'e.') + Is_('e.' + Related.Key.Column) + ')';
 end;
 
 { A join written in the query: a linked object, or the items of a list (one row per item). }
@@ -2745,13 +2791,26 @@ var
   Link: TOrmLink;
   Related: TOrmPlan;
   RelatedClass: TOrmClass;
+  AsKey: Boolean;
 begin
   Result := THqlPiece.Create();
   Result.Position := Node.Position;
   Result.IsValue := False;
+  AsKey := FEntityAsKey;
+  FEntityAsKey := False;
   Current := StartOf(Node, Index);
   if Index >= Node.Names.Count then
-    raise Stop('hql-entity-path', Node.Position, Node.Names[0], '');
+  begin
+    if not AsKey then
+      raise Stop('hql-entity-path', Node.Position, Node.Names[0], '');
+    { an object where a comparison wants a value: its key }
+    Result.Sql := OrmColumnSql(Current.Plan.Key, Current.Alias + '.');
+    Result.Kind := Current.Plan.Key.Prop.Kind;
+    Result.Column := Current.Plan.Key;
+    Result.EntityName := Current.Plan.TypeName;
+    Result.EntityTable := Current.Plan.Table;
+    Exit;
+  end;
   while True do
   begin
     Name := Node.Names[Index];
@@ -2773,7 +2832,18 @@ begin
     if Link.IsList then
       raise Stop('hql-through-list', Node.Position, Name, '');
     if Index = Node.Names.Count - 1 then
-      raise Stop('hql-entity-path', Node.Position, Name, '');
+    begin
+      if not AsKey then
+        raise Stop('hql-entity-path', Node.Position, Name, '');
+      { the linked object, compared by its key: the column of the link, no join }
+      Related := RelatedPlan(Current.Plan, Link, RelatedClass);
+      Result.Sql := Current.Alias + '.' + Current.Plan.ColumnOf(Link.By).Column;
+      Result.Kind := Related.Key.Prop.Kind;
+      Result.Column := Related.Key;
+      Result.EntityName := Related.TypeName;
+      Result.EntityTable := Related.Table;
+      Exit;
+    end;
     if Index = Node.Names.Count - 2 then
     begin
       { the key of the linked object is the column of the link: no join }
@@ -2853,6 +2923,9 @@ procedure TOrmHql.NeedTogether(Left, Right: THqlPiece);
 begin
   if Left.IsValue or Right.IsValue then
     Exit;
+  { two objects: of the same table }
+  if (Left.EntityTable <> '') and (Right.EntityTable <> '') and (LowerCase(Left.EntityTable) <> LowerCase(Right.EntityTable)) then
+    raise Stop('hql-type', Right.Position, Left.EntityName, Right.EntityName);
   if (Left.Kind = Right.Kind) or (IsNumber(Left) and IsNumber(Right)) then
     Exit;
   raise Stop('hql-type', Right.Position, KindWord(Left.Kind), KindWord(Right.Kind));
@@ -2910,6 +2983,8 @@ begin
         Result.Sql := SubqueryOf(Node.Sub, Node.Position, False, Reference);
         Result.Kind := Reference.Kind;
         Result.Column := Reference.Column;
+        Result.EntityName := Reference.EntityName;
+        Result.EntityTable := Reference.EntityTable;
       end;
     hnParam:
       begin
@@ -3087,8 +3162,16 @@ begin
       begin
         if (Node.Children[0].Kind = hnNull) or (Node.Children[1].Kind = hnNull) then
           raise Stop('hql-null-compare', Node.Position, '', '');
-        Left := ValueOf(Node.Children[0]);
-        Right := ValueOf(Node.Children[1]);
+        if (Node.Text = '=') or (Node.Text = '<>') then
+        begin
+          Left := OperandOf(Node.Children[0]);
+          Right := OperandOf(Node.Children[1]);
+        end
+        else
+        begin
+          Left := ValueOf(Node.Children[0]);
+          Right := ValueOf(Node.Children[1]);
+        end;
         Both();
         if Node.Children[1].Kind <> hnQuantified then
           Result := FirstSql + ' ' + Node.Text + ' ' + SecondSql
@@ -3121,9 +3204,16 @@ begin
         else
           Result := FirstSql + ' like ' + SecondSql;
       end;
+    hnMember:
+      begin
+        Left := OperandOf(Node.Children[0]);
+        Result := 'exists ' + ItemsWith(Node.Children[1], '1', Left);
+        if Node.Negated then
+          Result := 'not ' + Result;
+      end;
     hnIn:
       begin
-        Left := ValueOf(Node.Children[0]);
+        Left := OperandOf(Node.Children[0]);
         LeftSql := Written(Left, nil);
         if Left.IsValue then
         begin
@@ -3144,7 +3234,7 @@ begin
         Result := Result + ' in (';
         for Index := 1 to Node.Children.Count - 1 do
         begin
-          Right := ValueOf(Node.Children[Index]);
+          Right := OperandOf(Node.Children[Index]);
           NeedTogether(Left, Right);
           if Index > 1 then
             Result := Result + ', ';
@@ -3178,7 +3268,7 @@ begin
       end;
     hnIsNull:
       begin
-        Left := ValueOf(Node.Children[0]);
+        Left := OperandOf(Node.Children[0]);
         Result := Written(Left, nil);
         if Node.Negated then
           Result := Result + ' is not null'

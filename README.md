@@ -274,6 +274,12 @@ session, like those of `Query`.
   except under a `not` when the subquery has a NULL (`all` is then unknown in SQL, here false).
   A subquery is also a value of `select`: `select a.Name, (select count(*) from TBook b where
   b.Author.id = a.id) from TAuthor a`.
+- Objects compared as objects, by their keys: `b.Author = a`, `b.Author <> a`, `b.Author = :who`
+  (the parameter is the key), `a in (select b.Author from TBook b)`, `b.Author is null`. Only with
+  `=`, `<>`, `in`, `is null` and as the value of a subquery; two objects of different tables are
+  refused. `b member of a.Favourites` and `b in elements(a.Favourites)` say that the object (or
+  the key given as a parameter) is one of the items of the list, `not member of` that it is not;
+  `exists elements(a.Books)` is `a.Books is not empty`.
 - Values instead of objects: `select b.Title, b.Pages * 2 as twice from TBook b`, read with
   `Rows(Into)` or `FirstRow()` as `TOrmRow` (`AsText(0)`, `AsInteger(Row.IndexOf('twice'))`,
   `AsFloat`, `AsBoolean`, `IsNull`). A name given with `as` can be used in `order by`.
@@ -309,7 +315,7 @@ Where it differs from HQL, on purpose:
 | `join fetch` of a collection: one statement, the owner once per item unless `distinct`, pages cut in memory | `join fetch a.Books` reads the list right after the rows, once for all the objects found: two statements, each owner once, pages whole. Only from the class of the query, without `with`; the alias of a fetched list cannot be used |
 | `elements()`, `indices()`, `member of` | not there: `is empty`, `size()`, or a join |
 | `select new …`, a result of `Object[]` with entities inside | values only, as `TOrmRow`; or the objects of the class of the query |
-| subqueries | in conditions (`in`, `exists`, one value, `all`, `any`, `some`, `every`) and among the values of `select`; not in `from` (derived tables, `lateral`) nor in `order by`; no `order by` or `limit` inside; objects are compared by key (`b.Author.id = a.id`, not `b.Author = a`) |
+| subqueries | in conditions (`in`, `exists`, one value, `all`, `any`, `some`, `every`) and among the values of `select`; not in `from` (derived tables, `lateral`) nor in `order by`; no `order by` or `limit` inside; `elements()` only after `in` and `exists` (not `max(elements(…))`, `indices()`); an object is not a value of `select` (`select b.Author`) |
 | `update`, `delete`, several classes after `from`, polymorphic queries | not there |
 | `like` and the case of letters | as the database does (MySQL ignores case) |
 
