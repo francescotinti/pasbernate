@@ -37,7 +37,8 @@ so that the code reads familiar.
 | reflection, proxies, bytecode enhancement | none: Blaise has no reflection. Each class has a **descriptor** (`TOrmClass`) that lists its properties and reads and writes them |
 
 Not there yet: transparent lazy loading (there is `Need`, below), applying a schema change by itself (there is the draft of it), composite keys,
-inheritance. The key is one integer.
+inheritance. The key is one property: an integer the database chooses, or a text the program gives
+(below, "A text key").
 
 ## A first look
 
@@ -100,6 +101,34 @@ prepared statements on MySQL.
 
 Writes happen when you ask (`Flush`) and at the end of `Transact`, never by themselves when the
 unit of work ends.
+
+### A text key
+
+The key of a class may be a text the program gives (in Hibernate: an assigned identifier), like the
+code of a country:
+
+    procedure TCountry.Mapping(Into: TOrmMapping);
+    begin
+      Into.Table('countries');
+      Into.Key('Code');                        // a string property
+    end;
+
+    Countries.Save(Italy);                     // Italy.Code = 'IT'; an empty code is refused
+    Italy := TCountry(Countries.FindByText('IT'));
+    Italy.Name := 'Italia';
+    Countries.Flush();                         // update countries set name = :p where code = :k
+
+The methods that take a key have a twin for a text: `GetByText`, `LoadByText`, `ExistsByText`,
+`DeleteByText`, `FindByText`, `RequireByText`, and `GetByText` and `RequireByText` on the session.
+Each kind refuses a class of the other kind, with a message that names the right method. `Save` and
+`Persist` return 0: there is no number to give. Everything else is the same for the two kinds:
+searches by example, managed objects, `Flush`, `Refresh`, `Remove`, the query language (`c.Code`,
+or `c.id`), the schema (`text primary key`; `varchar(190) primary key` on MySQL).
+
+To know: the database never chooses a text key, so there is no "new or already there?" to read
+from the key: `SaveOrUpdate` tries the update first. MySQL and MariaDB compare texts without
+looking at case while the session does: `'IT'` and `'it'` are one row there and two objects here.
+A link to a class with a text key is not there yet.
 
 ### Versions
 
@@ -464,13 +493,13 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (26 tests)
+    ./build.sh            # compiles and runs the tests: OK (27 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary
 folder; with `PASBERNATE_TEST_PG`, `PASBERNATE_TEST_MYSQL` (MariaDB) and `PASBERNATE_TEST_MYSQL8`
 (MySQL), addresses like `postgres://user:password@host:port/database`, the same scenarios run against
-real servers (the tables `pb_authors` and `pb_books` are created and dropped).
+real servers (the tables `pb_authors`, `pb_books`, `pb_favourites` and `pb_countries` are created and dropped).
 
 ## License
 

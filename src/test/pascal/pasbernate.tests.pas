@@ -67,10 +67,32 @@ type
     procedure AddItem(Entity: TObject; const Name: string; Value: TObject); override;
   end;
 
+  { A class whose key is a text the program gives: the code of a country. }
+  TCountry = class
+  public
+    Code, Name, Zone: string;
+  end;
+
+  TCountryClass = class(TOrmClass)
+  public
+    constructor Create;
+    function TypeName: string; override;
+    function NewObject: TObject; override;
+    procedure Declare(Entity: TObject; Into: TOrmMapping); override;
+    function Load(Entity: TObject; Found: TOrmProperty): TOrmValue; override;
+    procedure Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue); override;
+    function Child(Entity: TObject; const Name: string): TObject; override;
+    procedure SetChild(Entity: TObject; const Name: string; Value: TObject); override;
+    function ItemCount(Entity: TObject; const Name: string): Int; override;
+    function Item(Entity: TObject; const Name: string; Index: Int): TObject; override;
+    procedure AddItem(Entity: TObject; const Name: string; Value: TObject); override;
+  end;
+
   TTestRegistry = class(TOrmRegistry)
   public
     Authors: TAuthorClass;
     Books: TBookClass;
+    Countries: TCountryClass;
     function Find(const TypeName: string): TOrmClass; override;
   end;
 
@@ -81,6 +103,11 @@ type
   end;
 
   TBookDao = class(TOrmDao)
+  protected
+    function NewEntity: TObject; override;
+  end;
+
+  TCountryDao = class(TOrmDao)
   protected
     function NewEntity: TObject; override;
   end;
@@ -97,6 +124,7 @@ type
     FDatabase: TOrmBasedb;
     FAuthors: TAuthorDao;
     FBooks: TBookDao;
+    FCountries: TCountryDao;
     FWorkAuthor: TAuthor;
     procedure Open(const Address: string);
     procedure NewUnitOfWork;
@@ -107,6 +135,9 @@ type
     function Names(Found: TList<TObject>): string;
     function FaultOf(const BadKey: string): string;
     procedure SeedAuthors;
+    function Country(const Code, Name, Zone: string): TCountry;
+    function KeyFault(Dao: TOrmDao; const What: string): string;
+    procedure TextKeys;
     procedure Crud;
     procedure ByExample;
     procedure Links;
@@ -162,6 +193,7 @@ type
     procedure SchemaFromTheClassesOnSqlite;
     procedure FormulasOnSqlite;
     procedure FixedFilterOnSqlite;
+    procedure TextKeysOnSqlite;
     procedure OnPostgres;
     procedure OnMariaDb;
     procedure OnMysql;
@@ -420,10 +452,87 @@ procedure TBookClass.AddItem(Entity: TObject; const Name: string; Value: TObject
 begin
 end;
 
+{ ---------- TCountryClass ---------- }
+
+constructor TCountryClass.Create;
+begin
+  inherited Create();
+  AddProperty('Code', okText, True, False);
+  AddProperty('Name', okText, True, False);
+  AddProperty('Zone', okText, True, False);
+end;
+
+function TCountryClass.TypeName: string;
+begin
+  Result := 'TCountry';
+end;
+
+function TCountryClass.NewObject: TObject;
+begin
+  Result := TCountry.Create();
+end;
+
+procedure TCountryClass.Declare(Entity: TObject; Into: TOrmMapping);
+begin
+  Into.Table('pb_countries');
+  Into.Database('main');
+  Into.Key('Code');
+end;
+
+function TCountryClass.Load(Entity: TObject; Found: TOrmProperty): TOrmValue;
+begin
+  if Found.LowerName = 'code' then
+    Result := OrmText(TCountry(Entity).Code)
+  else if Found.LowerName = 'name' then
+    Result := OrmText(TCountry(Entity).Name)
+  else
+    Result := OrmText(TCountry(Entity).Zone);
+end;
+
+procedure TCountryClass.Store(Entity: TObject; Found: TOrmProperty; const Value: TOrmValue);
+begin
+  if Found.LowerName = 'code' then
+    TCountry(Entity).Code := Value.Text
+  else if Found.LowerName = 'name' then
+    TCountry(Entity).Name := Value.Text
+  else
+    TCountry(Entity).Zone := Value.Text;
+end;
+
+function TCountryClass.Child(Entity: TObject; const Name: string): TObject;
+begin
+  Result := nil;
+end;
+
+procedure TCountryClass.SetChild(Entity: TObject; const Name: string; Value: TObject);
+begin
+end;
+
+function TCountryClass.ItemCount(Entity: TObject; const Name: string): Int;
+begin
+  Result := 0;
+end;
+
+function TCountryClass.Item(Entity: TObject; const Name: string; Index: Int): TObject;
+begin
+  Result := nil;
+end;
+
+procedure TCountryClass.AddItem(Entity: TObject; const Name: string; Value: TObject);
+begin
+end;
+
+function TCountryDao.NewEntity: TObject;
+begin
+  Result := TCountry.Create();
+end;
+
 function TTestRegistry.Find(const TypeName: string): TOrmClass;
 begin
   Result := nil;
-  if LowerCase(TypeName) = 'tauthor' then
+  if LowerCase(TypeName) = 'tcountry' then
+    Result := Countries
+  else if LowerCase(TypeName) = 'tauthor' then
     Result := Authors
   else if LowerCase(TypeName) = 'tbook' then
     Result := Books
@@ -519,6 +628,11 @@ begin
   Run('create table pb_favourites (author_id integer not null, book_id integer not null)');
   Run('drop table if exists pb_books');
   Run('drop table if exists pb_authors');
+  Run('drop table if exists pb_countries');
+  if Target.Kind = dkMysql then
+    Run('create table pb_countries (code varchar(8) primary key, name varchar(190), zone varchar(190)) default charset=utf8mb4')
+  else
+    Run('create table pb_countries (code text primary key, name text, zone text)');
   if Target.Kind = dkPostgres then
   begin
     Run('create table pb_authors (id serial primary key, name text not null unique, note text, born date, '
@@ -548,6 +662,7 @@ begin
   FDatabase.Add('main', FConnection);
   FAuthors := TAuthorDao.Create(FDatabase);
   FBooks := TBookDao.Create(FDatabase);
+  FCountries := TCountryDao.Create(FDatabase);
 end;
 
 function TPasbernateTests.Author(const Name: string; Year: Int; Rating: Float64): TAuthor;
@@ -631,7 +746,7 @@ var
   Message: string;
 begin
   AssertEquals('key-not-writable|TAuthor|Code|TAuthor: the key «Code» is not a writable property of the class', FaultOf('Code'));
-  AssertEquals('key-not-integer|TAuthor|Name|TAuthor: the key «Name» must be an integer', FaultOf('Name'));
+  AssertEquals('key-kind|TAuthor|Born|TAuthor: the key «Born» must be an integer or a text', FaultOf('Born'));
   { a missing row, in English and then in the host's language }
   Open(FFolder + '/faults.sqlite');
   Message := '';
@@ -651,7 +766,7 @@ begin
   end;
   AssertEquals('TAuthor: nessuna riga con id = 42', Message);
   { a fault the host does not translate stays in English }
-  AssertEquals('key-not-integer|TAuthor|Name|TAuthor: the key «Name» must be an integer', FaultOf('Name'));
+  AssertEquals('key-kind|TAuthor|Born|TAuthor: the key «Born» must be an integer or a text', FaultOf('Born'));
   OrmUseTexts(nil);
   { a DAO given an object of another class }
   Message := '';
@@ -1722,9 +1837,195 @@ begin
   Formulas();
   Open(Address);
   FixedFilter();
+  Open(Address);
+  TextKeys();
+  Run('drop table pb_countries');
   Run('drop table pb_books');
   Run('drop table pb_authors');
   Run('drop table pb_favourites');
+end;
+
+function TPasbernateTests.Country(const Code, Name, Zone: string): TCountry;
+begin
+  Result := TCountry.Create();
+  Result.Code := Code;
+  Result.Name := Name;
+  Result.Zone := Zone;
+end;
+
+{ What a method refuses: 'fault: message'. What says which method: Get, GetByText, Save, Persist, Flush. }
+function TPasbernateTests.KeyFault(Dao: TOrmDao; const What: string): string;
+begin
+  Result := '';
+  try
+    if What = 'Get' then
+      Dao.Get(1, TCountry.Create())
+    else if What = 'Find' then
+      Dao.Find(1)
+    else if What = 'Delete' then
+      Dao.Delete(1)
+    else if What = 'GetByText' then
+      Dao.GetByText('IT', TAuthor.Create())
+    else if What = 'RequireByText' then
+      Dao.RequireByText('IT')
+    else if What = 'Save' then
+      Dao.Save(Country('', 'Nowhere', 'none'))
+    else if What = 'Persist' then
+      Dao.Persist(Country('', 'Nowhere', 'none'))
+    else
+      Dao.Flush();
+  except
+    on E: EOrmMapping do
+      Result := E.Fault + ': ' + E.Message;
+  end;
+end;
+
+{ A class whose key is a text given by the program: the same operations as with a number key. }
+procedure TPasbernateTests.TextKeys;
+var
+  Read, Italy, Again, Spain: TCountry;
+  Found: TList<TObject>;
+  Names: TList<String>;
+  Session: TOrmSession;
+  Message: string;
+begin
+  { the row: the key is written as it is, and Save has no number to give }
+  AssertEquals(0, Int(FCountries.Save(Country('IT', 'Italia', 'home'))));
+  AssertEquals(0, Int(FCountries.Save(Country('FR', 'Francia', 'eu'))));
+  AssertEquals(0, Int(FCountries.Save(Country('DE', 'Germania', 'eu'))));
+  AssertEquals(1, Int(Number('select count(*) from pb_countries where code = ''IT'' and name = ''Italia''')));
+  Read := TCountry.Create();
+  AssertTrue(FCountries.GetByText('FR', Read));
+  AssertEquals('Francia', Read.Name);
+  AssertFalse(FCountries.GetByText('XX', Read));
+  AssertTrue(FCountries.ExistsByText('DE'));
+  AssertFalse(FCountries.ExistsByText('XX'));
+  AssertEquals(3, Int(FCountries.Count()));
+  { the key is never chosen by the database: an empty one is refused }
+  AssertEquals('key-missing: TCountry: the key «Code» is a text and the program gives it: it is empty', KeyFault(FCountries, 'Save'));
+  AssertEquals('key-missing: TCountry: the key «Code» is a text and the program gives it: it is empty', KeyFault(FCountries, 'Persist'));
+  AssertEquals(3, Int(FCountries.Count()));
+  { each kind of key has its methods }
+  AssertEquals('key-is-text: TCountryDao.Get: the key of the class is a text: the method for it is GetByText', KeyFault(FCountries, 'Get'));
+  AssertEquals('key-is-text: TCountryDao.Find: the key of the class is a text: the method for it is FindByText', KeyFault(FCountries, 'Find'));
+  AssertEquals('key-is-text: TCountryDao.Delete: the key of the class is a text: the method for it is DeleteByText', KeyFault(FCountries, 'Delete'));
+  AssertEquals('key-is-integer: TAuthorDao.GetByText: the key of the class is a number: the method for it has no «ByText»', KeyFault(FAuthors, 'GetByText'));
+  AssertEquals('key-is-integer: TAuthorDao.RequireByText: the key of the class is a number: the method for it has no «ByText»',
+    KeyFault(FAuthors, 'RequireByText'));
+  { the same key twice; a row that is not there }
+  Message := '';
+  try
+    FCountries.Save(Country('IT', 'Another', 'eu'));
+  except
+    on E: EOrmDuplicateKey do
+      Message := 'duplicate';
+  end;
+  AssertEquals('duplicate', Message);
+  Message := '';
+  try
+    FCountries.LoadByText('XX', Read);
+  except
+    on E: EOrmNotFound do
+      Message := E.Message;
+  end;
+  AssertEquals('TCountry: no row with code = XX', Message);
+  { update writes the other columns; all the rows come in key order }
+  Read := Country('DE', 'Deutschland', 'eu');
+  AssertTrue(FCountries.Update(Read));
+  AssertFalse(FCountries.Update(Country('XX', 'Nowhere', 'none')));
+  FCountries.SaveOrUpdate(Country('ES', 'Spagna', 'eu'));
+  FCountries.SaveOrUpdate(Country('ES', 'España', 'eu'));
+  Found := TList<TObject>.Create();
+  FCountries.FindAll(Found);
+  AssertEquals(4, Found.Count);
+  AssertEquals('DE Deutschland', TCountry(Found[0]).Code + ' ' + TCountry(Found[0]).Name);
+  AssertEquals('ES España', TCountry(Found[1]).Code + ' ' + TCountry(Found[1]).Name);
+  AssertEquals('IT', TCountry(Found[3]).Code);
+  { by example: a condition on a property, and an example that carries the key }
+  Found := TList<TObject>.Create();
+  FCountries.FindFiltered(TOrmExample.Create(nil).WhereText('Zone', ocEqual, 'eu'), Found);
+  AssertEquals(3, Found.Count);
+  Found := TList<TObject>.Create();
+  FCountries.FindFiltered(TOrmExample.Create(Country('FR', '', '')), Found);
+  AssertEquals(1, Found.Count);
+  AssertEquals('Francia', TCountry(Found[0]).Name);
+  AssertTrue(FCountries.DeleteByText('ES'));
+  AssertFalse(FCountries.DeleteByText('ES'));
+  { ---- the session: the same row is the same object ---- }
+  NewUnitOfWork();
+  Italy := TCountry(FCountries.FindByText('IT'));
+  Again := TCountry(FCountries.FindByText('IT'));
+  AssertTrue(Italy = Again);
+  AssertTrue(FCountries.FindByText('XX') = nil);
+  AssertTrue(FCountries.RequireByText('FR') <> nil);
+  AssertEquals(2, OrmIdentityMapOf(FDatabase).Count());
+  { Flush writes only the changed column, found by the text key }
+  Run('update pb_countries set zone = ''behind'' where code = ''IT''');
+  Italy.Name := 'Italy';
+  AssertEquals('TCountry IT (Name)', OrmIdentityMapOf(FDatabase).Unwritten());
+  AssertEquals(1, FCountries.Flush());
+  AssertEquals(0, FCountries.Flush());
+  AssertEquals(1, Int(Number('select count(*) from pb_countries where code = ''IT'' and name = ''Italy'' and zone = ''behind''')));
+  AssertTrue(FCountries.Refresh(Italy));
+  AssertEquals('behind', Italy.Zone);
+  { a query gives the managed objects; the written language reads the key by its name or as "id" }
+  Found := TList<TObject>.Create();
+  FCountries.Query(TOrmExample.Create(nil).WhereText('Code', ocEqual, 'IT'), Found);
+  AssertTrue(Found[0] = Italy);
+  AssertTrue(FCountries.CreateQuery('from TCountry c where c.Code = :code').SetText('code', 'IT').First() = Italy);
+  AssertTrue(FCountries.CreateQuery('from TCountry c where c.id = ''IT''').First() = Italy);
+  AssertEquals(3, Int(FCountries.CreateQuery('select count(*) from TCountry').FirstRow().AsInteger(0)));
+  { the door for every class }
+  Session := TOrmSession.Create(FDatabase);
+  AssertTrue(Session.GetByText('TCountry', 'IT') = Italy);
+  AssertTrue(Session.GetByText('tcountry', 'XX') = nil);
+  AssertTrue(Session.RequireByText('TCountry', 'FR') = FCountries.FindByText('FR'));
+  { a new object: managed from here on; the key of a managed object does not change }
+  Spain := Country('ES', 'Spagna', 'eu');
+  AssertEquals(0, Int(Session.Persist(Spain)));
+  AssertTrue(FCountries.Contains(Spain));
+  AssertTrue(FCountries.FindByText('ES') = Spain);
+  Message := '';
+  try
+    FCountries.Persist(Country('ES', 'Twice', 'eu'));
+  except
+    on E: EOrmMapping do
+      Message := E.Fault + ': ' + E.Message;
+  end;
+  AssertEquals('persist-clash: TCountryDao.Persist: the session already manages another object for the row ES', Message);
+  Spain.Code := 'PT';
+  AssertEquals('key-changed: TCountry: the key of an object the session manages cannot change (it was ES)', KeyFault(FCountries, 'Flush'));
+  Spain.Code := 'ES';
+  { removed at the next Flush }
+  FCountries.Remove(Spain);
+  AssertEquals('TCountry ES (to remove)', OrmIdentityMapOf(FDatabase).Unwritten());
+  AssertEquals(1, FCountries.Flush());
+  AssertEquals(0, Int(Number('select count(*) from pb_countries where code = ''ES''')));
+  { a managed row that someone else removed }
+  Run('delete from pb_countries where code = ''FR''');
+  TCountry(FCountries.FindByText('FR')).Name := 'gone';
+  Message := '';
+  try
+    FCountries.Flush();
+  except
+    on E: EOrmNotFound do
+      Message := E.Message;
+  end;
+  AssertEquals('TCountry: the row with code = FR is no longer there: what changed in the object cannot be written', Message);
+  FCountries.Clear();
+  { the schema: the key is a text column, and the table that is there has nothing missing }
+  Names := TList<String>.Create();
+  Names.Add('TCountry');
+  AssertEquals('create table pb_countries (code text primary key, name text, zone text)', OrmSchemaScript(Names, odSqlite)[0]);
+  AssertEquals('create table pb_countries (code text primary key, name text, zone text)', OrmSchemaScript(Names, odPostgres)[0]);
+  AssertEquals(0, Pos('create table pb_countries (code varchar(190) primary key, name text, zone text)', OrmSchemaScript(Names, odMysql)[0]));
+  AssertEquals(0, OrmSchemaGaps(FDatabase, Names).Count);
+end;
+
+procedure TPasbernateTests.TextKeysOnSqlite;
+begin
+  Open(FFolder + '/textkeys.sqlite');
+  TextKeys();
 end;
 
 procedure TPasbernateTests.CrudOnSqlite;
@@ -2423,6 +2724,7 @@ initialization
   GRegistry := TTestRegistry.Create();
   GRegistry.Authors := TAuthorClass.Create();
   GRegistry.Books := TBookClass.Create();
+  GRegistry.Countries := TCountryClass.Create();
   OrmUseRegistry(GRegistry);
   RegisterTest(TPasbernateTests);
 

@@ -260,7 +260,8 @@ type
   public
     Entity: TObject;
     Plan: TOrmPlan;
-    Key: Int64;
+    { as the library keeps it: the digits of a number or the text itself }
+    Key: string;
     { the value of each column of the plan when the object was last read or written, as text:
       what Flush compares }
     Snapshot: TList<String>;
@@ -273,14 +274,14 @@ type
     Gone: Boolean;
     { the lists for which the session knows what is in the database (loaded with LoadChildren, or
       of an object created with Persist): by lowercase property name, the keys of the rows }
-    Known: TOrderedDictionary<string, TList<Int64>>;
+    Known: TOrderedDictionary<string, TList<String>>;
     { the links Need has loaded for this object, by lowercase property name: also the ones found
       empty, so that they are not read again }
     Needed: TList<String>;
     { the keys of the managed objects that came from the same search (its own too): Need loads a
       link for all of them with one read. Nil for an object that came alone (Find, Require,
       Persist). Keys and not the objects: a list of objects holding each other is never freed }
-    Batch: TList<Int64>;
+    Batch: TList<String>;
   end;
 
   { The objects managed during a unit of work (e.g. a web request, or one run of a job): there is
@@ -299,16 +300,16 @@ type
     procedure WriteChanges(Db: TOrmDatabase; Found: TOrmTracked; Changed: TList<Int>);
     procedure RemoveVersioned(Db: TOrmDatabase; Found: TOrmTracked);
     function SyncThrough(Db: TOrmDatabase; Found: TOrmTracked; Link: TOrmLink): Int;
-    function NameOf(const TypeName: string; Key: Int64): string;
+    function NameOf(const TypeName, Key: string): string;
   public
     constructor Create;
     { The values of the parameters of the formulas, for the whole unit of work. }
     procedure SetFormulaValue(const Name: string; Kind: TOrmKind; const Value: TOrmValue);
     function FormulaValue(const Name: string): TOrmBound;
     { Nil if that row is not managed. }
-    function Find(const TypeName: string; Key: Int64): TOrmTracked;
-    function Track(Plan: TOrmPlan; Entity: TObject; Key: Int64): TOrmTracked;
-    procedure Forget(const TypeName: string; Key: Int64);
+    function Find(const TypeName, Key: string): TOrmTracked;
+    function Track(Plan: TOrmPlan; Entity: TObject; const Key: string): TOrmTracked;
+    procedure Forget(const TypeName, Key: string);
     procedure Clear;
     { how many objects it manages }
     function Count: Int;
@@ -321,7 +322,7 @@ type
       deleted. Returns how many rows it wrote or deleted. }
     function Cascade(Db: TOrmDatabase; Found: TOrmTracked): Int;
     { The list PropertyName of Found is known: the database has the rows with those keys. }
-    procedure KnowList(Found: TOrmTracked; const PropertyName: string; Keys: TList<Int64>);
+    procedure KnowList(Found: TOrmTracked; const PropertyName: string; Keys: TList<String>);
     { Writes what has changed in the managed objects (only the changed columns), then deletes the
       rows of the objects to delete; OnlyDatabase restricts to one database, '' means all.
       Returns how many rows it wrote or deleted. A row that is gone: the host's "row not found" error. }
@@ -343,8 +344,8 @@ type
       Row itself, which is managed from here on. }
     function Adopt(Source: TOrmPlan; Row: TObject): TObject;
     procedure BindValue(const Param: string; Kind: TOrmKind; const Value: TOrmValue; const What: string);
-    procedure ReadThrough(Related: TOrmPlan; RelatedClass: TOrmClass; Link: TOrmLink; Keys: TList<Int64>;
-      Into: TList<TObject>; Owners: TList<Int64>);
+    procedure ReadThrough(Related: TOrmPlan; RelatedClass: TOrmClass; Link: TOrmLink; Keys: TList<String>;
+      Into: TList<TObject>; Owners: TList<String>);
     function ColumnFor(const PropertyName, What: string): TOrmColumn;
     { The query for an example and an order: it joins if one of the names goes through a link. }
     function QueryFor(Example: TOrmExample; const FirstProperty: string): TOrmQuery;
@@ -378,10 +379,21 @@ type
     procedure ReadValues(const Sql: string; Bound: TList<TOrmBound>; Columns: TList<THqlPiece>; Names: TList<String>;
       Offset, Limit: Int64; Into: TList<TOrmRow>);
     function LinkFor(const PropertyName, What: string; IsList: Boolean): TOrmLink;
-    procedure ReadRelated(Related: TOrmPlan; RelatedClass: TOrmClass; Match: TOrmColumn; Keys: TList<Int64>;
+    procedure ReadRelated(Related: TOrmPlan; RelatedClass: TOrmClass; Match: TOrmColumn; Keys: TList<String>;
       const Order: string; Into: TList<TObject>);
     procedure NeedSameClass(Entity: TObject; const What: string);
-    function KeyOf(Entity: TObject): Int64;
+    function KeyOf(Entity: TObject): string;
+    { The key given to a method for number keys, or for text keys, as the library keeps it: the
+      class must have a key of that kind. }
+    function IntegerKey(KeyValue: Int64; const What: string): string;
+    function TextKey(const KeyText, What: string): string;
+    { The number of a key the library keeps; 0 for a text key. }
+    function KeyNumber(const KeyValue: string): Int64;
+    function GetKey(const KeyValue: string; Target: TObject): Boolean;
+    function RowKeyThere(const KeyValue: string; Seen: Boolean): Boolean;
+    function DeleteKey(const KeyValue: string): Boolean;
+    function FindKey(const KeyValue: string): TObject;
+    function RequireKey(const KeyValue: string): TObject;
   protected
     { A new object of the class of this DAO: Result := TCategory.Create(). }
     function NewEntity: TObject; virtual; abstract;
@@ -415,6 +427,15 @@ type
     procedure SaveOrUpdate(Entity: TObject);
     { False if the row did not exist. }
     function Delete(KeyValue: Int64): Boolean;
+    { ---- a class whose key is a text ----
+      The key is given by the program (the code of a country), never chosen by the database: Save
+      and Persist refuse an empty one, and return 0. The methods above are for number keys, these
+      for text keys: each refuses a class of the other kind. Everything else (searches, managed
+      objects, Flush, written queries) is the same for the two. }
+    function GetByText(const KeyText: string; Target: TObject): Boolean;
+    procedure LoadByText(const KeyText: string; Target: TObject);
+    function ExistsByText(const KeyText: string): Boolean;
+    function DeleteByText(const KeyText: string): Boolean;
     { ---- associations: loaded only when asked for here ---- }
     { The linked object (Mapping.Reference) into the property of Entity. False, and the property
       stays as it is, if the link is zero or the row does not exist. }
@@ -484,6 +505,9 @@ type
     function Find(KeyValue: Int64): TObject;
     { Like Find, but the row must exist: otherwise the host's "row not found" error. }
     function Require(KeyValue: Int64): TObject;
+    { The same two for a class whose key is a text. }
+    function FindByText(const KeyText: string): TObject;
+    function RequireByText(const KeyText: string): TObject;
     { Like FindFiltered, FindSome and FindFirst, but the objects are managed: a row the session
       already manages comes back with its object, as it is now, not read again. QueryFirst gives nil
       if there is none. }
@@ -553,6 +577,9 @@ type
     function Get(const TypeName: string; Key: Int64): TObject;
     { Like Get, but the row must be there: the host's "row not found" error otherwise. }
     function Require(const TypeName: string; Key: Int64): TObject;
+    { The same two for a class whose key is a text. }
+    function GetByText(const TypeName, KeyText: string): TObject;
+    function RequireByText(const TypeName, KeyText: string): TObject;
     { A new object becomes a row and is managed from here on; gives the key. }
     function Persist(Entity: TObject): Int64;
     { The row of a managed object is deleted at the next Flush (or at the commit). }
@@ -1134,8 +1161,8 @@ begin
       raise OrmFault('formula-not-stored', [Title, Result.Links[Index].By]);
   if Result.Key.EmptyIsNull then
     raise OrmFault('key-nullable', [Title, Result.Key.Prop.Name]);
-  if Result.Key.Prop.Kind <> okInteger then
-    raise OrmFault('key-not-integer', [Title, Result.Key.Prop.Name]);
+  if (Result.Key.Prop.Kind <> okInteger) and (Result.Key.Prop.Kind <> okText) then
+    raise OrmFault('key-kind', [Title, Result.Key.Prop.Name]);
   Result.ReadOnly := Declared.IsReadOnly();
   Result.Where := '';
   Result.Version := nil;
@@ -1271,6 +1298,16 @@ begin
   Result := DaoOf(TypeName).Require(Key);
 end;
 
+function TOrmSession.GetByText(const TypeName, KeyText: string): TObject;
+begin
+  Result := DaoOf(TypeName).FindByText(KeyText);
+end;
+
+function TOrmSession.RequireByText(const TypeName, KeyText: string): TObject;
+begin
+  Result := DaoOf(TypeName).RequireByText(KeyText);
+end;
+
 function TOrmSession.Persist(Entity: TObject): Int64;
 begin
   Result := DaoOfEntity(Entity, 'Persist').Persist(Entity);
@@ -1368,9 +1405,48 @@ begin
     raise OrmFault('other-class', [Title(), What, Plan().TypeName, Entity.ClassName]);
 end;
 
-function TOrmDao.KeyOf(Entity: TObject): Int64;
+{ A key as the library keeps it: the digits of a number, or the text itself; '' means none (the
+  number zero, the empty text). One path for the two kinds of key. }
+function OrmKeyText(Kind: TOrmKind; const Value: TOrmValue): string;
 begin
-  Result := OrmLoad(Entity, Plan().Key.Prop).IntValue;
+  if Kind = okText then
+    Result := Value.Text
+  else if Value.IntValue = 0 then
+    Result := ''
+  else
+    Result := IntToStr(Value.IntValue);
+end;
+
+function OrmKeyValue(Kind: TOrmKind; const Key: string): TOrmValue;
+begin
+  if Kind = okText then
+    Result := OrmText(Key)
+  else if Key = '' then
+    Result := OrmInteger(0)
+  else
+    Result := OrmInteger(StrToInt64(Key));
+end;
+
+{ The key, or the link, that Entity holds in the property of Column. }
+function OrmKeyOf(Entity: TObject; Column: TOrmColumn): string;
+begin
+  Result := OrmKeyText(Column.Prop.Kind, OrmLoad(Entity, Column.Prop));
+end;
+
+{ A key to a parameter of the main statement, as the column wants it. }
+procedure BindKey(Db: TOrmDatabase; const Param: string; Column: TOrmColumn; const Key: string);
+begin
+  if Column.Prop.Kind = okText then
+    Db.ParamText(Param, Key)
+  else if Key = '' then
+    Db.ParamInteger(Param, 0)
+  else
+    Db.ParamInteger(Param, StrToInt64(Key));
+end;
+
+function TOrmDao.KeyOf(Entity: TObject): string;
+begin
+  Result := OrmKeyOf(Entity, Plan().Key);
 end;
 
 { A value to a parameter of the main statement of Db, according to the type of the property. }
@@ -1458,18 +1534,22 @@ begin
 end;
 
 { A new row for Entity in the table of Plan; with a zero key the database gives the number, and
-  the object receives it. Returns the key. }
-function InsertRow(Db: TOrmDatabase; Plan: TOrmPlan; Entity: TObject): Int64;
+  the object receives it. Returns the key, as the library keeps it. }
+function InsertRow(Db: TOrmDatabase; Plan: TOrmPlan; Entity: TObject): string;
 var
   Index, Position: Int;
   Names, Marks: string;
   WithKey: Boolean;
   Column: TOrmColumn;
+  Number: Int64;
 begin
   NeedWritable(Plan, 'Save');
-  Result := OrmLoad(Entity, Plan.Key.Prop).IntValue;
+  Result := OrmKeyOf(Entity, Plan.Key);
   { with a zero key the column is not written: the database gives the number }
-  WithKey := Result <> 0;
+  WithKey := Result <> '';
+  { a text key is given by the program: the database does not choose one }
+  if not WithKey and (Plan.Key.Prop.Kind = okText) then
+    raise OrmFault('key-missing', [Plan.TypeName, Plan.Key.Prop.Name]);
   Names := '';
   Marks := '';
   Position := 0;
@@ -1499,8 +1579,9 @@ begin
     Db.Execute();
     if not WithKey then
     begin
-      Result := Db.LastId(Plan.Database);
-      OrmStore(Entity, Plan.Key.Prop, OrmInteger(Result));
+      Number := Db.LastId(Plan.Database);
+      OrmStore(Entity, Plan.Key.Prop, OrmInteger(Number));
+      Result := IntToStr(Number);
     end;
   except
     on E: Exception do
@@ -1630,7 +1711,8 @@ var
   Column: TOrmColumn;
 begin
   Result := nil;
-  if not Db().Read(Join.Alias + '_' + Join.Related.Key.Column, okInteger, Value) or (Value.IntValue = 0) then
+  if not Db().Read(Join.Alias + '_' + Join.Related.Key.Column, Join.Related.Key.Prop.Kind, Value)
+      or (OrmKeyText(Join.Related.Key.Prop.Kind, Value) = '') then
     Exit;
   Result := Join.RelatedClass.NewObject();
   for Index := 0 to Join.Related.Columns.Count - 1 do
@@ -1740,9 +1822,10 @@ begin
     NeedSameClass(Example.Sample(), 'FindFiltered');
     for Index := 0 to Example.Criteria().Count - 1 do
       TargetFor(Query, Example.Criteria()[Index].PropertyName, OrmFaultText('word-criterion', ['']));
-    if KeyOf(Example.Sample()) <> 0 then
+    if KeyOf(Example.Sample()) <> '' then
       { an example with the key searches for that row: the rest of the example does not count }
-      Parts.Add(Condition(MainTarget(Query, Plan().Key), ocEqual, okInteger, OrmInteger(KeyOf(Example.Sample())), False, Bound))
+      Parts.Add(Condition(MainTarget(Query, Plan().Key), ocEqual, Plan().Key.Prop.Kind,
+        OrmKeyValue(Plan().Key.Prop.Kind, KeyOf(Example.Sample())), False, Bound))
     else
       for Index := 0 to Plan().Columns.Count - 1 do
       begin
@@ -1850,9 +1933,9 @@ var
   Join: TOrmJoin;
   OwnClass: TOrmClass;
   Inner: Int;
-  Together: TList<Int64>;
+  Together: TList<String>;
 begin
-  Together := TList<Int64>.Create();
+  Together := TList<String>.Create();
   { inside a transaction a query for managed objects must find what has just changed:
     it is written first. Outside it is not: writing happens only when asked (Flush) }
   if Followed and Db().InTransaction(Plan().Database) then
@@ -1915,8 +1998,8 @@ begin
           Continue;
         Linked := Fetched(Join, Followed);
         { an object the session already had may have changed its link since: it keeps what it has }
-        if (Linked <> nil) and (OrmLoad(Entity, ColumnFor(Join.Link.By, Join.Link.Nested.Name).Prop).IntValue
-          = OrmLoad(Linked, Join.Related.Key.Prop).IntValue) then
+        if (Linked <> nil) and (OrmKeyOf(Entity, ColumnFor(Join.Link.By, Join.Link.Nested.Name))
+          = OrmKeyOf(Linked, Join.Related.Key)) then
           OwnClass.SetChild(Entity, Join.Link.Nested.LowerName, Linked);
       end;
       Into.Add(Entity);
@@ -1941,10 +2024,10 @@ var
   Value: TOrmValue;
   Column: TOrmColumn;
   Waiting: TOrmTracked;
-  Together: TList<Int64>;
+  Together: TList<String>;
   Whole: string;
 begin
-  Together := TList<Int64>.Create();
+  Together := TList<String>.Create();
   { like Query: inside a transaction what has just changed is written first }
   if Db().InTransaction(Plan().Database) then
     Entities().Flush(Db(), Plan().Database);
@@ -1981,7 +2064,8 @@ begin
       begin
         Table := Fetches[Index];
         Linked := nil;
-        if Db().Read(Table.Alias + '_' + Table.Plan.Key.Column, okInteger, Value) and (Value.IntValue <> 0) then
+        if Db().Read(Table.Alias + '_' + Table.Plan.Key.Column, Table.Plan.Key.Prop.Kind, Value)
+          and (OrmKeyText(Table.Plan.Key.Prop.Kind, Value) <> '') then
         begin
           Linked := Table.RelatedClass.NewObject();
           for Inner := 0 to Table.Plan.Columns.Count - 1 do
@@ -1997,8 +2081,8 @@ begin
         if Fetches.IndexOf(Table.Parent) >= 0 then
           Owner := Read[Fetches.IndexOf(Table.Parent)];
         { an object the session already had may have changed its link since: it keeps what it has }
-        if (Owner <> nil) and (Linked <> nil) and (OrmLoad(Owner, Table.Parent.Plan.ColumnOf(Table.Link.By).Prop).IntValue
-          = OrmLoad(Linked, Table.Plan.Key.Prop).IntValue) then
+        if (Owner <> nil) and (Linked <> nil) and (OrmKeyOf(Owner, Table.Parent.Plan.ColumnOf(Table.Link.By))
+          = OrmKeyOf(Linked, Table.Plan.Key)) then
           OrmClassNamed(Table.Parent.Plan.TypeName).SetChild(Owner, Table.Link.Nested.LowerName, Linked);
       end;
       Into.Add(Entity);
@@ -2530,7 +2614,7 @@ begin
       if KeyColumn = Related.Key then
       begin
         Result.Sql := Current.Alias + '.' + Current.Plan.ColumnOf(Link.By).Column;
-        Result.Kind := okInteger;
+        Result.Kind := Related.Key.Prop.Kind;
         Result.Column := Related.Key;
         Exit;
       end;
@@ -3555,7 +3639,7 @@ const
   KeysPerRead = 200;
 
 { The rows of the linked class whose column Match has one of the values of Keys, added to Into. }
-procedure TOrmDao.ReadRelated(Related: TOrmPlan; RelatedClass: TOrmClass; Match: TOrmColumn; Keys: TList<Int64>;
+procedure TOrmDao.ReadRelated(Related: TOrmPlan; RelatedClass: TOrmClass; Match: TOrmColumn; Keys: TList<String>;
   const Order: string; Into: TList<TObject>);
 var
   Start, Index, Last: Int;
@@ -3579,7 +3663,7 @@ begin
       PrepareSql(Db(), Related.Database, 'select ' + OrmSelectList(Related, '', '') + ' from ' + Related.Table + ' where ' + Match.Column
         + ' in (' + Marks + ')' + OrmAndFilter(Related, '') + ' order by ' + Order);
       for Index := Start to Last do
-        Db().ParamInteger('k' + IntToStr(Index - Start), Keys[Index]);
+        BindKey(Db(), 'k' + IntToStr(Index - Start), Match, Keys[Index]);
       while not Db().EOF() do
       begin
         Row := RelatedClass.NewObject();
@@ -3600,12 +3684,13 @@ end;
 
 { The rows of Related that the table in the middle gives to the owners in Keys: each row once for
   every owner it goes with, and that owner's key beside it. }
-procedure TOrmDao.ReadThrough(Related: TOrmPlan; RelatedClass: TOrmClass; Link: TOrmLink; Keys: TList<Int64>;
-  Into: TList<TObject>; Owners: TList<Int64>);
+procedure TOrmDao.ReadThrough(Related: TOrmPlan; RelatedClass: TOrmClass; Link: TOrmLink; Keys: TList<String>;
+  Into: TList<TObject>; Owners: TList<String>);
 var
   Start, Index, Last: Int;
   Marks, Selected, Order: string;
   Row: TObject;
+  OwnerValue: TOrmValue;
 begin
   Selected := OrmSelectList(Related, 'r.', '');
   Order := 'r.' + Related.Key.Column;
@@ -3629,13 +3714,16 @@ begin
         + ' r join ' + Link.Through + ' j on j.' + Link.OtherColumn + ' = r.' + Related.Key.Column + ' where j.' + Link.OwnColumn
         + ' in (' + Marks + ')' + OrmAndFilter(Related, 'r.') + ' order by ' + Order);
       for Index := Start to Last do
-        Db().ParamInteger('k' + IntToStr(Index - Start), Keys[Index]);
+        BindKey(Db(), 'k' + IntToStr(Index - Start), Plan().Key, Keys[Index]);
       while not Db().EOF() do
       begin
         Row := RelatedClass.NewObject();
         FillWith(Related, Row);
         Into.Add(Row);
-        Owners.Add(Db().FieldInt('link_owner'));
+        if Db().Read('link_owner', Plan().Key.Prop.Kind, OwnerValue) then
+          Owners.Add(OrmKeyText(Plan().Key.Prop.Kind, OwnerValue))
+        else
+          Owners.Add('');
         Db().Next();
       end;
     except
@@ -3664,12 +3752,12 @@ var
   Link: TOrmLink;
   Related: TOrmPlan;
   RelatedClass, OwnClass: TOrmClass;
-  Keys: TList<Int64>;
+  Keys: TList<String>;
   Rows: TList<TObject>;
   ByKey: TOrderedDictionary<string, TObject>;
   Used: TOrderedDictionary<string, Boolean>;
   Index: Int;
-  Wanted: Int64;
+  Wanted: string;
   Found: TObject;
   Seen, Given: Boolean;
 begin
@@ -3677,15 +3765,15 @@ begin
   OrmCheckLinks(Plan());
   Related := RelatedPlan(Plan(), Link, RelatedClass);
   OwnClass := OrmClassNamed(Plan().TypeName);
-  Keys := TList<Int64>.Create();
+  Keys := TList<String>.Create();
   Used := TOrderedDictionary<string, Boolean>.Create();
   for Index := 0 to Entities.Count - 1 do
   begin
     NeedSameClass(Entities[Index], 'LoadReference');
-    Wanted := OrmLoad(Entities[Index], Plan().ColumnOf(Link.By).Prop).IntValue;
-    if (Wanted <> 0) and not Used.TryGetValue(IntToStr(Wanted), Seen) then
+    Wanted := OrmKeyOf(Entities[Index], Plan().ColumnOf(Link.By));
+    if (Wanted <> '') and not Used.TryGetValue(Wanted, Seen) then
     begin
-      Used[IntToStr(Wanted)] := True;
+      Used[Wanted] := True;
       Keys.Add(Wanted);
     end;
   end;
@@ -3693,15 +3781,15 @@ begin
   ReadRelated(Related, RelatedClass, Related.Key, Keys, Related.Key.Column, Rows);
   ByKey := TOrderedDictionary<string, TObject>.Create();
   for Index := 0 to Rows.Count - 1 do
-    ByKey[IntToStr(OrmLoad(Rows[Index], Related.Key.Prop).IntValue)] := Rows[Index];
+    ByKey[OrmKeyOf(Rows[Index], Related.Key)] := Rows[Index];
   Used := TOrderedDictionary<string, Boolean>.Create();
   for Index := 0 to Entities.Count - 1 do
   begin
-    Wanted := OrmLoad(Entities[Index], Plan().ColumnOf(Link.By).Prop).IntValue;
+    Wanted := OrmKeyOf(Entities[Index], Plan().ColumnOf(Link.By));
     Found := nil;
-    if (Wanted = 0) or not ByKey.TryGetValue(IntToStr(Wanted), Found) then
+    if (Wanted = '') or not ByKey.TryGetValue(Wanted, Found) then
       Continue;
-    Given := Used.TryGetValue(IntToStr(Wanted), Seen);
+    Given := Used.TryGetValue(Wanted, Seen);
     if IsFollowed(Entities[Index]) then
     begin
       { a managed object receives the linked object the session manages: the same one for all }
@@ -3713,7 +3801,7 @@ begin
       { among detached objects the first receives the object read, the others a copy: none
         shares an object with another }
       Found := CopyOf(Related, RelatedClass, Found);
-    Used[IntToStr(Wanted)] := True;
+    Used[Wanted] := True;
     OwnClass.SetChild(Entities[Index], Link.Nested.LowerName, Found);
   end;
 end;
@@ -3731,7 +3819,7 @@ var
   { True if the object already has the link: loaded here, loaded by hand, or filled by the program. }
   function Has(Candidate: TOrmTracked): Boolean;
   var
-    Keys: TList<Int64>;
+    Keys: TList<String>;
   begin
     Keys := nil;
     if Candidate.Needed.IndexOf(LinkName) >= 0 then
@@ -3796,13 +3884,13 @@ var
   Related: TOrmPlan;
   RelatedClass, OwnClass: TOrmClass;
   Match: TOrmColumn;
-  Keys: TList<Int64>;
+  Keys: TList<String>;
   Rows: TList<TObject>;
-  RowOwners: TList<Int64>;
+  RowOwners: TList<String>;
   Owners: TOrderedDictionary<string, TList<TObject>>;
   Same: TList<TObject>;
   Index, Position: Int;
-  Own: Int64;
+  Own: string;
   Order: string;
   Child: TObject;
   Given: Boolean;
@@ -3812,7 +3900,7 @@ begin
   Related := RelatedPlan(Plan(), Link, RelatedClass);
   OwnClass := OrmClassNamed(Plan().TypeName);
   Match := Related.ColumnOf(Link.By);
-  Keys := TList<Int64>.Create();
+  Keys := TList<String>.Create();
   Owners := TOrderedDictionary<string, TList<TObject>>.Create();
   for Index := 0 to Entities.Count - 1 do
   begin
@@ -3820,13 +3908,13 @@ begin
     if OwnClass.ItemCount(Entities[Index], Link.Nested.LowerName) > 0 then
       raise OrmFault('list-not-empty', [Title(), Link.Nested.Name, Plan().TypeName]);
     Own := KeyOf(Entities[Index]);
-    if Own = 0 then
+    if Own = '' then
       Continue;
     Same := nil;
-    if not Owners.TryGetValue(IntToStr(Own), Same) then
+    if not Owners.TryGetValue(Own, Same) then
     begin
       Same := TList<TObject>.Create();
-      Owners[IntToStr(Own)] := Same;
+      Owners[Own] := Same;
       Keys.Add(Own);
     end;
     Same.Add(Entities[Index]);
@@ -3835,7 +3923,7 @@ begin
   if Link.OrderBy <> '' then
     Order := OrmColumnSql(Related.ColumnOf(Link.OrderBy), '') + ', ' + Order;
   Rows := TList<TObject>.Create();
-  RowOwners := TList<Int64>.Create();
+  RowOwners := TList<String>.Create();
   if Link.Through <> '' then
     { many to many: the owner of each row is said by the table in the middle }
     ReadThrough(Related, RelatedClass, Link, Keys, Rows, RowOwners)
@@ -3843,12 +3931,12 @@ begin
   begin
     ReadRelated(Related, RelatedClass, Match, Keys, Order, Rows);
     for Index := 0 to Rows.Count - 1 do
-      RowOwners.Add(OrmLoad(Rows[Index], Match.Prop).IntValue);
+      RowOwners.Add(OrmKeyOf(Rows[Index], Match));
   end;
   for Index := 0 to Rows.Count - 1 do
   begin
     Same := nil;
-    if not Owners.TryGetValue(IntToStr(RowOwners[Index]), Same) then
+    if not Owners.TryGetValue(RowOwners[Index], Same) then
       Continue;
     Given := False;
     for Position := 0 to Same.Count - 1 do
@@ -3857,7 +3945,7 @@ begin
       if IsFollowed(Same[Position]) then
       begin
         { the list of a managed object receives the objects the session manages }
-        if Given and (Self.Entities().Find(Related.TypeName, OrmLoad(Child, Related.Key.Prop).IntValue) = nil) then
+        if Given and (Self.Entities().Find(Related.TypeName, OrmKeyOf(Child, Related.Key)) = nil) then
           Child := CopyOf(Related, RelatedClass, Child);
         Child := Adopt(Related, Child);
       end
@@ -3871,9 +3959,9 @@ begin
   for Index := 0 to Entities.Count - 1 do
     if IsFollowed(Entities[Index]) then
     begin
-      Keys := TList<Int64>.Create();
+      Keys := TList<String>.Create();
       for Position := 0 to OwnClass.ItemCount(Entities[Index], Link.Nested.LowerName) - 1 do
-        Keys.Add(OrmLoad(OwnClass.Item(Entities[Index], Link.Nested.LowerName, Position), Related.Key.Prop).IntValue);
+        Keys.Add(OrmKeyOf(OwnClass.Item(Entities[Index], Link.Nested.LowerName, Position), Related.Key));
       Self.Entities().KnowList(Self.Entities().Find(Plan().TypeName, KeyOf(Entities[Index])), Link.Nested.LowerName, Keys);
     end;
 end;
@@ -3918,19 +4006,19 @@ begin
     Result := nil;
 end;
 
-function TOrmIdentityMap.NameOf(const TypeName: string; Key: Int64): string;
+function TOrmIdentityMap.NameOf(const TypeName, Key: string): string;
 begin
-  Result := LowerCase(TypeName) + '#' + IntToStr(Key);
+  Result := LowerCase(TypeName) + '#' + Key;
 end;
 
-function TOrmIdentityMap.Find(const TypeName: string; Key: Int64): TOrmTracked;
+function TOrmIdentityMap.Find(const TypeName, Key: string): TOrmTracked;
 begin
   Result := nil;
   if not FByKey.TryGetValue(NameOf(TypeName, Key), Result) then
     Result := nil;
 end;
 
-function TOrmIdentityMap.Track(Plan: TOrmPlan; Entity: TObject; Key: Int64): TOrmTracked;
+function TOrmIdentityMap.Track(Plan: TOrmPlan; Entity: TObject; const Key: string): TOrmTracked;
 begin
   if Find(Plan.TypeName, Key) = nil then
     FCount := FCount + 1;
@@ -3940,7 +4028,7 @@ begin
   Result.Key := Key;
   Result.Removed := False;
   Result.Gone := False;
-  Result.Known := TOrderedDictionary<string, TList<Int64>>.Create();
+  Result.Known := TOrderedDictionary<string, TList<String>>.Create();
   Result.Needed := TList<String>.Create();
   Result.Batch := nil;
   Remember(Result);
@@ -3999,7 +4087,7 @@ begin
   begin
     Column := Found.Plan.Columns[Changed[Position]];
     if Column = Found.Plan.Key then
-      raise OrmFault('key-changed', [Found.Plan.TypeName, IntToStr(Found.Key)]);
+      raise OrmFault('key-changed', [Found.Plan.TypeName, Found.Key]);
     if Column = Found.Plan.Version then
       Continue;
     if Pairs <> '' then
@@ -4020,7 +4108,7 @@ begin
   for Position := 0 to Changed.Count - 1 do
     if Found.Plan.Columns[Changed[Position]] <> Found.Plan.Version then
       BindColumn(Db, Found.Plan.TypeName, 'p' + IntToStr(Changed[Position]), Found.Entity, Found.Plan.Columns[Changed[Position]]);
-  Db.ParamInteger('k', Found.Key);
+  BindKey(Db, 'k', Found.Plan.Key, Found.Key);
   if Found.Plan.Version <> nil then
   begin
     Db.ParamInteger('vnext', ReadVersion + 1);
@@ -4030,12 +4118,12 @@ begin
   begin
     { MySQL says zero even when the values written are those already there: check whether the row exists }
     PrepareSql(Db, Found.Plan.Database, 'select ' + Found.Plan.Key.Column + ' from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
-    Db.ParamInteger('k', Found.Key);
+    BindKey(Db, 'k', Found.Plan.Key, Found.Key);
     if Db.EOF() then
-      Db.NotFound(OrmFaultText('row-gone', [Found.Plan.TypeName, Found.Plan.Key.Column, IntToStr(Found.Key)]));
+      Db.NotFound(OrmFaultText('row-gone', [Found.Plan.TypeName, Found.Plan.Key.Column, Found.Key]));
     { with a version a write always changes the row: zero means someone else wrote first }
     if Found.Plan.Version <> nil then
-      Db.Stale(OrmFaultText('row-stale', [Found.Plan.TypeName, Found.Plan.Key.Column, IntToStr(Found.Key), IntToStr(ReadVersion)]));
+      Db.Stale(OrmFaultText('row-stale', [Found.Plan.TypeName, Found.Plan.Key.Column, Found.Key, IntToStr(ReadVersion)]));
   end;
   if Found.Plan.Version <> nil then
   begin
@@ -4052,17 +4140,17 @@ begin
   ReadVersion := Found.ReadVersion;
   PrepareSql(Db, Found.Plan.Database, 'delete from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k and '
     + Found.Plan.Version.Column + ' = :vread');
-  Db.ParamInteger('k', Found.Key);
+  BindKey(Db, 'k', Found.Plan.Key, Found.Key);
   Db.ParamInteger('vread', ReadVersion);
   if Db.Execute() > 0 then
     Exit;
   PrepareSql(Db, Found.Plan.Database, 'select ' + Found.Plan.Key.Column + ' from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
-  Db.ParamInteger('k', Found.Key);
+  BindKey(Db, 'k', Found.Plan.Key, Found.Key);
   if not Db.EOF() then
-    Db.Stale(OrmFaultText('row-stale', [Found.Plan.TypeName, Found.Plan.Key.Column, IntToStr(Found.Key), IntToStr(ReadVersion)]));
+    Db.Stale(OrmFaultText('row-stale', [Found.Plan.TypeName, Found.Plan.Key.Column, Found.Key, IntToStr(ReadVersion)]));
 end;
 
-procedure TOrmIdentityMap.KnowList(Found: TOrmTracked; const PropertyName: string; Keys: TList<Int64>);
+procedure TOrmIdentityMap.KnowList(Found: TOrmTracked; const PropertyName: string; Keys: TList<String>);
 begin
   Found.Known[LowerCase(PropertyName)] := Keys;
 end;
@@ -4072,9 +4160,9 @@ var
   Related: TOrmPlan;
   RelatedClass, OwnClass: TOrmClass;
   Child: TObject;
-  ChildKey: Int64;
+  ChildKey: string;
   Other: TOrmTracked;
-  Before, After: TList<Int64>;
+  Before, After: TList<String>;
   Everything: TList<Int>;
   Index, Position: Int;
   Still: Boolean;
@@ -4089,14 +4177,14 @@ begin
     Child := OwnClass.Child(Found.Entity, Link.Nested.LowerName);
     if Child = nil then
       Exit;
-    ChildKey := OrmLoad(Child, Related.Key.Prop).IntValue;
-    if ChildKey = 0 then
+    ChildKey := OrmKeyOf(Child, Related.Key);
+    if ChildKey = '' then
     begin
       ChildKey := InsertRow(Db, Related, Child);
       Track(Related, Child, ChildKey);
       Result := 1;
     end;
-    OrmStore(Found.Entity, Found.Plan.ColumnOf(Link.By).Prop, OrmInteger(ChildKey));
+    OrmStore(Found.Entity, Found.Plan.ColumnOf(Link.By).Prop, OrmKeyValue(Related.Key.Prop.Kind, ChildKey));
     Exit;
   end;
   { a list: only if the session knows what is in the database, otherwise a list that is empty
@@ -4105,13 +4193,13 @@ begin
   if not Found.Known.TryGetValue(Link.Nested.LowerName, Before) then
     Exit;
   Match := Related.ColumnOf(Link.By);
-  After := TList<Int64>.Create();
+  After := TList<String>.Create();
   for Index := 0 to OwnClass.ItemCount(Found.Entity, Link.Nested.LowerName) - 1 do
   begin
     Child := OwnClass.Item(Found.Entity, Link.Nested.LowerName, Index);
-    OrmStore(Child, Match.Prop, OrmInteger(Found.Key));
-    ChildKey := OrmLoad(Child, Related.Key.Prop).IntValue;
-    if ChildKey = 0 then
+    OrmStore(Child, Match.Prop, OrmKeyValue(Found.Plan.Key.Prop.Kind, Found.Key));
+    ChildKey := OrmKeyOf(Child, Related.Key);
+    if ChildKey = '' then
     begin
       ChildKey := InsertRow(Db, Related, Child);
       Track(Related, Child, ChildKey);
@@ -4132,7 +4220,7 @@ begin
         Result := Result + 1;
       end
       else if Other.Entity <> Child then
-        raise OrmFault('list-item-clash', [Found.Plan.TypeName, Link.Nested.Name, Related.TypeName, IntToStr(ChildKey)]);
+        raise OrmFault('list-item-clash', [Found.Plan.TypeName, Link.Nested.Name, Related.TypeName, ChildKey]);
       { the managed one: if it has changed (even just the link set a moment ago) Flush writes it }
     end;
     After.Add(ChildKey);
@@ -4147,7 +4235,7 @@ begin
       if Still then
         Continue;
       PrepareSql(Db, Related.Database, 'delete from ' + Related.Table + ' where ' + Related.Key.Column + ' = :k');
-      Db.ParamInteger('k', Before[Index]);
+      BindKey(Db, 'k', Related.Key, Before[Index]);
       Db.Execute();
       Forget(Related.TypeName, Before[Index]);
       Result := Result + 1;
@@ -4173,9 +4261,9 @@ function TOrmIdentityMap.SyncThrough(Db: TOrmDatabase; Found: TOrmTracked; Link:
 var
   Related: TOrmPlan;
   RelatedClass, OwnClass: TOrmClass;
-  Before, After: TList<Int64>;
+  Before, After: TList<String>;
   Index: Int;
-  ItemKey: Int64;
+  ItemKey: string;
 begin
   Result := 0;
   Before := nil;
@@ -4183,11 +4271,11 @@ begin
     Exit;
   Related := RelatedPlan(Found.Plan, Link, RelatedClass);
   OwnClass := OrmClassNamed(Found.Plan.TypeName);
-  After := TList<Int64>.Create();
+  After := TList<String>.Create();
   for Index := 0 to OwnClass.ItemCount(Found.Entity, Link.Nested.LowerName) - 1 do
   begin
-    ItemKey := OrmLoad(OwnClass.Item(Found.Entity, Link.Nested.LowerName, Index), Related.Key.Prop).IntValue;
-    if ItemKey = 0 then
+    ItemKey := OrmKeyOf(OwnClass.Item(Found.Entity, Link.Nested.LowerName, Index), Related.Key);
+    if ItemKey = '' then
       raise OrmFault('through-item-unsaved', [Found.Plan.TypeName, Link.Nested.Name, Related.TypeName]);
     { the same item twice in the list is one row }
     if After.IndexOf(ItemKey) < 0 then
@@ -4197,8 +4285,8 @@ begin
     if Before.IndexOf(After[Index]) < 0 then
     begin
       PrepareSql(Db, Found.Plan.Database, 'insert into ' + Link.Through + ' (' + Link.OwnColumn + ', ' + Link.OtherColumn + ') values (:own, :other)');
-      Db.ParamInteger('own', Found.Key);
-      Db.ParamInteger('other', After[Index]);
+      BindKey(Db, 'own', Found.Plan.Key, Found.Key);
+      BindKey(Db, 'other', Related.Key, After[Index]);
       Db.Execute();
       Result := Result + 1;
     end;
@@ -4206,8 +4294,8 @@ begin
     if After.IndexOf(Before[Index]) < 0 then
     begin
       PrepareSql(Db, Found.Plan.Database, 'delete from ' + Link.Through + ' where ' + Link.OwnColumn + ' = :own and ' + Link.OtherColumn + ' = :other');
-      Db.ParamInteger('own', Found.Key);
-      Db.ParamInteger('other', Before[Index]);
+      BindKey(Db, 'own', Found.Plan.Key, Found.Key);
+      BindKey(Db, 'other', Related.Key, Before[Index]);
       Db.Execute();
       Result := Result + 1;
     end;
@@ -4231,7 +4319,7 @@ begin
     begin
       { many to many: the rows in the middle go with the row; the items stay }
       PrepareSql(Db, Found.Plan.Database, 'delete from ' + Link.Through + ' where ' + Link.OwnColumn + ' = :k');
-      Db.ParamInteger('k', Found.Key);
+      BindKey(Db, 'k', Found.Plan.Key, Found.Key);
       Db.Execute();
       Continue;
     end;
@@ -4240,14 +4328,14 @@ begin
     Related := RelatedPlan(Found.Plan, Link, RelatedClass);
     Match := Related.ColumnOf(Link.By);
     PrepareSql(Db, Related.Database, 'delete from ' + Related.Table + ' where ' + Match.Column + ' = :k');
-    Db.ParamInteger('k', Found.Key);
+    BindKey(Db, 'k', Found.Plan.Key, Found.Key);
     Db.Execute();
     { the managed objects of those rows no longer have a row }
     for Position := 0 to FAll.Count - 1 do
     begin
       Other := FAll[Position];
       if not Other.Gone and (Other.Plan.TypeName = Related.TypeName)
-          and (OrmLoad(Other.Entity, Match.Prop).IntValue = Found.Key) then
+          and (OrmKeyOf(Other.Entity, Match) = Found.Key) then
         Forget(Related.TypeName, Other.Key);
     end;
   end;
@@ -4294,7 +4382,7 @@ begin
       if Found.Plan.Version = nil then
       begin
         PrepareSql(Db, Found.Plan.Database, 'delete from ' + Found.Plan.Table + ' where ' + Found.Plan.Key.Column + ' = :k');
-        Db.ParamInteger('k', Found.Key);
+        BindKey(Db, 'k', Found.Plan.Key, Found.Key);
         Db.Execute();
       end
       else
@@ -4338,7 +4426,7 @@ begin
     begin
       if Result <> '' then
         Result := Result + '; ';
-      Result := Result + Found.Plan.TypeName + ' ' + IntToStr(Found.Key) + ' (' + OrmFaultText('to-remove', ['']) + ')';
+      Result := Result + Found.Plan.TypeName + ' ' + Found.Key + ' (' + OrmFaultText('to-remove', ['']) + ')';
       Continue;
     end;
     Changed := ChangedColumns(Found);
@@ -4346,7 +4434,7 @@ begin
       Continue;
     if Result <> '' then
       Result := Result + '; ';
-    Result := Result + Found.Plan.TypeName + ' ' + IntToStr(Found.Key) + ' (';
+    Result := Result + Found.Plan.TypeName + ' ' + Found.Key + ' (';
     for Position := 0 to Changed.Count - 1 do
     begin
       if Position > 0 then
@@ -4357,7 +4445,7 @@ begin
   end;
 end;
 
-procedure TOrmIdentityMap.Forget(const TypeName: string; Key: Int64);
+procedure TOrmIdentityMap.Forget(const TypeName, Key: string);
 begin
   if Find(TypeName, Key) = nil then
     Exit;
@@ -4409,9 +4497,9 @@ end;
 function TOrmDao.Adopt(Source: TOrmPlan; Row: TObject): TObject;
 var
   Found: TOrmTracked;
-  KeyValue: Int64;
+  KeyValue: string;
 begin
-  KeyValue := OrmLoad(Row, Source.Key.Prop).IntValue;
+  KeyValue := OrmKeyOf(Row, Source.Key);
   Found := Entities().Find(Source.TypeName, KeyValue);
   if Found <> nil then
     Exit(Found.Entity);
@@ -4419,7 +4507,7 @@ begin
   Result := Row;
 end;
 
-function TOrmDao.Find(KeyValue: Int64): TObject;
+function TOrmDao.FindKey(const KeyValue: string): TObject;
 var
   Found: TOrmTracked;
 begin
@@ -4432,17 +4520,17 @@ begin
     Exit(Found.Entity);
   end;
   Result := NewEntity();
-  if Get(KeyValue, Result) then
+  if GetKey(KeyValue, Result) then
     Entities().Track(Plan(), Result, KeyValue)
   else
     Result := nil;
 end;
 
-function TOrmDao.Require(KeyValue: Int64): TObject;
+function TOrmDao.RequireKey(const KeyValue: string): TObject;
 begin
-  Result := Find(KeyValue);
+  Result := FindKey(KeyValue);
   if Result = nil then
-    Db().NotFound(OrmFaultText('no-row', [Plan().TypeName, Plan().Key.Column, IntToStr(KeyValue)]));
+    Db().NotFound(OrmFaultText('no-row', [Plan().TypeName, Plan().Key.Column, KeyValue]));
 end;
 
 procedure TOrmDao.Query(Example: TOrmExample; Into: TList<TObject>);
@@ -4478,7 +4566,7 @@ begin
   NeedFollowed(Entity, 'Refresh');
   { into a new object, and from there column by column: a NULL column does not leave the old value }
   Read := NewEntity();
-  Result := Get(KeyOf(Entity), Read);
+  Result := GetKey(KeyOf(Entity), Read);
   if not Result then
   begin
     Entities().Forget(Plan().TypeName, KeyOf(Entity));
@@ -4497,18 +4585,18 @@ begin
   NeedSameClass(Entity, 'Persist');
   if IsFollowed(Entity) then
     raise OrmFault('already-managed', [Title()]);
-  if KeyOf(Entity) <> 0 then
+  if KeyOf(Entity) <> '' then
   begin
     Found := Entities().Find(Plan().TypeName, KeyOf(Entity));
     if Found <> nil then
-      raise OrmFault('persist-clash', [Title(), IntToStr(KeyOf(Entity))]);
+      raise OrmFault('persist-clash', [Title(), KeyOf(Entity)]);
   end;
   Result := Save(Entity);
-  Found := Entities().Track(Plan(), Entity, Result);
+  Found := Entities().Track(Plan(), Entity, KeyOf(Entity));
   { for an object just inserted the database has no linked objects: its lists are known, empty }
   for Index := 0 to Plan().Links.Count - 1 do
     if Plan().Links[Index].IsList then
-      Entities().KnowList(Found, Plan().Links[Index].Nested.LowerName, TList<Int64>.Create());
+      Entities().KnowList(Found, Plan().Links[Index].Nested.LowerName, TList<String>.Create());
   try
     Entities().Cascade(Db(), Found);
   except
@@ -4550,14 +4638,14 @@ begin
   Entities().Clear();
 end;
 
-function TOrmDao.Get(KeyValue: Int64; Target: TObject): Boolean;
+function TOrmDao.GetKey(const KeyValue: string; Target: TObject): Boolean;
 begin
   NeedSameClass(Target, 'Get');
   Result := False;
   try
     PrepareSql(Db(), Plan().Database, 'select ' + OrmSelectList(Plan(), '', '') + ' from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k'
       + OrmAndFilter(Plan(), ''));
-    Db().ParamInteger('k', KeyValue);
+    BindKey(Db(), 'k', Plan().Key, KeyValue);
     Result := not Db().EOF();
     if Result then
       Fill(Target);
@@ -4570,20 +4658,102 @@ begin
   end;
 end;
 
+function TOrmDao.IntegerKey(KeyValue: Int64; const What: string): string;
+begin
+  if Plan().Key.Prop.Kind <> okInteger then
+    raise OrmFault('key-is-text', [Title(), What]);
+  if KeyValue = 0 then
+    Result := ''
+  else
+    Result := IntToStr(KeyValue);
+end;
+
+function TOrmDao.TextKey(const KeyText, What: string): string;
+begin
+  if Plan().Key.Prop.Kind <> okText then
+    raise OrmFault('key-is-integer', [Title(), What]);
+  Result := KeyText;
+end;
+
+function TOrmDao.KeyNumber(const KeyValue: string): Int64;
+begin
+  if (Plan().Key.Prop.Kind <> okInteger) or (KeyValue = '') then
+    Result := 0
+  else
+    Result := StrToInt64(KeyValue);
+end;
+
+function TOrmDao.Get(KeyValue: Int64; Target: TObject): Boolean;
+begin
+  Result := GetKey(IntegerKey(KeyValue, 'Get'), Target);
+end;
+
+function TOrmDao.GetByText(const KeyText: string; Target: TObject): Boolean;
+begin
+  Result := GetKey(TextKey(KeyText, 'GetByText'), Target);
+end;
+
 procedure TOrmDao.Load(KeyValue: Int64; Target: TObject);
 begin
   if not Get(KeyValue, Target) then
     Db().NotFound(OrmFaultText('no-row', [Plan().TypeName, Plan().Key.Column, IntToStr(KeyValue)]));
 end;
 
+procedure TOrmDao.LoadByText(const KeyText: string; Target: TObject);
+begin
+  if not GetByText(KeyText, Target) then
+    Db().NotFound(OrmFaultText('no-row', [Plan().TypeName, Plan().Key.Column, KeyText]));
+end;
+
 function TOrmDao.Exists(KeyValue: Int64): Boolean;
 begin
-  Result := RowThere(KeyValue, True);
+  Result := RowKeyThere(IntegerKey(KeyValue, 'Exists'), True);
 end;
+
+function TOrmDao.ExistsByText(const KeyText: string): Boolean;
+begin
+  Result := RowKeyThere(TextKey(KeyText, 'ExistsByText'), True);
+end;
+
+function TOrmDao.RowThere(KeyValue: Int64; Seen: Boolean): Boolean;
+begin
+  Result := RowKeyThere(IntegerKey(KeyValue, 'RowThere'), Seen);
+end;
+
+function TOrmDao.Delete(KeyValue: Int64): Boolean;
+begin
+  Result := DeleteKey(IntegerKey(KeyValue, 'Delete'));
+end;
+
+function TOrmDao.DeleteByText(const KeyText: string): Boolean;
+begin
+  Result := DeleteKey(TextKey(KeyText, 'DeleteByText'));
+end;
+
+function TOrmDao.Find(KeyValue: Int64): TObject;
+begin
+  Result := FindKey(IntegerKey(KeyValue, 'Find'));
+end;
+
+function TOrmDao.FindByText(const KeyText: string): TObject;
+begin
+  Result := FindKey(TextKey(KeyText, 'FindByText'));
+end;
+
+function TOrmDao.Require(KeyValue: Int64): TObject;
+begin
+  Result := RequireKey(IntegerKey(KeyValue, 'Require'));
+end;
+
+function TOrmDao.RequireByText(const KeyText: string): TObject;
+begin
+  Result := RequireKey(TextKey(KeyText, 'RequireByText'));
+end;
+
 
 { Whether the row is in the table; Seen: only if the class sees it (its fixed filter). A write
   asks without the filter: what it wrote is there even if the class does not find it. }
-function TOrmDao.RowThere(KeyValue: Int64; Seen: Boolean): Boolean;
+function TOrmDao.RowKeyThere(const KeyValue: string; Seen: Boolean): Boolean;
 var
   Filter: string;
 begin
@@ -4593,7 +4763,7 @@ begin
     Filter := OrmAndFilter(Plan(), '');
   try
     PrepareSql(Db(), Plan().Database, 'select ' + Plan().Key.Column + ' from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k' + Filter);
-    Db().ParamInteger('k', KeyValue);
+    BindKey(Db(), 'k', Plan().Key, KeyValue);
     Result := not Db().EOF();
   except
     on E: Exception do
@@ -4645,7 +4815,7 @@ end;
 function TOrmDao.Save(Entity: TObject): Int64;
 begin
   NeedSameClass(Entity, 'Save');
-  Result := InsertRow(Db(), Plan(), Entity);
+  Result := KeyNumber(InsertRow(Db(), Plan(), Entity));
 end;
 
 function TOrmDao.Update(Entity: TObject): Boolean;
@@ -4681,7 +4851,7 @@ begin
   end;
   { a key-only table has nothing to update: it is enough to know whether the row exists }
   if Pairs = '' then
-    Exit(RowThere(KeyOf(Entity), False));
+    Exit(RowKeyThere(KeyOf(Entity), False));
   try
     PrepareSql(Db(), Plan().Database, 'update ' + Plan().Table + ' set ' + Pairs + ' where ' + Condition);
     for Index := 0 to Plan().Columns.Count - 1 do
@@ -4690,7 +4860,7 @@ begin
       if (Column <> Plan().Key) and (Column <> Plan().Version) and (Column.Formula = '') then
         Bind('p' + IntToStr(Index), Entity, Column);
     end;
-    Db().ParamInteger('k', KeyOf(Entity));
+    BindKey(Db(), 'k', Plan().Key, KeyOf(Entity));
     if Plan().Version <> nil then
     begin
       Db().ParamInteger('vnext', ReadVersion + 1);
@@ -4711,26 +4881,26 @@ begin
       OrmStore(Entity, Plan().Version.Prop, OrmInteger(ReadVersion + 1));
     Exit;
   end;
-  Result := RowThere(KeyOf(Entity), False);
+  Result := RowKeyThere(KeyOf(Entity), False);
   { with a version a write always changes the row: zero means someone else wrote first }
   if Result and (Plan().Version <> nil) then
-    Db().Stale(OrmFaultText('row-stale', [Plan().TypeName, Plan().Key.Column, IntToStr(KeyOf(Entity)), IntToStr(ReadVersion)]));
+    Db().Stale(OrmFaultText('row-stale', [Plan().TypeName, Plan().Key.Column, KeyOf(Entity), IntToStr(ReadVersion)]));
 end;
 
 procedure TOrmDao.SaveOrUpdate(Entity: TObject);
 begin
   NeedSameClass(Entity, 'SaveOrUpdate');
-  if (KeyOf(Entity) = 0) or not Update(Entity) then
+  if (KeyOf(Entity) = '') or not Update(Entity) then
     Save(Entity);
 end;
 
-function TOrmDao.Delete(KeyValue: Int64): Boolean;
+function TOrmDao.DeleteKey(const KeyValue: string): Boolean;
 begin
   NeedWritable(Plan(), 'Delete');
   Result := False;
   try
     PrepareSql(Db(), Plan().Database, 'delete from ' + Plan().Table + ' where ' + Plan().Key.Column + ' = :k');
-    Db().ParamInteger('k', KeyValue);
+    BindKey(Db(), 'k', Plan().Key, KeyValue);
     Result := Db().Execute() > 0;
   except
     on E: Exception do

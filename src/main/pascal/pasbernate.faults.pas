@@ -133,7 +133,10 @@ initialization
   GEnglish.Add('boolean-texts', '%1: «%2» is stored as text: it must be a Boolean, with two different texts, neither empty');
   GEnglish.Add('read-only-class', '%1 is read-only: %2 is refused');
   GEnglish.Add('version-not-integer', '%1: the version «%2» must be an integer column, not the key, never NULL');
-  GEnglish.Add('key-not-integer', '%1: the key «%2» must be an integer');
+  GEnglish.Add('key-kind', '%1: the key «%2» must be an integer or a text');
+  GEnglish.Add('key-missing', '%1: the key «%2» is a text and the program gives it: it is empty');
+  GEnglish.Add('key-is-text', '%1.%2: the key of the class is a text: the method for it is %2ByText');
+  GEnglish.Add('key-is-integer', '%1.%2: the key of the class is a number: the method for it has no «ByText»');
   GEnglish.Add('dao-no-table', '%1: the class %2 does not declare a table (its Mapping method)');
   GEnglish.Add('no-entity', '%1.%2: the object is missing');
   GEnglish.Add('other-class', '%1.%2: this DAO stores %3, not %4');

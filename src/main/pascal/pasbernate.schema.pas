@@ -262,6 +262,13 @@ end;
 
 function OrmColumnType(Column: TOrmColumn; IsKey: Boolean; Dialect: TOrmDialect): string;
 begin
+  if IsKey and (Column.Prop.Kind = okText) then
+  begin
+    { a key the program gives; MySQL wants a length for a text that is a key }
+    if Dialect = odMysql then
+      Exit('varchar(190) primary key');
+    Exit('text primary key');
+  end;
   if IsKey then
   begin
     case Dialect of
