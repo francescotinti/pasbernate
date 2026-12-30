@@ -636,7 +636,9 @@ type
     a list, many to many too), "is [not] empty" and size() on a list, "select" of values with
     count, sum, min, max, avg, "group by" and "having" (read with Rows), "where" with = <> != < <= > >=, [not] like,
     [not] in (…), [not] between … and …, is [not] null, and, or, not, parentheses, + - * /,
-    the functions lower, upper, trim, length, coalesce; "order by" with asc and desc. A path with
+    the functions lower, upper, trim, length, coalesce; "order by" with asc and desc; a query between
+    parentheses in a condition ("x in (select …)", "exists (…)", "x = (select max(…) …)"), which can
+    name the aliases of the query around it. A path with
     dots goes through linked objects (b.Author.Name): the linked table is joined with a left
     join, so a row with no linked object is not lost; "id" is the key whatever its name, and
     b.Author.id needs no join. Numbers, texts between quotes, true and false can be written in
@@ -652,6 +654,10 @@ type
     FFirst, FMax: Int64;
     { while translating }
     FTables: TList<THqlTable>;
+    { inside a subquery: the tables of the queries around it, the nearest last (their aliases can be
+      named); and how many SQL aliases have been given, so that each table has its own }
+    FOuter: TList<TList<THqlTable>>;
+    FAliases: Int;
     FBound: TList<TOrmBound>;
     FChecking: Boolean;
     { translating the fixed filter of a class: values are written in the text, parameters are those of the formulas }
@@ -685,6 +691,8 @@ type
     procedure NeedTogether(Left, Right: THqlPiece);
     function IsNumber(Piece: THqlPiece): Boolean;
     function ConditionOf(Node: THqlNode): string;
+    function NewAlias: string;
+    function SubqueryOf(Sub: THqlStatement; At: Int; Existing: Boolean; out Selected: THqlPiece): string;
     function Translated(Counting: Boolean): string;
   public
     constructor Create(Dao: TOrmDao; Statement: THqlStatement; Dialect: TOrmDialect);
@@ -2442,7 +2450,7 @@ begin
   Result := THqlTable.Create();
   Result.Path := Path;
   Result.Name := '';
-  Result.Alias := 't' + IntToStr(FTables.Count);
+  Result.Alias := NewAlias();
   Result.Plan := RelatedPlan(Parent.Plan, Link, RelatedClass);
   Result.RelatedClass := RelatedClass;
   Result.Parent := Parent;
@@ -2454,9 +2462,15 @@ begin
   FTables.Add(Result);
 end;
 
+function TOrmHql.NewAlias: string;
+begin
+  Result := 't' + IntToStr(FAliases);
+  FAliases := FAliases + 1;
+end;
+
 function TOrmHql.StartOf(Node: THqlNode; out Index: Int): THqlTable;
 var
-  Each: Int;
+  Each, Scope: Int;
   First: string;
 begin
   Result := FTables[0];
@@ -2468,6 +2482,112 @@ begin
       Result := FTables[Each];
       Index := 1;
     end;
+  if Index = 1 then
+    Exit;
+  { in a subquery: an alias of a query around it, the nearest first }
+  for Scope := FOuter.Count - 1 downto 0 do
+  begin
+    for Each := 0 to FOuter[Scope].Count - 1 do
+      if (FOuter[Scope][Each].Name <> '') and (FOuter[Scope][Each].Name = First) then
+      begin
+        Result := FOuter[Scope][Each];
+        Index := 1;
+      end;
+    if Index = 1 then
+      Exit;
+  end;
+end;
+
+{ A query between parentheses inside another, as SQL (with its parentheses). Its tables are its own;
+  the aliases of the queries around it can be named in its conditions. Existing: for "exists", what
+  it selects does not matter; otherwise it selects one value, given back in Selected. }
+function TOrmHql.SubqueryOf(Sub: THqlStatement; At: Int; Existing: Boolean; out Selected: THqlPiece): string;
+var
+  Kept: TList<THqlTable>;
+  KeptNoAggregates: Boolean;
+  SubClass: TOrmClass;
+  SubPlan: TOrmPlan;
+  Main: THqlTable;
+  Index: Int;
+  Conditions, Grouping, Chosen: string;
+  Piece: THqlPiece;
+begin
+  Selected := nil;
+  if FFilter then
+    raise OrmFault('hql-sub-filter', []);
+  SubClass := OrmClassNamed(Sub.EntityName);
+  if SubClass = nil then
+    raise Stop('hql-unknown-class', Sub.ClassPosition, Sub.EntityName, '');
+  SubPlan := OrmPlanOf(SubClass.NewObject());
+  if SubPlan = nil then
+    raise Stop('hql-sub-no-table', Sub.ClassPosition, Sub.EntityName, '');
+  if LowerCase(SubPlan.Database) <> LowerCase(FPlan.Database) then
+    raise Stop('hql-sub-database', Sub.ClassPosition, Sub.EntityName, '');
+  if not Existing and (Sub.Selected.Count <> 1) then
+    raise Stop('hql-sub-one', At, '', '');
+  Kept := FTables;
+  KeptNoAggregates := FNoAggregates;
+  FOuter.Add(Kept);
+  FTables := TList<THqlTable>.Create();
+  try
+    Main := THqlTable.Create();
+    Main.Alias := NewAlias();
+    Main.Name := Sub.Alias;
+    Main.Path := '';
+    Main.Plan := SubPlan;
+    Main.RelatedClass := SubClass;
+    Main.Parent := nil;
+    Main.Link := nil;
+    Main.JoinSql := '';
+    Main.Fetched := False;
+    FTables.Add(Main);
+    FNoAggregates := True;
+    for Index := 0 to Sub.Joins.Count - 1 do
+      JoinOf(Sub.Joins[Index]);
+    Conditions := '';
+    if SubPlan.Where <> '' then
+      Conditions := OrmFilterSql(SubPlan, Main.Alias + '.');
+    if Sub.Where <> nil then
+    begin
+      if Conditions <> '' then
+        Conditions := Conditions + ' and ';
+      Conditions := Conditions + '(' + ConditionOf(Sub.Where) + ')';
+    end;
+    if Conditions <> '' then
+      Conditions := ' where ' + Conditions;
+    FNoAggregates := False;
+    Grouping := '';
+    for Index := 0 to Sub.Groups.Count - 1 do
+    begin
+      Piece := ValueOf(Sub.Groups[Index]);
+      if Piece.IsValue then
+        raise Stop('hql-type', Piece.Position, '«group by»', KindWord(Piece.Kind));
+      if Index > 0 then
+        Grouping := Grouping + ', ';
+      Grouping := Grouping + Piece.Sql;
+    end;
+    if Grouping <> '' then
+      Grouping := ' group by ' + Grouping;
+    if Sub.Having <> nil then
+      Grouping := Grouping + ' having ' + ConditionOf(Sub.Having);
+    if Existing then
+      Chosen := '1'
+    else
+    begin
+      Selected := ValueOf(Sub.Selected[0].Value);
+      Chosen := Written(Selected, nil);
+      if Sub.Distinct then
+        Chosen := 'distinct ' + Chosen;
+    end;
+    Result := '(select ' + Chosen + ' from ' + SubPlan.Table + ' ' + Main.Alias;
+    for Index := 1 to FTables.Count - 1 do
+      Result := Result + FTables[Index].JoinSql;
+    Result := Result + Conditions + Grouping + ')';
+  finally
+    FTables := Kept;
+    FOuter.Delete(FOuter.Count - 1);
+    FNoAggregates := KeptNoAggregates;
+  end;
 end;
 
 procedure TOrmHql.LinkAt(Node: THqlNode; out Owner: THqlTable; out Link: TOrmLink);
@@ -2561,7 +2681,7 @@ begin
     Word := ' left join ';
   Table := THqlTable.Create();
   Table.Name := Join.Alias;
-  Table.Alias := 't' + IntToStr(FTables.Count);
+  Table.Alias := NewAlias();
   Table.Plan := RelatedPlan(Owner.Plan, Link, Table.RelatedClass);
   Table.Parent := Owner;
   Table.Link := Link;
@@ -2776,6 +2896,13 @@ begin
       end;
     hnNull:
       raise Stop('hql-null-compare', Node.Position, '', '');
+    hnSubquery:
+      begin
+        { one value read by a query of its own: it is compared like a column of that type }
+        Result.Sql := SubqueryOf(Node.Sub, Node.Position, False, Reference);
+        Result.Kind := Reference.Kind;
+        Result.Column := Reference.Column;
+      end;
     hnParam:
       begin
         Result.IsValue := True;
@@ -2946,6 +3073,8 @@ begin
       Result := '(' + ConditionOf(Node.Children[0]) + ' or ' + ConditionOf(Node.Children[1]) + ')';
     hnNot:
       Result := 'not (' + ConditionOf(Node.Children[0]) + ')';
+    hnExists:
+      Result := 'exists ' + SubqueryOf(Node.Sub, Node.Position, True, High);
     hnCompare:
       begin
         if (Node.Children[0].Kind = hnNull) or (Node.Children[1].Kind = hnNull) then
@@ -2982,6 +3111,13 @@ begin
         Result := LeftSql;
         if Node.Negated then
           Result := Result + ' not';
+        if (Node.Children.Count = 2) and (Node.Children[1].Kind = hnSubquery) then
+        begin
+          { the rows of a subquery: it brings its own parentheses }
+          Right := ValueOf(Node.Children[1]);
+          NeedTogether(Left, Right);
+          Exit(Result + ' in ' + Right.Sql);
+        end;
         Result := Result + ' in (';
         for Index := 1 to Node.Children.Count - 1 do
         begin
@@ -3059,6 +3195,8 @@ begin
   FBound := TList<TOrmBound>.Create();
   FColumns := TList<THqlPiece>.Create();
   FNames := TList<String>.Create();
+  FOuter := TList<TList<THqlTable>>.Create();
+  FAliases := 1;
   Main := THqlTable.Create();
   Main.Alias := 't0';
   Main.Name := FStatement.Alias;

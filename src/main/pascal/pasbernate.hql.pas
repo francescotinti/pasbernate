@@ -21,8 +21,11 @@ type
   THqlNodeKind = (
     { values }
     hnPath, hnInteger, hnFloat, hnText, hnBoolean, hnNull, hnParam, hnFunction, hnAggregate, hnNegate, hnArithmetic,
+    hnSubquery,
     { conditions }
-    hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsEmpty, hnAnd, hnOr, hnNot);
+    hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsEmpty, hnAnd, hnOr, hnNot, hnExists);
+
+  THqlStatement = class;
 
   { A node of the tree. Which fields count depends on the kind:
     hnPath        Names (b, Author, Name)
@@ -34,7 +37,9 @@ type
     hnArithmetic  Text (+ - * /), Children[0], Children[1]
     hnCompare     Text (= <> < <= > >=), Children[0], Children[1]
     hnLike        Children[0], Children[1], Negated
-    hnIn          Children[0] and then the values of the list, Negated
+    hnSubquery    Sub (a query between parentheses, used as a value)
+    hnExists      Sub
+    hnIn          Children[0] and then the values of the list (or one hnSubquery), Negated
     hnBetween     Children[0], Children[1] (low), Children[2] (high), Negated
     hnIsNull      Children[0], Negated
     hnIsEmpty     Children[0] (the path of a list), Negated
@@ -51,6 +56,7 @@ type
     Negated: Boolean;
     Distinct: Boolean;
     Children: TList<THqlNode>;
+    Sub: THqlStatement;
     constructor Create(NodeKind: THqlNodeKind; At: Int);
     { True for the kinds that are a condition (true or false), not a value. }
     function IsCondition: Boolean;
@@ -103,7 +109,8 @@ type
     { nil if there is no "where" }
     Where: THqlNode;
     Orders: TList<THqlOrder>;
-    { the names of the parameters, lowercase, each once, in order of appearance }
+    { the names of the parameters, lowercase, each once, in order of appearance; a subquery shares
+      the list of the query it is in }
     Params: TList<String>;
     { for whoever translates it: the state of the mappings it was last found right for (0: never).
       The only thing written after the reading, and writing it twice does no harm. }
@@ -159,6 +166,9 @@ type
     function ParseProduct: THqlNode;
     function ParseUnary: THqlNode;
     function ParsePrimary: THqlNode;
+    function ParseQuery(Nested: Boolean): THqlStatement;
+    function StartsQuery: Boolean;
+    function ParseSubquery(NodeKind: THqlNodeKind; At: Int): THqlNode;
   public
     function Parse(const Source: string): THqlStatement;
   end;
@@ -174,12 +184,13 @@ begin
   Negated := False;
   Distinct := False;
   Children := TList<THqlNode>.Create();
+  Sub := nil;
 end;
 
 function THqlNode.IsCondition: Boolean;
 begin
   Result := (Kind = hnCompare) or (Kind = hnLike) or (Kind = hnIn) or (Kind = hnBetween) or (Kind = hnIsNull)
-    or (Kind = hnIsEmpty) or (Kind = hnAnd) or (Kind = hnOr) or (Kind = hnNot);
+    or (Kind = hnIsEmpty) or (Kind = hnAnd) or (Kind = hnOr) or (Kind = hnNot) or (Kind = hnExists);
 end;
 
 function IsLetter(Sign: Byte): Boolean;
@@ -494,9 +505,15 @@ begin
     Result.Negated := Negated;
     Result.Children.Add(Left);
     NeedSymbol('(');
-    Result.Children.Add(ParseSum());
-    while AcceptSymbol(',') do
+    if StartsQuery() then
+      { in (select …): the values are the rows of a subquery }
+      Result.Children.Add(ParseSubquery(hnSubquery, Peek().Position))
+    else
+    begin
       Result.Children.Add(ParseSum());
+      while AcceptSymbol(',') do
+        Result.Children.Add(ParseSum());
+    end;
     NeedSymbol(')');
   end
   else if AcceptWord('between') then
@@ -605,6 +622,14 @@ begin
         end
         else if Token.Lower = 'null' then
           Result := THqlNode.Create(hnNull, Token.Position)
+        else if (Token.Lower = 'exists') and IsSymbol('(') then
+        begin
+          Take();
+          if not StartsQuery() then
+            raise Stopped(OrmFaultText('hql-word-sub', ['']));
+          Result := ParseSubquery(hnExists, Token.Position);
+          NeedSymbol(')');
+        end
         else if IsSymbol('(') and ((Token.Lower = 'count') or (Token.Lower = 'sum') or (Token.Lower = 'min') or (Token.Lower = 'max')
           or (Token.Lower = 'avg')) then
         begin
@@ -655,7 +680,10 @@ begin
       if IsSymbol('(') then
       begin
         Take();
-        Result := ParseOr();
+        if StartsQuery() then
+          Result := ParseSubquery(hnSubquery, Token.Position)
+        else
+          Result := ParseOr();
         NeedSymbol(')');
       end
       else
@@ -664,28 +692,52 @@ begin
   end;
 end;
 
+function THqlParser.StartsQuery: Boolean;
+begin
+  Result := IsWord('select') or IsWord('from');
+end;
+
+function THqlParser.ParseSubquery(NodeKind: THqlNodeKind; At: Int): THqlNode;
+begin
+  Result := THqlNode.Create(NodeKind, At);
+  Result.Sub := ParseQuery(True);
+end;
+
 function THqlParser.Parse(const Source: string): THqlStatement;
+begin
+  FSource := Source;
+  FNext := 0;
+  FStatement := nil;
+  Tokenize();
+  Result := ParseQuery(False);
+end;
+
+{ A query: the whole text, or (Nested) one between parentheses inside another. A nested one gives
+  no objects and is not ordered: no "fetch", no "order by"; it stops at its closing parenthesis. }
+function THqlParser.ParseQuery(Nested: Boolean): THqlStatement;
 var
   Item: THqlOrder;
   Joined: THqlJoin;
   Chosen: THqlSelected;
 begin
-  FSource := Source;
-  FNext := 0;
-  FStatement := THqlStatement.Create();
-  FStatement.CheckedFor := 0;
-  FStatement.Source := Source;
-  FStatement.Alias := '';
-  FStatement.Where := nil;
-  FStatement.Orders := TList<THqlOrder>.Create();
-  FStatement.Params := TList<String>.Create();
-  Result := FStatement;
-  FStatement.Selected := TList<THqlSelected>.Create();
-  FStatement.Distinct := False;
-  FStatement.Groups := TList<THqlNode>.Create();
-  FStatement.Having := nil;
-  FStatement.Joins := TList<THqlJoin>.Create();
-  Tokenize();
+  Result := THqlStatement.Create();
+  Result.CheckedFor := 0;
+  Result.Source := FSource;
+  Result.Alias := '';
+  Result.Where := nil;
+  Result.Orders := TList<THqlOrder>.Create();
+  if Nested then
+    Result.Params := FStatement.Params
+  else
+  begin
+    Result.Params := TList<String>.Create();
+    FStatement := Result;
+  end;
+  Result.Selected := TList<THqlSelected>.Create();
+  Result.Distinct := False;
+  Result.Groups := TList<THqlNode>.Create();
+  Result.Having := nil;
+  Result.Joins := TList<THqlJoin>.Create();
   if AcceptWord('select') then
   begin
     Result.Distinct := AcceptWord('distinct');
@@ -731,6 +783,8 @@ begin
     else
       AcceptWord('inner');
     NeedWord('join');
+    if Nested and IsWord('fetch') then
+      raise Stopped(OrmFaultText('hql-word-no-fetch', ['']));
     Joined.Fetch := AcceptWord('fetch');
     if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
       raise Stopped(OrmFaultText('hql-word-name', ['']));
@@ -764,6 +818,8 @@ begin
   end;
   if AcceptWord('having') then
     Result.Having := ParseOr();
+  if Nested then
+    Exit;
   if AcceptWord('order') then
   begin
     NeedWord('by');

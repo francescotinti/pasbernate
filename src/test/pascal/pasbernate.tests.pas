@@ -197,6 +197,7 @@ type
     function QueryFault(const Text: string): string;
     function FaultCode(Dao: TOrmDao; const Text: string): string;
     procedure QueryJoins;
+    procedure Subqueries;
     procedure QueryValues;
     procedure TheSession;
     procedure SchemaFromTheClasses;
@@ -230,6 +231,7 @@ type
     procedure NeedOnSqlite;
     procedure QueryLanguageOnSqlite;
     procedure QueryJoinsOnSqlite;
+    procedure SubqueriesOnSqlite;
     procedure QueryValuesOnSqlite;
     procedure TheSessionOnSqlite;
     procedure SchemaFromTheClassesOnSqlite;
@@ -2013,6 +2015,8 @@ begin
   Open(Address);
   QueryValues();
   Open(Address);
+  Subqueries();
+  Open(Address);
   TheSession();
   Open(Address);
   SchemaFromTheClasses();
@@ -3107,6 +3111,72 @@ begin
   AssertEquals('hql-not-list', FaultCode(FBooks, 'from TBook b where b.Author is empty'));
   AssertEquals('hql-through-list', FaultCode(FAuthors, 'from TAuthor a where a.Books.Title = ''x'''));
   AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a join where a.id = 1'));
+end;
+
+procedure TPasbernateTests.SubqueriesOnSqlite;
+begin
+  Open(FFolder + '/subqueries.sqlite');
+  Subqueries();
+end;
+
+{ The query language: a query between parentheses inside another: in, exists, and as one value. }
+procedure TPasbernateTests.Subqueries;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (3, 1)');
+  NewUnitOfWork();
+  { in and not in: the rows of another query }
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a.id in (select b.Author.id from TBook b where b.Pages >= 20)')));
+  AssertEquals('Buzzati, Calandra', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a.id not in (select b.Author.id from TBook b where b.Pages > 6)')));
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a.id in (select distinct b.Author.id from TBook b where b.Pages >= :least)').SetInteger('least', 25)));
+  AssertEquals(2, Int(FAuthors.CreateQuery('from TAuthor a where a.id in (select b.Author.id from TBook b where b.Pages >= 20)').Count()));
+  { exists: the subquery names the alias of the query around it }
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where exists (select b.id from TBook b where b.Author.id = a.id and b.Pages > 15)')));
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery('from TAuthor a where exists (from TBook b where b.Author.id = a.id)')));
+  AssertEquals('Buzzati, Calandra', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where not exists (from TBook b where b.Author.id = a.id) order by a.Name')));
+  AssertEquals('Calvino', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a.Name like ''Cal%'' and exists (from TBook b where b.Author.id = a.id)')));
+  { one value: compared like a column }
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Pages = (select max(x.Pages) from TBook x)')));
+  AssertEquals('Il visconte, La storia', Shelf(FBooks.CreateQuery(
+    'from TBook b where b.Pages > 6 and b.Pages = (select max(x.Pages) from TBook x where x.Author.id = b.Author.id)')));
+  AssertEquals('Calvino', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where (select count(*) from TBook b where b.Author.id = a.id) >= 2')));
+  AssertEquals('Il barone', Shelf(FBooks.CreateQuery(
+    'from TBook b where b.Pages < (select avg(x.Pages) from TBook x where x.Pages > 6) and b.Pages > 6')));
+  { joins and paths inside the subquery, and a path of the query around it }
+  AssertEquals('Il barone, La storia', Shelf(FBooks.CreateQuery(
+    'from TBook b where b.id in (select f.id from TAuthor a join a.Favourites f where a.Name = ''Morante'')')));
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a.id in (select b.Author.id from TBook b where b.Author.Rating > 4.6)')));
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery(
+    'from TBook b where exists (select a.id from TAuthor a where a.Name = b.Author.Name and a.Rating > 4.6)')));
+  { one inside another; the same alias inside hides the one outside }
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a.id in (select b.Author.id from TBook b where b.Pages = (select max(x.Pages) from TBook x))')));
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Pages = (select max(b.Pages) from TBook b)')));
+  { what does not stand }
+  AssertEquals('hql-sub-one', FaultCode(FAuthors, 'from TAuthor a where a.id in (select b.id, b.Pages from TBook b)'));
+  AssertEquals('hql-sub-one', FaultCode(FAuthors, 'from TAuthor a where a.id = (from TBook b)'));
+  AssertEquals('hql-unknown-class', FaultCode(FAuthors, 'from TAuthor a where exists (from TNobody n)'));
+  AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a.Name in (select b.Pages from TBook b)'));
+  AssertEquals('hql-no-property', FaultCode(FAuthors, 'from TAuthor a where exists (from TBook b where b.Writer = 1)'));
+  AssertEquals('hql-entity-path', FaultCode(FAuthors, 'from TAuthor a where a.id in (select b from TBook b)'));
+  AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where a.id in (select b.id from TBook b order by b.id)'));
+  AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where exists (from TBook b join fetch b.Author)'));
+  AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where exists (a.id)'));
+  AssertEquals('hql-aggregate-where', FaultCode(FAuthors, 'from TAuthor a where exists (from TBook b where max(b.Pages) > 1)'));
 end;
 
 procedure TPasbernateTests.QueryLanguageOnSqlite;

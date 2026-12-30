@@ -97,7 +97,8 @@ skipped rows too; on a whole table the two are about the same.
 
 With `TOrmBasedb`, call `Close` at the end of each unit of work: it closes the statement it
 prepared last. A program that creates one for every request and never closes it runs out of
-prepared statements on MySQL.
+prepared statements on MySQL (the server stops at `max_prepared_stmt_count`, 16 382 unless
+changed). The library does not close it by itself: only the program knows where a unit of work ends.
 
 Writes happen when you ask (`Flush`) and at the end of `Transact`, never by themselves when the
 unit of work ends.
@@ -259,6 +260,14 @@ session, like those of `Query`.
   and a page is a page of authors. Without `left`, only the authors that have books.
 - Lists with no join: `a.Books is empty`, `a.Books is not empty`, `size(a.Books) >= 2` (also in
   `order by`).
+- Subqueries, in `where`, `having` and the condition of a join: a query between parentheses about
+  any class of the same database. Its rows: `a.id in (select b.Author.id from TBook b where
+  b.Pages >= 20)`, `not in`. Whether there are any: `exists (from TBook b where b.Author.id =
+  a.id)`, `not exists`. One value, compared like a column: `b.Pages = (select max(x.Pages) from
+  TBook x where x.Author.id = b.Author.id)`. Inside, the aliases of the queries around it can be
+  named (the nearest wins a name used twice); joins, `group by`, `having`, parameters and other
+  subqueries are allowed, `join fetch` and `order by` are not. A subquery used as a value selects
+  exactly one value (`select b.id`, not `select b`); the fixed filter of its class applies.
 - Values instead of objects: `select b.Title, b.Pages * 2 as twice from TBook b`, read with
   `Rows(Into)` or `FirstRow()` as `TOrmRow` (`AsText(0)`, `AsInteger(Row.IndexOf('twice'))`,
   `AsFloat`, `AsBoolean`, `IsNull`). A name given with `as` can be used in `order by`.
@@ -294,7 +303,8 @@ Where it differs from HQL, on purpose:
 | `join fetch` of a collection: one statement, the owner once per item unless `distinct`, pages cut in memory | `join fetch a.Books` reads the list right after the rows, once for all the objects found: two statements, each owner once, pages whole. Only from the class of the query, without `with`; the alias of a fetched list cannot be used |
 | `elements()`, `indices()`, `member of` | not there: `is empty`, `size()`, or a join |
 | `select new …`, a result of `Object[]` with entities inside | values only, as `TOrmRow`; or the objects of the class of the query |
-| subqueries, `update`, `delete`, several classes after `from`, polymorphic queries | not there |
+| subqueries | in conditions only (`in`, `exists`, one value); not in `select`, `from`, `order by`; no `all`, `any`, `some`; objects are compared by key (`b.Author.id = a.id`, not `b.Author = a`) |
+| `update`, `delete`, several classes after `from`, polymorphic queries | not there |
 | `like` and the case of letters | as the database does (MySQL ignores case) |
 
 **Queries with a name.** A class can declare its queries with the mapping, as Hibernate's named
@@ -538,7 +548,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (29 tests)
+    ./build.sh            # compiles and runs the tests: OK (30 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

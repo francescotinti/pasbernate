@@ -196,6 +196,12 @@ initialization
   GEnglish.Add('hql-word-name', 'the name of a property');
   GEnglish.Add('hql-word-class', 'the name of a class');
   GEnglish.Add('hql-word-alias', 'an alias');
+  GEnglish.Add('hql-word-sub', 'a subquery («select … from …»)');
+  GEnglish.Add('hql-word-no-fetch', 'a join without «fetch» (a subquery gives no objects)');
+  GEnglish.Add('hql-sub-one', 'query, column %1: a subquery used as a value selects one value («select x from …»)');
+  GEnglish.Add('hql-sub-no-table', 'query, column %1: the class «%2» of the subquery has no table');
+  GEnglish.Add('hql-sub-database', 'query, column %1: the class «%2» of the subquery is in another database');
+  GEnglish.Add('hql-sub-filter', 'a fixed filter cannot have a subquery: write it in a formula');
   GEnglish.Add('hql-wrong-class', '%1: the query is about %2, not about %3');
   GEnglish.Add('hql-no-property', 'query, column %1: the class %2 has no property «%3»');
   GEnglish.Add('hql-through-list', 'query, column %1: «%2» is a list: a dot cannot cross it');
