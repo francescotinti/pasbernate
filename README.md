@@ -268,6 +268,12 @@ session, like those of `Query`.
   named (the nearest wins a name used twice); joins, `group by`, `having`, parameters and other
   subqueries are allowed, `join fetch` and `order by` are not. A subquery used as a value selects
   exactly one value (`select b.id`, not `select b`); the fixed filter of its class applies.
+  Every row or some row: `b.Pages >= all (select x.Pages from TBook x)`, `:pages = any (select …)`;
+  `every` is `all`, `some` is `any`. PostgreSQL, MySQL and MariaDB get `all` and `any` as they are;
+  SQLite has neither, and gets `exists` and `not exists` around the subquery: the rows are the same,
+  except under a `not` when the subquery has a NULL (`all` is then unknown in SQL, here false).
+  A subquery is also a value of `select`: `select a.Name, (select count(*) from TBook b where
+  b.Author.id = a.id) from TAuthor a`.
 - Values instead of objects: `select b.Title, b.Pages * 2 as twice from TBook b`, read with
   `Rows(Into)` or `FirstRow()` as `TOrmRow` (`AsText(0)`, `AsInteger(Row.IndexOf('twice'))`,
   `AsFloat`, `AsBoolean`, `IsNull`). A name given with `as` can be used in `order by`.
@@ -303,7 +309,7 @@ Where it differs from HQL, on purpose:
 | `join fetch` of a collection: one statement, the owner once per item unless `distinct`, pages cut in memory | `join fetch a.Books` reads the list right after the rows, once for all the objects found: two statements, each owner once, pages whole. Only from the class of the query, without `with`; the alias of a fetched list cannot be used |
 | `elements()`, `indices()`, `member of` | not there: `is empty`, `size()`, or a join |
 | `select new …`, a result of `Object[]` with entities inside | values only, as `TOrmRow`; or the objects of the class of the query |
-| subqueries | in conditions only (`in`, `exists`, one value); not in `select`, `from`, `order by`; no `all`, `any`, `some`; objects are compared by key (`b.Author.id = a.id`, not `b.Author = a`) |
+| subqueries | in conditions (`in`, `exists`, one value, `all`, `any`, `some`, `every`) and among the values of `select`; not in `from` (derived tables, `lateral`) nor in `order by`; no `order by` or `limit` inside; objects are compared by key (`b.Author.id = a.id`, not `b.Author = a`) |
 | `update`, `delete`, several classes after `from`, polymorphic queries | not there |
 | `like` and the case of letters | as the database does (MySQL ignores case) |
 

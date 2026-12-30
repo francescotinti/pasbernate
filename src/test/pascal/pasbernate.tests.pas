@@ -3166,7 +3166,30 @@ begin
   AssertEquals('Morante', Writers(FAuthors.CreateQuery(
     'from TAuthor a where a.id in (select b.Author.id from TBook b where b.Pages = (select max(x.Pages) from TBook x))')));
   AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Pages = (select max(b.Pages) from TBook b)')));
+  { all, every, any, some: the comparison with every row of the subquery, or with some }
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Pages >= all (select x.Pages from TBook x)')));
+  AssertEquals('Il visconte', Shelf(FBooks.CreateQuery(
+    'from TBook b where b.Pages > any (select x.Pages from TBook x where x.Author.id = b.Author.id)')));
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where :pages = some (select b.Pages from TBook b where b.Author.id = a.id)').SetInteger('pages', 30)));
+  AssertEquals('Buzzati, Calandra, Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where 15 < every (select b.Pages from TBook b where b.Author.id = a.id) order by a.Name')));
+  AssertEquals('Buzzati, Calandra', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a.id <> all (select b.Author.id from TBook b where b.Pages > 6) order by a.Name')));
+  AssertEquals('Calvino', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a.Rating < 4.6 and not (a.id <> all (select b.Author.id from TBook b where b.Pages > 6))')));
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where 25 <= any (select sum(b.Pages) from TBook b where b.Author.id = a.id group by b.Author.id) order by a.Name')));
+  { a subquery among the values of select }
+  AssertEquals('Buzzati:0|Calandra:0|Calvino:2|Morante:1|', Table(FAuthors.CreateQuery(
+    'select a.Name, (select count(*) from TBook b where b.Author.id = a.id) from TAuthor a order by a.Name')));
+  AssertEquals('Calvino:20|Morante:30|', Table(FAuthors.CreateQuery(
+    'select a.Name, (select max(b.Pages) from TBook b where b.Author.id = a.id) from TAuthor a '
+    + 'where exists (from TBook b where b.Author.id = a.id) order by a.Name')));
   { what does not stand }
+  AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where a.id = all (1, 2)'));
+  AssertEquals('hql-sub-one', FaultCode(FAuthors, 'from TAuthor a where a.id = any (select b.id, b.Pages from TBook b)'));
+  AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a.Name = any (select b.Pages from TBook b)'));
   AssertEquals('hql-sub-one', FaultCode(FAuthors, 'from TAuthor a where a.id in (select b.id, b.Pages from TBook b)'));
   AssertEquals('hql-sub-one', FaultCode(FAuthors, 'from TAuthor a where a.id = (from TBook b)'));
   AssertEquals('hql-unknown-class', FaultCode(FAuthors, 'from TAuthor a where exists (from TNobody n)'));

@@ -658,6 +658,7 @@ type
       named); and how many SQL aliases have been given, so that each table has its own }
     FOuter: TList<TList<THqlTable>>;
     FAliases: Int;
+    FChosenName: string;
     FBound: TList<TOrmBound>;
     FChecking: Boolean;
     { translating the fixed filter of a class: values are written in the text, parameters are those of the formulas }
@@ -2509,10 +2510,12 @@ var
   SubPlan: TOrmPlan;
   Main: THqlTable;
   Index: Int;
-  Conditions, Grouping, Chosen: string;
+  Conditions, Grouping, Chosen, ChosenName: string;
   Piece: THqlPiece;
 begin
   Selected := nil;
+  ChosenName := FChosenName;
+  FChosenName := '';
   if FFilter then
     raise OrmFault('hql-sub-filter', []);
   SubClass := OrmClassNamed(Sub.EntityName);
@@ -2578,6 +2581,8 @@ begin
       Chosen := Written(Selected, nil);
       if Sub.Distinct then
         Chosen := 'distinct ' + Chosen;
+      if ChosenName <> '' then
+        Chosen := Chosen + ' as ' + ChosenName;
     end;
     Result := '(select ' + Chosen + ' from ' + SubPlan.Table + ' ' + Main.Alias;
     for Index := 1 to FTables.Count - 1 do
@@ -2896,9 +2901,12 @@ begin
       end;
     hnNull:
       raise Stop('hql-null-compare', Node.Position, '', '');
-    hnSubquery:
+    hnSubquery, hnQuantified:
       begin
-        { one value read by a query of its own: it is compared like a column of that type }
+        { one value read by a query of its own: it is compared like a column of that type; with a
+          quantifier on SQLite the value has a name, for the query that goes around it }
+        if (Node.Kind = hnQuantified) and (FDialect = odSqlite) then
+          FChosenName := 'v';
         Result.Sql := SubqueryOf(Node.Sub, Node.Position, False, Reference);
         Result.Kind := Reference.Kind;
         Result.Column := Reference.Column;
@@ -3082,7 +3090,22 @@ begin
         Left := ValueOf(Node.Children[0]);
         Right := ValueOf(Node.Children[1]);
         Both();
-        Result := FirstSql + ' ' + Node.Text + ' ' + SecondSql;
+        if Node.Children[1].Kind <> hnQuantified then
+          Result := FirstSql + ' ' + Node.Text + ' ' + SecondSql
+        else if FDialect <> odSqlite then
+          Result := FirstSql + ' ' + Node.Text + ' ' + Node.Children[1].Text + ' ' + SecondSql
+        else
+        begin
+          { SQLite has neither all nor any: some row for which it holds; no row for which it does
+            not hold (an unknown comparison counts as not holding, as with all) }
+          LeftSql := NewAlias();
+          if Node.Children[1].Text = 'any' then
+            Result := 'exists (select 1 from ' + SecondSql + ' ' + LeftSql + ' where ' + FirstSql + ' ' + Node.Text + ' '
+              + LeftSql + '.v)'
+          else
+            Result := 'not exists (select 1 from ' + SecondSql + ' ' + LeftSql + ' where (' + FirstSql + ' ' + Node.Text + ' '
+              + LeftSql + '.v) is not true)';
+        end;
       end;
     hnLike:
       begin

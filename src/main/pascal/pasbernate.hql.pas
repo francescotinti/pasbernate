@@ -21,7 +21,7 @@ type
   THqlNodeKind = (
     { values }
     hnPath, hnInteger, hnFloat, hnText, hnBoolean, hnNull, hnParam, hnFunction, hnAggregate, hnNegate, hnArithmetic,
-    hnSubquery,
+    hnSubquery, hnQuantified,
     { conditions }
     hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsEmpty, hnAnd, hnOr, hnNot, hnExists);
 
@@ -38,6 +38,7 @@ type
     hnCompare     Text (= <> < <= > >=), Children[0], Children[1]
     hnLike        Children[0], Children[1], Negated
     hnSubquery    Sub (a query between parentheses, used as a value)
+    hnQuantified  Sub, Text (all, any): every row or some row of the query, at the right of a comparison
     hnExists      Sub
     hnIn          Children[0] and then the values of the list (or one hnSubquery), Negated
     hnBetween     Children[0], Children[1] (low), Children[2] (high), Negated
@@ -149,6 +150,7 @@ type
     function IsWord(const Word: string): Boolean;
     function IsWordAfter(const Word: string): Boolean;
     function IsSymbol(const Symbol: string): Boolean;
+    function IsSymbolAfter(const Symbol: string): Boolean;
     function AcceptWord(const Word: string): Boolean;
     function AcceptSymbol(const Symbol: string): Boolean;
     procedure NeedWord(const Word: string);
@@ -370,6 +372,11 @@ begin
   Result := (FNext + 1 < FTokens.Count) and (FTokens[FNext + 1].Kind = htWord) and (FTokens[FNext + 1].Lower = Word);
 end;
 
+function THqlParser.IsSymbolAfter(const Symbol: string): Boolean;
+begin
+  Result := (FNext + 1 < FTokens.Count) and (FTokens[FNext + 1].Kind = htSymbol) and (FTokens[FNext + 1].Text = Symbol);
+end;
+
 function THqlParser.IsSymbol(const Symbol: string): Boolean;
 begin
   Result := (Peek().Kind = htSymbol) and (Peek().Text = Symbol);
@@ -457,7 +464,8 @@ end;
 
 function THqlParser.ParseComparison: THqlNode;
 var
-  Left: THqlNode;
+  Left, Right: THqlNode;
+  Quantifier: THqlToken;
   At: Int;
   Symbol: string;
   Negated: Boolean;
@@ -472,7 +480,23 @@ begin
       or (Symbol = '>=') then
     begin
       Take();
-      Result := Pair(hnCompare, At, Left, ParseSum());
+      if (IsWord('all') or IsWord('every') or IsWord('any') or IsWord('some')) and IsSymbolAfter('(') then
+      begin
+        { x > all (select …): the comparison holds for every row of the query, or for some }
+        Quantifier := Take();
+        Take();
+        if not StartsQuery() then
+          raise Stopped(OrmFaultText('hql-word-sub', ['']));
+        Right := ParseSubquery(hnQuantified, Quantifier.Position);
+        if (Quantifier.Lower = 'all') or (Quantifier.Lower = 'every') then
+          Right.Text := 'all'
+        else
+          Right.Text := 'any';
+        NeedSymbol(')');
+        Result := Pair(hnCompare, At, Left, Right);
+      end
+      else
+        Result := Pair(hnCompare, At, Left, ParseSum());
       if Symbol = '!=' then
         Symbol := '<>';
       Result.Text := Symbol;
