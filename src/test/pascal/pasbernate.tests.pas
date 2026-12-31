@@ -3310,6 +3310,14 @@ begin
     'from TAuthor a where a.id <> all (select b.Author.id from TBook b where b.Pages > 6) order by a.Name')));
   AssertEquals('Calvino', Writers(FAuthors.CreateQuery(
     'from TAuthor a where a.Rating < 4.6 and not (a.id <> all (select b.Author.id from TBook b where b.Pages > 6))')));
+  { under a «not», with a NULL among the rows of the subquery (an author without a date of birth): the
+    comparison with that row is unknown, so «all» is unknown where no row says no, and «any» is
+    unknown where no row says yes; the row is dropped, on every database the same }
+  AssertEquals(Int(Number('select count(*) from pb_authors where born < (select max(born) from pb_authors)')),
+    Int(FAuthors.CreateQuery('from TAuthor a where not (a.Born >= all (select x.Born from TAuthor x))').Count()));
+  AssertEquals(0, Int(FAuthors.CreateQuery('from TAuthor a where not (a.Born > any (select x.Born from TAuthor x))').Count()));
+  AssertTrue(Number('select count(*) from pb_authors where born is null') >= 1);
+  AssertTrue(Number('select count(*) from pb_authors where born < (select max(born) from pb_authors)') >= 1);
   AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery(
     'from TAuthor a where 25 <= any (select sum(b.Pages) from TBook b where b.Author.id = a.id group by b.Author.id) order by a.Name')));
   { objects compared as objects: by their keys }

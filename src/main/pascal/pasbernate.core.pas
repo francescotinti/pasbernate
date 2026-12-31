@@ -661,6 +661,8 @@ type
     FOuter: TList<TList<THqlTable>>;
     FAliases: Int;
     FChosenName: string;
+    { how many «not» are around the condition being written: there an unknown result must stay unknown }
+    FNotDepth: Int;
     FEntityAsKey: Boolean;
     FBound: TList<TOrmBound>;
     FChecking: Boolean;
@@ -3155,7 +3157,14 @@ begin
     hnOr:
       Result := '(' + ConditionOf(Node.Children[0]) + ' or ' + ConditionOf(Node.Children[1]) + ')';
     hnNot:
-      Result := 'not (' + ConditionOf(Node.Children[0]) + ')';
+      begin
+        FNotDepth := FNotDepth + 1;
+        try
+          Result := 'not (' + ConditionOf(Node.Children[0]) + ')';
+        finally
+          FNotDepth := FNotDepth - 1;
+        end;
+      end;
     hnExists:
       Result := 'exists ' + SubqueryOf(Node.Sub, Node.Position, True, High);
     hnCompare:
@@ -3185,9 +3194,18 @@ begin
         else
         begin
           { SQLite has neither all nor any: some row for which it holds; no row for which it does
-            not hold (an unknown comparison counts as not holding, as with all) }
+            not hold. Where no «not» is around, unknown and false both drop the row and these two
+            forms, which stop at the first row, are enough; under a «not» the result has the three
+            values of SQL: with a NULL among the rows it is unknown, and the row is dropped as on
+            the other databases }
           LeftSql := NewAlias();
-          if Node.Children[1].Text = 'any' then
+          if (FNotDepth > 0) and (Node.Children[1].Text = 'any') then
+            Result := '(select case when max((' + FirstSql + ' ' + Node.Text + ' ' + LeftSql + '.v) is true) = 1 then 1 when max(('
+              + FirstSql + ' ' + Node.Text + ' ' + LeftSql + '.v) is null) = 1 then null else 0 end from ' + SecondSql + ' ' + LeftSql + ')'
+          else if FNotDepth > 0 then
+            Result := '(select case when max((' + FirstSql + ' ' + Node.Text + ' ' + LeftSql + '.v) is false) = 1 then 0 when max(('
+              + FirstSql + ' ' + Node.Text + ' ' + LeftSql + '.v) is null) = 1 then null else 1 end from ' + SecondSql + ' ' + LeftSql + ')'
+          else if Node.Children[1].Text = 'any' then
             Result := 'exists (select 1 from ' + SecondSql + ' ' + LeftSql + ' where ' + FirstSql + ' ' + Node.Text + ' '
               + LeftSql + '.v)'
           else

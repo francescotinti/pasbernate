@@ -270,8 +270,9 @@ session, like those of `Query`.
   exactly one value (`select b.id`, not `select b`); the fixed filter of its class applies.
   Every row or some row: `b.Pages >= all (select x.Pages from TBook x)`, `:pages = any (select …)`;
   `every` is `all`, `some` is `any`. PostgreSQL, MySQL and MariaDB get `all` and `any` as they are;
-  SQLite has neither, and gets `exists` and `not exists` around the subquery: the rows are the same,
-  except under a `not` when the subquery has a NULL (`all` is then unknown in SQL, here false).
+  SQLite has neither, and gets `exists` and `not exists` around the subquery; under a `not`, where a
+  NULL among the rows makes the result unknown in SQL, it gets a form with the three values, so the
+  rows are the same on every database.
   A subquery is also a value of `select`: `select a.Name, (select count(*) from TBook b where
   b.Author.id = a.id) from TAuthor a`.
 - Objects compared as objects, by their keys: `b.Author = a`, `b.Author <> a`, `b.Author = :who`
