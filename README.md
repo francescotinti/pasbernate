@@ -485,6 +485,71 @@ links), and it is read and checked with the mapping: a name that does not exist 
 the text and the column. A value in it is a whole number, `true` or `false`; anything else is a
 parameter, given once for the unit of work like those of the formulas (`FormulaDate('today', …)`).
 
+## What a subquery costs
+
+Measured on 2026-12-31 with 300 authors and 6 000 books, an index on the column of the link, the
+statistics of the tables up to date, the statement cache at 64, each query in a unit of work of
+its own; medians of three runs, one machine, the databases on the same machine. The program is in
+the tests: `PASBERNATE_BENCH=1 ./build.sh` prints a line for each form and database.
+
+| **The authors with a long book (150 of 300)** | SQLite | PostgreSQL | MariaDB | MySQL |
+|---|---|---|---|---|
+| `in (select …)` | 1.7 ms | 1.9 ms | 2.2 ms | 2.4 ms |
+| `exists` | 1.7 ms | 1.9 ms | 2.1 ms | 2.4 ms |
+| `= any` | 1.5 ms | 1.8 ms | 2.3 ms | 2.4 ms |
+| `join` and `distinct` | 1.7 ms | 1.9 ms | 2.4 ms | 2.7 ms |
+| `in (select …)`, two values instead of objects | 350 µs | 550 µs | 760 µs | 930 µs |
+| SQL by hand, two columns | 190 µs | 310 µs | 590 µs | 680 µs |
+
+| **The authors without books (50)** | SQLite | PostgreSQL | MariaDB | MySQL |
+|---|---|---|---|---|
+| `not exists` | 510 µs | 770 µs | 890 µs | 910 µs |
+| `is empty` | 500 µs | 770 µs | 910 µs | 920 µs |
+| `size() = 0` | 600 µs | 1.2 ms | 1.3 ms | 1.4 ms |
+| `not in (select …)` | 490 µs | 1.1 ms | 1.3 ms | 1.3 ms |
+| `<> all` | 490 µs | 1.1 ms | 1.3 ms | 1.3 ms |
+| SQL by hand | 60 µs | 180 µs | 320 µs | 310 µs |
+
+| **The longest book of each author (250 of 6 000, correlated subquery)** | SQLite | PostgreSQL | MariaDB | MySQL |
+|---|---|---|---|---|
+| `= (select max(…))` | 8.6 ms | 13 ms | 4.4 ms | 71 ms |
+| `>= all` | 4.4 ms | 7.2 ms | 27 ms | 39 ms |
+| SQL by hand | 7.4 ms | 11 ms | 2.8 ms | 70 ms |
+
+| **How many books each author has (300 rows)** | SQLite | PostgreSQL | MariaDB | MySQL |
+|---|---|---|---|---|
+| subquery in `select` | 530 µs | 1.1 ms | 1.2 ms | 1.4 ms |
+| `left join` and `group by` | 670 µs | 1.3 ms | 1.2 ms | 1.7 ms |
+| SQL by hand | 250 µs | 740 µs | 850 µs | 940 µs |
+
+| **A query that finds no rows: the cost before the rows** | SQLite | PostgreSQL | MariaDB | MySQL |
+|---|---|---|---|---|
+| no subquery | 15 µs | 86 µs | 78 µs | 97 µs |
+| with one `exists` | 25 µs | 119 µs | 125 µs | 139 µs |
+| with three subqueries | 39 µs | 173 µs | 155 µs | 185 µs |
+| SQL by hand | 6 µs | 30 µs | 46 µs | 79 µs |
+
+- **The forms of the same question cost the same**: `in`, `exists`, `= any` and a join with
+  `distinct` are within a tenth of each other; choose the one that reads best. `= any` is sent as
+  `in` and `<> all` as `not in`, which is what they mean (as `<> all`, SQLite and PostgreSQL took
+  thirty times as long).
+- **Most of the time goes into the objects, not into the query**: the same subquery read as two
+  values costs a fifth of the one read as objects, and comes close to SQL written by hand.
+- `size(a.Books) = 0` counts all the items to compare with zero: `is empty` or `not exists` stop at
+  the first.
+- **A correlated subquery runs once for each row of the query around it** (the longest book of each
+  author: 6 000 times). It costs what it costs in SQL: the library adds nothing, and which form is
+  quicker depends on the database (`>= all` wins on SQLite and PostgreSQL, loses six to one on
+  MariaDB).
+- **The statistics of the tables count more than the form**: right after loading the 6 000 rows,
+  before `analyze`, the same correlated query took 2.9 s on MySQL instead of 71 ms, and 88 ms on
+  MariaDB instead of 4.4.
+- Each subquery adds 10 to 15 µs of translation on SQLite, and 30 to 60 µs on a server, where the
+  database has a longer statement to plan. The text of a query is read once and kept: asking for
+  the same query again costs about a microsecond.
+- Not measured: more than one connection at a time, tables beyond 6 000 rows, a database on
+  another machine.
+
 ## What is kept between units of work
 
 Three things are built once and shared by every thread, behind a lock:

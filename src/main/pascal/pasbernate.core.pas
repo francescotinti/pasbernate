@@ -3175,6 +3175,11 @@ begin
         Both();
         if Node.Children[1].Kind <> hnQuantified then
           Result := FirstSql + ' ' + Node.Text + ' ' + SecondSql
+        else if (Node.Text = '=') and (Node.Children[1].Text = 'any') then
+          { the same thing in SQL, and the form the databases plan best }
+          Result := FirstSql + ' in ' + SecondSql
+        else if (Node.Text = '<>') and (Node.Children[1].Text = 'all') then
+          Result := FirstSql + ' not in ' + SecondSql
         else if FDialect <> odSqlite then
           Result := FirstSql + ' ' + Node.Text + ' ' + Node.Children[1].Text + ' ' + SecondSql
         else

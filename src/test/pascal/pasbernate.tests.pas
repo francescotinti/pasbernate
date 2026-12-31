@@ -157,6 +157,8 @@ type
   private
     FFolder: string;
     FConnection: TDbConnection;
+    FOpened: string;
+    FOnMysql: Boolean;
     FDatabase: TOrmBasedb;
     FAuthors: TAuthorDao;
     FBooks: TBookDao;
@@ -198,6 +200,8 @@ type
     function FaultCode(Dao: TOrmDao; const Text: string): string;
     procedure QueryJoins;
     procedure Subqueries;
+    procedure Measure;
+    procedure Timed(const Title: string; OfBooks: Boolean; const Text: string; Pages: Int64; Rounds, Mode: Int);
     procedure QueryValues;
     procedure TheSession;
     procedure SchemaFromTheClasses;
@@ -794,6 +798,10 @@ begin
     FConnection.Close();
   Target := DbParseTarget('main', Address);
   DbLoadDriver(Target.Kind);
+  FOnMysql := Target.Kind = dkMysql;
+  FOpened := 'sqlite';
+  if Pos('@', Address) >= 0 then
+    FOpened := Copy(Address, Pos('@', Address) + 1, Length(Address));
   FConnection := TDbConnection.Create('main', Target, 0, 2000);
   Run('drop table if exists pb_favourites');
   Run('create table pb_favourites (author_id integer not null, book_id integer not null)');
@@ -3119,6 +3127,130 @@ begin
   Subqueries();
 end;
 
+{ One line of the measure: the same query Rounds times, each in a unit of work of its own.
+  Mode 0 objects, 1 rows of values, 2 SQL written by hand (Text is SQL), 3 the text read and
+  translated but not run. }
+procedure TPasbernateTests.Timed(const Title: string; OfBooks: Boolean; const Text: string; Pages: Int64; Rounds, Mode: Int);
+var
+  Started, Elapsed: Int64;
+  Round, Seen: Int;
+  Query: TOrmHql;
+  Found: TList<TObject>;
+  Rows: TList<TOrmRow>;
+  Statement: TDbStatement;
+  Read: string;
+begin
+  Seen := 0;
+  Started := InstantNow().ToUnixMillis();
+  for Round := 1 to Rounds do
+  begin
+    if Mode = 2 then
+    begin
+      Statement := FConnection.Prepare(Text);
+      if Pages >= 0 then
+        Statement.BindInteger('p', Pages);
+      Seen := 0;
+      while Statement.Next() do
+      begin
+        Read := Statement.AsText(0) + Statement.AsText(1);
+        Seen := Seen + 1;
+      end;
+      Statement.Close();
+      Continue;
+    end;
+    NewUnitOfWork();
+    if OfBooks then
+      Query := FBooks.CreateQuery(Text)
+    else
+      Query := FAuthors.CreateQuery(Text);
+    if Mode = 3 then
+      Continue;
+    if Pages >= 0 then
+      Query.SetInteger('p', Pages);
+    if Mode = 1 then
+    begin
+      Rows := TList<TOrmRow>.Create();
+      Query.Rows(Rows);
+      Seen := Rows.Count;
+    end
+    else
+    begin
+      Found := TList<TObject>.Create();
+      Query.List(Found);
+      Seen := Found.Count;
+    end;
+  end;
+  Elapsed := InstantNow().ToUnixMillis() - Started;
+  WriteLn('bench|' + FOpened + '|' + Title + '|' + IntToStr(Seen) + '|' + IntToStr((Elapsed * 1000) div Rounds));
+end;
+
+{ What the forms of a subquery cost against a join, a list test and SQL written by hand: 300
+  authors, 6 000 books, an index on the column of the link. Run with PASBERNATE_BENCH=1; each
+  line is "bench|database|form|rows|microseconds per query". }
+procedure TPasbernateTests.Measure;
+var
+  Index, Inner, Counter: Int;
+  AuthorId: Int64;
+  Named: TAuthor;
+begin
+  Run('delete from pb_favourites');
+  Run('delete from pb_books');
+  Run('delete from pb_authors');
+  Run('create index pb_bench_books_author on pb_books (author_id)');
+  Run('create index pb_bench_favourites_author on pb_favourites (author_id)');
+  NewUnitOfWork();
+  FConnection.BeginTransaction();
+  Counter := 0;
+  for Index := 1 to 300 do
+  begin
+    Named := Author('Author ' + IntToStr(Index), 1900 + (Index mod 90), 3.0 + (Index mod 20) / 10);
+    AuthorId := FAuthors.Save(Named);
+    if Index <= 250 then
+      for Inner := 1 to 24 do
+      begin
+        Counter := Counter + 1;
+        FBooks.Save(Book('Book ' + IntToStr(Counter), AuthorId, 10 + ((Counter * 7) mod 300)));
+      end;
+  end;
+  FConnection.Commit();
+  { the planner of each database knows the tables as they are now }
+  if FOnMysql then
+    Run('analyze table pb_authors, pb_books, pb_favourites')
+  else
+    Run('analyze');
+  FConnection.StatementCache := 64;
+  { the authors with a long book }
+  Timed('long book: in (select)', False, 'from TAuthor a where a.id in (select b.Author.id from TBook b where b.Pages >= :p)', 290, 100, 0);
+  Timed('long book: exists', False, 'from TAuthor a where exists (from TBook b where b.Author = a and b.Pages >= :p)', 290, 100, 0);
+  Timed('long book: = any', False, 'from TAuthor a where a = any (select b.Author from TBook b where b.Pages >= :p)', 290, 100, 0);
+  Timed('long book: join, distinct', False, 'select distinct a from TAuthor a join a.Books b where b.Pages >= :p', 290, 100, 0);
+  Timed('long book: in (select), two values', False, 'select a.id, a.Name from TAuthor a where a.id in (select b.Author.id from TBook b where b.Pages >= :p)', 290, 100, 1);
+  Timed('long book: SQL by hand', False, 'select a.id, a.name from pb_authors a where a.id in (select b.author_id from pb_books b where b.pages >= :p)', 290, 100, 2);
+  { the authors without books }
+  Timed('no books: not exists', False, 'from TAuthor a where not exists (from TBook b where b.Author = a)', -1, 100, 0);
+  Timed('no books: is empty', False, 'from TAuthor a where a.Books is empty', -1, 100, 0);
+  Timed('no books: size() = 0', False, 'from TAuthor a where size(a.Books) = 0', -1, 100, 0);
+  Timed('no books: not in (select)', False, 'from TAuthor a where a.id not in (select b.Author.id from TBook b)', -1, 100, 0);
+  Timed('no books: <> all', False, 'from TAuthor a where a <> all (select b.Author from TBook b)', -1, 100, 0);
+  Timed('no books: SQL by hand', False, 'select a.id, a.name from pb_authors a where not exists (select 1 from pb_books b where b.author_id = a.id)', -1, 100, 2);
+  { the longest book of each author }
+  Timed('longest: = (select max)', True, 'from TBook b where b.Pages = (select max(x.Pages) from TBook x where x.Author = b.Author)', -1, 5, 0);
+  Timed('longest: >= all', True, 'from TBook b where b.Pages >= all (select x.Pages from TBook x where x.Author = b.Author)', -1, 5, 0);
+  Timed('longest: SQL by hand', False, 'select b.id, b.title from pb_books b where b.pages = (select max(x.pages) from pb_books x where x.author_id = b.author_id)', -1, 5, 2);
+  { how many books each author has }
+  Timed('count: subquery in select', False, 'select a.Name, (select count(*) from TBook b where b.Author = a) from TAuthor a', -1, 100, 1);
+  Timed('count: left join, group by', False, 'select a.Name, count(b) from TAuthor a left join a.Books b group by a.Name', -1, 100, 1);
+  Timed('count: SQL by hand', False, 'select a.name, (select count(*) from pb_books b where b.author_id = a.id) from pb_authors a', -1, 100, 2);
+  { what a query costs before its rows: none are found; and the text read again without running it }
+  Timed('no rows: no subquery', False, 'from TAuthor a where a.id = -1', -1, 1000, 0);
+  Timed('no rows: exists', False, 'from TAuthor a where a.id = -1 and exists (from TBook b where b.Author = a and b.Pages >= :p)', 290, 1000, 0);
+  Timed('no rows: three subqueries', False, 'from TAuthor a where a.id = -1 and exists (from TBook b where b.Author = a and b.Pages >= :p) '
+    + 'and a.id in (select b.Author.id from TBook b where b.Pages < (select max(x.Pages) from TBook x))', 290, 1000, 0);
+  Timed('no rows: SQL by hand', False, 'select a.id, a.name from pb_authors a where a.id = -1', -1, 1000, 2);
+  Timed('text only: three subqueries', False, 'from TAuthor a where exists (from TBook b where b.Author = a and b.Pages >= :p) '
+    + 'and a.id in (select b.Author.id from TBook b where b.Pages < (select max(x.Pages) from TBook x))', -1, 2000, 3);
+end;
+
 { The query language: a query between parentheses inside another: in, exists, and as one value. }
 procedure TPasbernateTests.Subqueries;
 begin
@@ -3227,6 +3359,8 @@ begin
   AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where exists (from TBook b join fetch b.Author)'));
   AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where exists (a.id)'));
   AssertEquals('hql-aggregate-where', FaultCode(FAuthors, 'from TAuthor a where exists (from TBook b where max(b.Pages) > 1)'));
+  if GetEnvironmentVariable('PASBERNATE_BENCH') <> '' then
+    Measure();
 end;
 
 procedure TPasbernateTests.QueryLanguageOnSqlite;
