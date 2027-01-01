@@ -251,7 +251,15 @@ session, like those of `Query`.
   select b.Title order by …`). `/* a comment */` can be wherever a space can.
 - `where`: `= <> != < <= > >=`, `[not] like`, `[not] ilike`, `[not] in (…)`, `[not] between … and …`,
   `is [not] null`, `is [not] true`, `is [not] false`, `and`, `or`, `not`, parentheses, `+ - * / %`,
-  `||`, and the functions `lower`, `upper`, `trim`, `length`, `coalesce`.
+  `||`, `case`, and the functions of the table below.
+- `case when b.Pages > 300 then 'long' when b.Pages > 100 then 'medium' else 'short' end`, and
+  `case b.Pages when 10 then 'ten' else 'other' end`: wherever a value can be, so in `select`, in a
+  condition, in `order by`, in `group by`, inside a `sum`. What it gives must be of one type (whole
+  numbers and numbers with decimals together are numbers with decimals); `then null` is allowed, and
+  without an `else` the rest is NULL.
+- `/` between two whole numbers is a whole number on every database, the decimals cut: `3 / 2` is 1,
+  `-3 / 2` is -1 (HQL does it only with `portable_integer_division`; MySQL and MariaDB by themselves give
+  1.5). To have the decimals, one of the two must have them: `b.Pages / 2.0`.
 - A Boolean is a condition by itself: `where a.Active and not b.Sold`, also when it is stored as two
   texts (`BooleanAs`). With no value (NULL) neither `a.Active` nor `not a.Active` holds; `is true`
   and its sisters always answer: `a.Active is not true` finds the rows with no value too.
@@ -309,9 +317,52 @@ session, like those of `Query`.
 
   As in SQL (and in HQL) whatever is selected without count and the like must be in the `group by`:
   the database says so, not the library. `Count()`, `List` and `First` are for queries that give
-  objects. A number or a text written in the query is another parameter every time it is written, so
-  PostgreSQL and MySQL refuse `select b.Title || 'x', count(*) … group by b.Title || 'x'`: group by the
-  property, and compute in the `select`.
+  objects. An expression can be both grouped by and selected, values and parameters included:
+  `select b.Pages / :size, count(*) from TBook b group by b.Pages / :size`. Write it the same way in
+  the two places. Inside a subquery, what the query around it is grouped by is not recognized.
+- Functions (positions in a text count from 1):
+
+  | Function | What it gives |
+  |---|---|
+  | `lower(t)`, `upper(t)`, `length(t)` | on SQLite the first two know only the letters from a to z |
+  | `concat(t, t, …)` | the texts joined, like `\|\|`: NULL if one of them is |
+  | `substring(t, start)`, `substring(t, start, length)`, `substring(t from start for length)` | a part of the text |
+  | `left(t, length)`, `right(t, length)` | its first or last characters |
+  | `locate(pattern, t)`, `locate(pattern, t, start)`, `position(pattern in t)` | where the pattern is, 0 if it is not there |
+  | `replace(t, pattern, replacement)` | every occurrence replaced |
+  | `trim(t)`, `trim([leading \| trailing \| both] ['x'] from t)` | without the spaces, or that character, at its ends |
+  | `pad(t with length leading \| trailing ['x'])` | as long as that: filled with spaces or that character, or cut |
+  | `repeat(t, times)` | the text, that many times |
+  | `coalesce(x, y, …)`, `ifnull(x, y)` | the first that is not NULL |
+  | `nullif(x, y)` | `x`, or NULL if the two are equal |
+  | `least(x, y, …)`, `greatest(x, y, …)` | NULL if one of them is, on every database |
+  | `abs(n)`, `sign(n)`, `sqrt(n)`, `power(n, n)` | the last two with decimals |
+  | `mod(i, i)` | the same as `%` |
+  | `floor(n)`, `ceiling(n)`, `round(n)`, `round(n, places)` | a half goes away from zero: `round(2.5)` is 3, `round(-2.5)` is -3 |
+  | `cast(x as Type)`, `str(x)` | `String`; `Integer`, `Int`, `Long`, `Int64`; `Double`, `Float`, `Float64`; `Date`, `TDate`, `LocalDate`; `Time`, `TTime`, `LocalTime`; `DateTime`, `TDateTime`, `LocalDateTime`. To a whole number the decimals are cut. `str(x)` is `cast(x as String)` |
+  | `year(d)`, `month(d)`, `day(d)`, `hour(d)`, `minute(d)`, `second(d)` | a whole number, seconds too (in HQL they have a fraction); of an instant, in universal time |
+  | `extract(year from d)` … `extract(date from d)`, `extract(time from d)` | the same parts; the date, the time of a date with time |
+  | `local date`, `local time`, `local datetime`, `instant` | now: see below |
+  | `size(a.Books)` | how many items a list has |
+
+  What is given to a function is checked with the mapping, like the rest: `left(b.Pages, 2)` is an
+  error before the database is asked. A parameter that is the character of `trim` and `pad` must be one
+  character. They are one line each in `pasbernate.functions`.
+- `local date` and its sisters (also `current_date`, `current date`, `current_time`, `current_timestamp`,
+  `local_date`…) are the clock of the program, in its zone, sent as a value: one moment for the whole
+  query, the same for every database (the `current_date` of SQLite is in universal time, that of a server in
+  the zone of its session). A property called `Instant` or `Current_Date` is still the property.
+- Where the databases still differ:
+  - `/`, `%` by zero, `sqrt` of a negative number: an error on PostgreSQL, NULL on the others;
+  - `cast('abc' as Integer)`, a text that is not a date: an error on PostgreSQL, on the others 0, NULL or the
+    text as it is;
+  - a start before 1 or a negative length, in `substring`, `left`, `right`: each in its own way;
+  - `nullif`, `locate`, `case x when 'text'`, `least` of texts compare as the database does: MySQL and MariaDB
+    do not look at the case (`locate('B', 'abc')` is 2), the others do; `replace` looks at it everywhere;
+  - `str` of a number with decimals has 15 digits at most on SQLite, up to 17 on the others; `round` with places works
+    on the decimal digits on PostgreSQL, MySQL and MariaDB, on the binary number on SQLite (`round(1.005, 2)`);
+  - `sqrt`, `power`, `floor`, `ceiling` need a SQLite built with its mathematical functions (the distributions
+    do), `sign` a SQLite from 3.35.
 - `order by` with `asc` and `desc`; the key is always added last, so equal rows keep one sequence. A
   whole number is the position, from 1, of what is selected (`order by 2 desc`; on objects, 1 is their
   key). `nulls first` and `nulls last` say where the rows with no value go; without them it is the
@@ -370,6 +421,7 @@ Where it differs from HQL, on purpose:
 | `elements()`, `indices()` anywhere | `elements()` only after `in` and `exists`; no `indices()`: a list has no column for the position |
 | `limit` and `offset` in a subquery; `fetch first 10 rows only` | not there |
 | a list of any type as a parameter | whole numbers and texts |
+| a value of any type in `cast`, `trunc`, `format`, `overlay`, `collate`, logarithms and trigonometry, `extract(week from …)`, durations | not there; no Boolean in `cast` |
 | `%` between any numbers, a predicate under `is true` | whole numbers only; a Boolean value only |
 | `group by 1`, the position | only in `order by` |
 | `select new …`, a result of `Object[]` with entities inside | values only, as `TOrmRow`; or the objects of the class of the query |
@@ -380,7 +432,8 @@ Where it differs from HQL, on purpose:
 The words `on`, `limit`, `offset`, `nulls`, `escape` and `ilike` are not reserved: a class can have a
 property called `Limit`, and an alias can still be called like one of them. `limit` and `offset` are
 the clause when a number or a parameter follows; `on` after the path of a join is the condition when
-what follows can start one. No query that was accepted before changes its meaning.
+what follows can start one. `case` too is a name unless a value or `when` follows, `local` and
+`current` unless `date`, `time`, `datetime` or `timestamp` do.
 
 **Queries with a name.** A class can declare its queries with the mapping, as Hibernate's named
 queries:
@@ -613,7 +666,11 @@ It is written in the query language, on the properties of the class alone (formu
 links), and it is read and checked with the mapping: a name that does not exist stops there, with
 the text and the column. A value in it is a whole number, `true` or `false`; anything else is a
 parameter, given once for the unit of work like those of the formulas (`FormulaDate('today', …)`).
-It is translated once for every database: `||`, `limit`, `offset` and `select` have no place in it.
+It is translated once for every database: `||`, `limit`, `offset` and `select` have no place in it, nor
+have the functions that are not written the same way everywhere. There are `case`, `lower`, `upper`,
+`trim(x)`, `length` (on MySQL and MariaDB it counts bytes there), `replace`, `coalesce`, `ifnull`,
+`nullif`, `abs`, `mod`. `/` between two whole numbers is a whole number, unless one is a parameter: then
+it is what the database does.
 
 ## What a subquery costs
 
@@ -738,6 +795,7 @@ used with no DAO class of its own: `TOrmEntityDao.CreateFor(Database, 'TAuthor')
 | `pasbernate.schema` | `OrmSchemaScript`: the `create table` statements from the mapped classes; `OrmSchemaGaps`, `OrmSchemaDraft`: what the database lacks, and the statements for it |
 | `pasbernate.core` | `TOrmSession`, `TOrmDao`, `TOrmHql` (a written query), `TOrmExample`, `TOrmIdentityMap`, the plan of a class (`OrmPlanOf`), cascades |
 | `pasbernate.hql` | the query language: `HqlParse` reads a text into a tree (no classes, no database) |
+| `pasbernate.functions` | the functions of the query language: one line each, with the SQL of every database |
 | `pasbernate.mapping` | `TOrmMapping`, mappings declared at start-up, `OrmColumnName`, `OrmIsSqlName` |
 | `pasbernate.meta` | the boundary: `TOrmClass` (descriptor), `TOrmRegistry` and the default list `OrmClasses()`, `TOrmDatabase` (the port to a database), `TOrmValue` |
 | `pasbernate.basedb` | `TOrmBasedb`, the port over basedb connections, with transactions; `EOrmData`, `EOrmDuplicateKey`, `EOrmNotFound` |
@@ -755,7 +813,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (42 tests)
+    ./build.sh            # compiles and runs the tests: OK (46 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

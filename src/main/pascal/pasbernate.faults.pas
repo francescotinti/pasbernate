@@ -213,8 +213,8 @@ initialization
   GEnglish.Add('hql-not-condition', 'query, column %1: a condition is expected here (a comparison, like, in, between, is null)');
   GEnglish.Add('hql-not-value', 'query, column %1: a value is expected here, not a condition');
   GEnglish.Add('hql-null-compare', 'query, column %1: null is tested with «is null» and «is not null»');
-  GEnglish.Add('hql-unknown-function', 'query, column %1: unknown function «%2» (there are lower, upper, trim, length, coalesce, size)');
-  GEnglish.Add('hql-arguments', 'query, column %1: %2 takes %3');
+  GEnglish.Add('hql-unknown-function', 'query, column %1: unknown function «%2» (there are %3)');
+  GEnglish.Add('hql-one-character', 'query, column %1: «%2» takes one character here');  GEnglish.Add('hql-arguments', 'query, column %1: %2 takes %3');
   GEnglish.Add('hql-alias-twice', 'query, column %1: the alias «%2» is already taken');
   GEnglish.Add('hql-join-value', 'query, column %1: «%2» is not a linked object or a list: it cannot be joined');
   GEnglish.Add('hql-fetch-list', 'query, column %1: the list «%2» is fetched only from the class of the query, and without «with»');

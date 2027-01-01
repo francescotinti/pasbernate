@@ -21,7 +21,7 @@ type
   THqlNodeKind = (
     { values }
     hnPath, hnInteger, hnFloat, hnText, hnBoolean, hnNull, hnParam, hnFunction, hnAggregate, hnNegate, hnArithmetic,
-    hnConcat, hnSubquery, hnQuantified,
+    hnConcat, hnCase, hnSubquery, hnQuantified,
     { conditions }
     hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsTrue, hnIsEmpty, hnAnd, hnOr, hnNot, hnExists, hnMember);
 
@@ -34,11 +34,17 @@ type
     hnPath        Names (b, Author, Name)
     hnInteger     IntValue          hnFloat  FloatValue      hnText  Text
     hnBoolean     IntValue (0, 1)   hnParam  Text (the name, lowercase)
-    hnFunction    Text (the name, lowercase), Children (the arguments)
+    hnFunction    Text (the name, lowercase), Children (the arguments). What has a syntax of its own takes a
+                  name with a space, one for each form: "trim leading" (and trailing, both), "pad leading",
+                  "pad trailing", "cast text" (integer, float, date, time, datetime: also what str(x) and
+                  extract(date from x) become), "local date" (time, datetime); extract(year from x) is year(x)
     hnAggregate   Text (count, sum, min, max, avg), Children[0] (none for count of all), Distinct
     hnNegate      Text (+ -), Children[0]
     hnArithmetic  Text (+ - * / %), Children[0], Children[1]
     hnConcat      Children[0], Children[1] (two texts joined: ||)
+    hnCase        IntValue (1: "case x when …", and x is Children[0]; 0: "case when …"), then for each "when"
+                  two children, what it looks for (a value, or a condition) and what it gives; one more at
+                  the end if there is an "else"
     hnCompare     Text (= <> < <= > >=), Children[0], Children[1]
     hnLike        Text (like, ilike), Children[0], Children[1], Children[2] if there is an "escape", Negated
     hnSubquery    Sub (a query between parentheses, used as a value)
@@ -179,6 +185,12 @@ type
     function ParseProduct: THqlNode;
     function ParseUnary: THqlNode;
     function ParsePrimary: THqlNode;
+    function ParseCase(At: Int): THqlNode;
+    function ParseCall(Name: THqlToken): THqlNode;
+    function ParseTrim(Name: THqlToken): THqlNode;
+    function ParseCharacter: THqlNode;
+    function StartsCase: Boolean;
+    function OneOf(const Names: array of string): string;
     function ParseQuery(Nested: Boolean): THqlStatement;
     procedure ParseSelect(Into: THqlStatement);
     function StartsLimit: Boolean;
@@ -738,6 +750,177 @@ begin
   Result := ParsePrimary();
 end;
 
+{ "case" begins an expression, unless what follows says that it is the name of a property or of an alias. }
+function THqlParser.StartsCase: Boolean;
+var
+  After: THqlToken;
+begin
+  After := Peek();
+  case After.Kind of
+    htEnd: Result := False;
+    htSymbol: Result := After.Text = '(';
+    htWord:
+      Result := (not IsReserved(After.Lower) or (After.Lower = 'left') or (After.Lower = 'right'))
+        and (After.Lower <> 'is') and (After.Lower <> 'in') and (After.Lower <> 'like') and (After.Lower <> 'ilike')
+        and (After.Lower <> 'between') and (After.Lower <> 'member') and (After.Lower <> 'asc') and (After.Lower <> 'desc')
+        and (After.Lower <> 'nulls') and (After.Lower <> 'then') and (After.Lower <> 'else') and (After.Lower <> 'end')
+        and not StartsLimit();
+  else
+    Result := True;
+  end;
+end;
+
+{ "case" has been read. }
+function THqlParser.ParseCase(At: Int): THqlNode;
+begin
+  Result := THqlNode.Create(hnCase, At);
+  if not IsWord('when') then
+  begin
+    Result.IntValue := 1;
+    Result.Children.Add(ParseValue());
+  end;
+  repeat
+    NeedWord('when');
+    if Result.IntValue = 1 then
+      Result.Children.Add(ParseValue())
+    else
+      Result.Children.Add(ParseOr());
+    NeedWord('then');
+    Result.Children.Add(ParseValue());
+  until not IsWord('when');
+  if AcceptWord('else') then
+    Result.Children.Add(ParseValue());
+  NeedWord('end');
+end;
+
+{ The next word, which must be one of these. }
+function THqlParser.OneOf(const Names: array of string): string;
+var
+  Index: Int;
+  Wanted: string;
+begin
+  Wanted := '';
+  for Index := 0 to High(Names) do
+  begin
+    if AcceptWord(Names[Index]) then
+      Exit(Names[Index]);
+    if Index > 0 then
+      Wanted := Wanted + ', ';
+    Wanted := Wanted + Names[Index];
+  end;
+  raise Stopped(Wanted);
+end;
+
+{ One character, for trim and pad: a text or a parameter. Whoever translates it counts it. }
+function THqlParser.ParseCharacter: THqlNode;
+begin
+  if (Peek().Kind <> htText) and (Peek().Kind <> htParam) then
+    raise Stopped(OrmFaultText('hql-word-escape', ['']));
+  Result := ParsePrimary();
+end;
+
+{ trim(x), trim([leading | trailing | both] [character] from x). }
+function THqlParser.ParseTrim(Name: THqlToken): THqlNode;
+var
+  After: THqlToken;
+  Side: string;
+begin
+  Result := THqlNode.Create(hnFunction, Name.Position);
+  Result.Text := 'trim';
+  Side := '';
+  After := FTokens[FNext + 1];
+  if (IsWord('leading') or IsWord('trailing') or IsWord('both'))
+      and ((After.Kind = htText) or (After.Kind = htParam) or ((After.Kind = htWord) and (After.Lower = 'from'))) then
+    Side := Take().Lower;
+  if (Side = '') and ((Peek().Kind = htText) or (Peek().Kind = htParam)) and IsWordAfter('from') then
+    Side := 'both';
+  if Side <> '' then
+  begin
+    Result.Text := 'trim ' + Side;
+    if not IsWord('from') then
+      Result.Children.Add(ParseCharacter());
+    NeedWord('from');
+  end;
+  if IsSymbol(')') then
+    Exit;
+  Result.Children.Add(ParseValue());
+  while (Side = '') and AcceptSymbol(',') do
+    Result.Children.Add(ParseValue());
+end;
+
+{ A function: its name and the open parenthesis have been read. }
+function THqlParser.ParseCall(Name: THqlToken): THqlNode;
+var
+  Wanted: string;
+begin
+  if Name.Lower = 'trim' then
+  begin
+    Result := ParseTrim(Name);
+    NeedSymbol(')');
+    Exit;
+  end;
+  Result := THqlNode.Create(hnFunction, Name.Position);
+  Result.Text := Name.Lower;
+  if Name.Lower = 'extract' then
+  begin
+    Wanted := OneOf(['year', 'month', 'day', 'hour', 'minute', 'second', 'date', 'time']);
+    if (Wanted = 'date') or (Wanted = 'time') then
+      Wanted := 'cast ' + Wanted;
+    Result.Text := Wanted;
+    NeedWord('from');
+    Result.Children.Add(ParseValue());
+  end
+  else if not IsSymbol(')') then
+  begin
+    Result.Children.Add(ParseValue());
+    if Name.Lower = 'cast' then
+    begin
+      NeedWord('as');
+      { the names of Hibernate (those of Java) and of Pascal }
+      Wanted := OneOf(['string', 'integer', 'int', 'long', 'int64', 'double', 'float', 'float64', 'localdate', 'tdate', 'date', 'localtime',
+        'ttime', 'time', 'localdatetime', 'tdatetime', 'datetime']);
+      if Wanted = 'string' then
+        Result.Text := 'cast text'
+      else if (Wanted = 'integer') or (Wanted = 'int') or (Wanted = 'long') or (Wanted = 'int64') then
+        Result.Text := 'cast integer'
+      else if (Wanted = 'double') or (Wanted = 'float') or (Wanted = 'float64') then
+        Result.Text := 'cast float'
+      else if Pos('datetime', Wanted) >= 0 then
+        Result.Text := 'cast datetime'
+      else if Pos('date', Wanted) >= 0 then
+        Result.Text := 'cast date'
+      else
+        Result.Text := 'cast time';
+    end
+    else if (Name.Lower = 'position') and AcceptWord('in') then
+      Result.Children.Add(ParseValue())
+    else if (Name.Lower = 'substring') and AcceptWord('from') then
+    begin
+      Result.Children.Add(ParseValue());
+      if AcceptWord('for') then
+        Result.Children.Add(ParseValue());
+    end
+    else if (Name.Lower = 'pad') and AcceptWord('with') then
+    begin
+      Result.Children.Add(ParseValue());
+      Result.Text := 'pad ' + OneOf(['leading', 'trailing']);
+      if not IsSymbol(')') then
+        Result.Children.Add(ParseCharacter())
+      else
+      begin
+        Result.Children.Add(THqlNode.Create(hnText, Peek().Position));
+        Result.Children[2].Text := ' ';
+      end;
+    end
+    else
+      while AcceptSymbol(',') do
+        Result.Children.Add(ParseValue());
+  end;
+  if (Name.Lower = 'str') and (Result.Children.Count = 1) then
+    Result.Text := 'cast text';
+  NeedSymbol(')');
+end;
+
 function THqlParser.ParsePrimary: THqlNode;
 var
   Token: THqlToken;
@@ -780,6 +963,8 @@ begin
         end
         else if Token.Lower = 'null' then
           Result := THqlNode.Create(hnNull, Token.Position)
+        else if (Token.Lower = 'case') and StartsCase() then
+          Result := ParseCase(Token.Position)
         else if (Token.Lower = 'exists') and IsWord('elements') and IsSymbolAfter('(') then
         begin
           { exists elements(a.Books): the list is not empty }
@@ -816,15 +1001,16 @@ begin
         else if IsSymbol('(') then
         begin
           Take();
+          Result := ParseCall(Token);
+        end
+        else if ((Token.Lower = 'local') and (IsWord('date') or IsWord('time') or IsWord('datetime')))
+          or ((Token.Lower = 'current') and (IsWord('date') or IsWord('time') or IsWord('timestamp'))) then
+        begin
+          { local date: two words; "current timestamp" is its old name for a date with time }
           Result := THqlNode.Create(hnFunction, Token.Position);
-          Result.Text := Token.Lower;
-          if not IsSymbol(')') then
-          begin
-            Result.Children.Add(ParseValue());
-            while AcceptSymbol(',') do
-              Result.Children.Add(ParseValue());
-          end;
-          NeedSymbol(')');
+          Result.Text := 'local ' + Take().Lower;
+          if Result.Text = 'local timestamp' then
+            Result.Text := 'local datetime';
         end
         else
         begin

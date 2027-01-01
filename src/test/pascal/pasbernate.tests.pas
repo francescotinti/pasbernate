@@ -165,6 +165,8 @@ type
     FCountries: TCountryDao;
     FCities: TCityDao;
     FWorkAuthor: TAuthor;
+    { what the last query functions tried did not give as expected: all of them, for one message }
+    FWrong: string;
     procedure Open(const Address: string);
     procedure NewUnitOfWork;
     function Number(const Sql: string): Int64;
@@ -205,6 +207,12 @@ type
     procedure QuerySyntax;
     procedure QueryBooleans;
     procedure QueryJoins;
+    procedure Says(const Expected, Expression: string);
+    procedure SaysOf(const Expected: string; Query: TOrmHql);
+    procedure QuerySameValues;
+    procedure QueryCase;
+    procedure QueryFunctions;
+    procedure QueryDates;
     procedure Subqueries;
     procedure Measure;
     procedure Timed(const Title: string; OfBooks: Boolean; const Text: string; Pages: Int64; Rounds, Mode: Int);
@@ -244,6 +252,10 @@ type
     procedure QuerySyntaxOnSqlite;
     procedure QueryBooleansOnSqlite;
     procedure QueryJoinsOnSqlite;
+    procedure QuerySameValuesOnSqlite;
+    procedure QueryCaseOnSqlite;
+    procedure QueryFunctionsOnSqlite;
+    procedure QueryDatesOnSqlite;
     procedure SubqueriesOnSqlite;
     procedure QueryValuesOnSqlite;
     procedure TheSessionOnSqlite;
@@ -1611,7 +1623,9 @@ begin
   AssertEquals('hql-entity-path: query, column 20: «Author» is a linked object, not a value: name one of its properties',
     QueryFault('from TBook b where b.Author > 1'));
   AssertEquals('hql-null-compare: query, column 28: null is tested with «is null» and «is not null»', QueryFault('from TBook b where b.Pages = null'));
-  AssertEquals('hql-unknown-function: query, column 20: unknown function «foo» (there are lower, upper, trim, length, coalesce, size)',
+  AssertEquals('hql-unknown-function: query, column 20: unknown function «foo» (there are lower, upper, trim, length, concat, substring, left, right, locate, '
+    + 'position, replace, pad, repeat, coalesce, ifnull, nullif, least, greatest, abs, mod, sign, sqrt, power, floor, ceiling, round, cast, str, '
+    + 'extract, year, month, day, hour, minute, second, size)',
     QueryFault('from TBook b where foo(b.Title) = 1'));
   Message := '';
   try
@@ -2035,6 +2049,14 @@ begin
   QueryBooleans();
   Open(Address);
   QueryJoins();
+  Open(Address);
+  QuerySameValues();
+  Open(Address);
+  QueryCase();
+  Open(Address);
+  QueryFunctions();
+  Open(Address);
+  QueryDates();
   Open(Address);
   QueryValues();
   Open(Address);
@@ -3365,6 +3387,391 @@ begin
   AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a.Name is true'));
   AssertEquals('hql-not-value', FaultCode(FAuthors, 'from TAuthor a where (a.Rating > 1) is true'));
   AssertEquals('hql-not-condition', Copy(RunFault(FAuthors.CreateQuery('from TAuthor a where :x').SetInteger('x', 1)), 0, 17));
+end;
+
+procedure TPasbernateTests.QuerySameValuesOnSqlite;
+begin
+  Open(FFolder + '/same.sqlite');
+  QuerySameValues();
+end;
+
+procedure TPasbernateTests.QueryCaseOnSqlite;
+begin
+  Open(FFolder + '/case.sqlite');
+  QueryCase();
+end;
+
+procedure TPasbernateTests.QueryFunctionsOnSqlite;
+begin
+  Open(FFolder + '/functions.sqlite');
+  QueryFunctions();
+end;
+
+procedure TPasbernateTests.QueryDatesOnSqlite;
+begin
+  Open(FFolder + '/dates.sqlite');
+  QueryDates();
+end;
+
+{ The rows of a query, as Table writes them. What is wrong is kept: the test says it all together. }
+procedure TPasbernateTests.SaysOf(const Expected: string; Query: TOrmHql);
+var
+  Got: string;
+begin
+  try
+    Got := Table(Query);
+  except
+    on E: Exception do
+      Got := E.Message;
+  end;
+  if Got <> Expected then
+    FWrong := FWrong + #10 + 'expected ' + Expected + ' got ' + Got;
+end;
+
+{ An expression on the first book: «Il barone», by Calvino (born on 1923-03-09), 10 pages. }
+procedure TPasbernateTests.Says(const Expected, Expression: string);
+var
+  Before: string;
+begin
+  Before := FWrong;
+  try
+    SaysOf(Expected + '|', FBooks.CreateQuery('select ' + Expression + ' from TBook b where b.id = 1'));
+  except
+    on E: Exception do
+      FWrong := FWrong + #10 + E.Message;
+  end;
+  if FWrong <> Before then
+    FWrong := FWrong + ' for ' + Expression;
+end;
+
+{ The query language: a value written twice, in what is selected and in "group by", is one for the database. }
+procedure TPasbernateTests.QuerySameValues;
+begin
+  FWrong := '';
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 12)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 31)) > 0);
+  NewUnitOfWork();
+  { texts and numbers, written and given; twice as the order, by itself and inside another expression }
+  SaysOf('Il baronex:1|Il viscontex:1|La storiax:2|', FBooks.CreateQuery(
+    'select b.Title || ''x'', count(*) from TBook b group by b.Title || ''x'' order by b.Title || ''x'''));
+  SaysOf('1:2|3:2|', FBooks.CreateQuery('select b.Pages / 10, count(*) from TBook b group by b.Pages / 10 order by 1'));
+  SaysOf('3:61|1:22|', FBooks.CreateQuery(
+    'select b.Pages / :ten, sum(b.Pages) from TBook b group by b.Pages / :ten order by b.Pages / :ten desc').SetInteger('ten', 10));
+  SaysOf('La storia!?:10|', FBooks.CreateQuery(
+    'select b.Title || :mark || ''?'', length(b.Title || :mark) from TBook b group by b.Title || :mark having b.Title || :mark like ''La%''')
+    .SetText('mark', '!'));
+  { the alias or not, the case of the names, a name for the value: the same expression }
+  SaysOf('7:3|1:1|', FBooks.CreateQuery(
+    'select Pages % 3 * 0 + 7 - 6 * (b.pages % 2) as odd, count(*) from TBook b group by b.Pages % 3 * 0 + 7 - 6 * (b.Pages % 2) order by odd desc'));
+  { inside a sum it is the value of each row }
+  SaysOf('11:11|13:13|31:63|', FBooks.CreateQuery(
+    'select min(b.Pages + 1), sum(b.Pages + 1) from TBook b group by left(b.Title, 4 + 5), b.Author.Name order by 1'));
+  SaysOf('1:2|3:6|', FBooks.CreateQuery('select b.Pages / 10, sum(b.Pages / 10) from TBook b group by b.Pages / 10 order by 1'));
+  { a case, and a linked property; rows with no value last }
+  SaysOf('long:2|short:2|', FBooks.CreateQuery(
+    'select case when b.Pages > 20 then ''long'' else ''short'' end, count(*) from TBook b '
+    + 'group by case when b.Pages > 20 then ''long'' else ''short'' end order by 1'));
+  SaysOf('1906-03-09-:0|1912-03-09-:2|1923-03-09-:2|null:0|', FAuthors.CreateQuery(
+    'select str(a.Born) || ''-'', count(b) from TAuthor a left join a.Books b group by str(a.Born) || ''-'' order by str(a.Born) || ''-'' nulls last'));
+  { a subquery that groups, and the class around it }
+  SaysOf('Morante|', FAuthors.CreateQuery(
+    'select a.Name from TAuthor a where a.id in (select b.AuthorId + 0 from TBook b group by b.AuthorId + 0 having max(b.Pages) + (b.AuthorId + 0) * 0 > :most)')
+    .SetInteger('most', 20));
+  { distinct wants the order among what is selected }
+  SaysOf('Xl visconte|Xl barone|Xa storia|', FBooks.CreateQuery(
+    'select distinct ''X'' || substring(b.Title, 2) from TBook b order by ''X'' || substring(b.Title, 2) desc').SetMax(3));
+  SaysOf('b.3|b.1|', FBooks.CreateQuery(
+    'select distinct concat(:sign, str(b.Pages / 10)) from TBook b order by concat(:sign, str(b.Pages / 10)) desc').SetText('sign', 'b.'));
+  { a formula with a parameter, selected and grouped by }
+  GFormula := 'case when {alias}.pages >= :thick then 1 else 0 end';
+  OrmMappingsChanged();
+  try
+    NewUnitOfWork();
+    FBooks.FormulaInteger('thick', 20);
+    SaysOf('0:2|1:2|', FBooks.CreateQuery('select b.Weight, count(*) from TBook b group by b.Weight order by b.Weight'));
+    SaysOf('5:2|6:2|', FBooks.CreateQuery('select b.Weight + 5, count(*) from TBook b group by b.Weight order by b.Weight'));
+  finally
+    GFormula := '';
+    OrmMappingsChanged();
+  end;
+  NewUnitOfWork();
+  AssertEquals('', FWrong);
+end;
+
+{ The query language: case, in its two forms; a division between whole numbers. }
+procedure TPasbernateTests.QueryCase;
+var
+  Turn: Int;
+begin
+  FWrong := '';
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  NewUnitOfWork();
+  SaysOf('short|long|tiny|', FBooks.CreateQuery(
+    'select case when b.Pages > 20 then ''long'' when b.Pages > 5 then ''short'' else ''tiny'' end from TBook b order by b.id'));
+  SaysOf('ten|thirty|null|', FBooks.CreateQuery(
+    'select case b.Pages when 10 then ''ten'' when :other then :name end from TBook b order by b.id').SetInteger('other', 30).SetText('name', 'thirty'));
+  { what it gives: parameters only, null, a property or a number with decimals }
+  SaysOf('a|b|b|', FBooks.CreateQuery('select case when b.Pages = 10 then :one else :two end from TBook b order by b.id').SetText('one', 'a').SetText('two', 'b'));
+  SaysOf('1|2|2|', FBooks.CreateQuery('select case when b.Pages = 10 then :one else :two end from TBook b order by b.id').SetInteger('one', 1).SetInteger('two', 2));
+  Says('null', 'case when b.Pages = 10 then null else b.Title end');
+  Says('null', 'case when b.Pages = 10 then null end');
+  Says('10', 'case when b.Pages = 10 then b.Pages else 0.5 end');
+  Says('2.5', 'case when b.Pages = 10 then b.Pages else 0.5 end / 4');
+  Says('0.5', 'case when b.Pages > 10 then b.Pages else 0.5 end');
+  Says('-3', '-case when b.Pages = 10 then 3 else 4 end');
+  Says('ok', 'case when b.Pages = 10 then case b.Title when ''Il barone'' then ''ok'' end end');
+  Says('1906-03-09', 'case when b.Pages = 10 then (select min(a.Born) from TAuthor a) end');
+  { inside a sum, in a condition, in the order }
+  SaysOf('1:40:2|', FBooks.CreateQuery(
+    'select sum(case when b.Pages > 20 then 1 else 0 end), sum(case when b.Author is null or b.AuthorId = 0 then 0 else b.Pages end), '
+    + 'count(case when b.Pages >= 10 then 1 end) from TBook b'));
+  SaysOf('3|', FBooks.CreateQuery('select sum(case when b.Pages > 20 then :many else :few end) from TBook b').SetInteger('many', 3).SetInteger('few', 0));
+  AssertEquals('Anonimo, La storia', Shelf(FBooks.CreateQuery(
+    'from TBook b where case when b.Pages > 20 then 1 when b.Pages < 10 then 1 else 0 end = 1 order by case b.Title when ''Anonimo'' then 0 else 1 end')));
+  AssertEquals('La storia, Anonimo', Shelf(FBooks.CreateQuery('from TBook b where case b.Title when ''Il barone'' then false else true end')));
+  { an unknown condition goes to the next one, also under a not }
+  AssertEquals('Calvino, Morante, Buzzati', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where not (case when a.Born > :day then 0 when a.Born <= :day then 0 else 1 end = 1)').SetDate('day', MakeDate(1910, 1, 1))));
+  { Booleans, as numbers and as two texts }
+  for Turn := 1 to 2 do
+  begin
+    if Turn = 2 then
+    begin
+      GTrueText := 'yes';
+      GFalseText := 'no';
+      OrmMappingsChanged();
+      Run('update pb_authors set note = ''no''');
+      Run('update pb_authors set note = ''yes'' where name = ''Calvino''');
+    end
+    else
+      Run('update pb_authors set active = 0 where name <> ''Calvino''');
+    NewUnitOfWork();
+    AssertEquals('Calvino, Buzzati', Writers(FAuthors.CreateQuery('from TAuthor a where case when a.Name = ''Buzzati'' then true else a.Active end')));
+    AssertEquals('Morante, Buzzati', Writers(FAuthors.CreateQuery(
+      'from TAuthor a where case a.Active when true then 1 when false then 2 end = 2 and a.Born is not null')));
+    AssertEquals('Calvino', Writers(FAuthors.CreateQuery('from TAuthor a where nullif(a.Active, false) is not null')));
+    AssertEquals('Calvino, Buzzati', Writers(FAuthors.CreateQuery(
+      'from TAuthor a where case when a.Name = ''Buzzati'' then ifnull(nullif(a.Active, false), true) else a.Active end')));
+    AssertEquals('Calvino, Buzzati', Writers(FAuthors.CreateQuery(
+      'from TAuthor a where case when a.Name = ''Buzzati'' then case when a.Born is null then false else true end else a.Active end')));
+  end;
+  GTrueText := '';
+  GFalseText := '';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  { a whole number divided by a whole number, on every database }
+  Says('3', 'b.Pages / 3');
+  Says('-3', '-b.Pages / 3');
+  Says('3', '(b.Pages - 3) / 2');
+  Says('2.5', 'b.Pages / 4.0');
+  Says('1', '3 / 2');
+  SaysOf('22|', FBooks.CreateQuery('select sum(b.Pages) / 2 from TBook b'));
+  AssertEquals('Il barone, Anonimo', Shelf(FBooks.CreateQuery('from TBook b where b.Pages / 20 = 0')));
+  SaysOf('1.5|', FBooks.CreateQuery('select b.Pages / :n from TBook b where b.id = 2').SetFloat('n', 20));
+  { the word is still a name where it is followed by a point or by a sign }
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook case where case.Pages > 20 order by case.Title')));
+  { what is refused }
+  AssertEquals('hql-type: query, column 46: a text and an integer do not go together', QueryFault('select case when b.Pages = 1 then ''x'' else   1 end from TBook b'));
+  AssertEquals('hql-type', FaultCode(FBooks, 'select case b.Pages when ''x'' then 1 end from TBook b'));
+  AssertEquals('hql-not-condition', FaultCode(FBooks, 'select case when b.Pages then 1 end from TBook b'));
+  AssertEquals('hql-syntax: query, column 37: expected «end», found «from»', QueryFault('select case when b.Pages = 1 then 1 from TBook b'));
+  AssertEquals('hql-syntax: query, column 15: expected «when», found «end»', QueryFault('select case 1 end from TBook b'));
+  AssertEquals('hql-null-compare', FaultCode(FBooks, 'select case b.Pages when null then 1 end from TBook b'));
+  { in a fixed filter it is the same text for every database, with whole numbers and Booleans only }
+  AssertEquals('', FilterFault('case when Pages / 2 > 3 then Pages else 0 end > 0 and coalesce(Pages, 1) = abs(Pages)'));
+  AssertTrue(Pos('a value is a whole number, true or false', FilterFault('case when Pages > 3 then ''x'' else ''y'' end = ''x''')) >= 0);
+  AssertTrue(Pos('there is no place for «left» in a fixed filter', FilterFault('left(Title, 2) = :start')) >= 0);
+  AssertTrue(Pos('a value is a whole number, true or false', FilterFault('year(:day) = 1')) < 0);
+  AssertTrue(Pos('there is no place for «year» in a fixed filter', FilterFault('year(:day) = 1')) >= 0);
+  AssertTrue(Pos('a value is a whole number, true or false', FilterFault('local date = :day')) >= 0);
+  GWhere := 'case when Pages / 20 = 0 then 1 else 0 end = 1';
+  OrmMappingsChanged();
+  try
+    NewUnitOfWork();
+    AssertEquals('Il barone, Anonimo', Shelf(FBooks.CreateQuery('from TBook')));
+  finally
+    GWhere := '';
+    OrmMappingsChanged();
+  end;
+  NewUnitOfWork();
+  AssertEquals('', FWrong);
+end;
+
+{ The query language: the functions on texts and numbers, with the same result on every database. }
+procedure TPasbernateTests.QueryFunctions;
+begin
+  FWrong := '';
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('  Perché no  ', 0, 7)) > 0);
+  Run('insert into pb_books (title, author_id, pages) values (null, 0, null)');
+  NewUnitOfWork();
+  { ---- texts ---- }
+  Says('Il barone by Calvino', 'concat(b.Title, '' by '', b.Author.Name)');
+  Says('ab', 'concat(''a'', ''b'')');
+  SaysOf('null|', FBooks.CreateQuery('select concat(''a'', b.Title) from TBook b where b.id = 3'));
+  Says('barone', 'substring(b.Title, 4)');
+  Says('bar', 'substring(b.Title, 4, 3)');
+  Says('barone', 'substring(b.Title from 4)');
+  Says('bar', 'substring(b.Title from 4 for 3)');
+  Says('', 'substring(b.Title, 40, 3)');
+  SaysOf('ché|', FBooks.CreateQuery('select substring(trim(b.Title), :from, :many) from TBook b where b.id = 2').SetInteger('from', 4).SetInteger('many', 3));
+  Says('Il', 'left(b.Title, 2)');
+  Says('Il barone', 'left(b.Title, 50)');
+  Says('', 'left(b.Title, 0)');
+  Says('one', 'right(b.Title, 3)');
+  Says('Il barone', 'right(b.Title, 50)');
+  Says('', 'right(b.Title, 0)');
+  Says('4', 'locate(''bar'', b.Title)');
+  Says('0', 'locate(''zz'', b.Title)');
+  Says('9', 'locate(''e'', b.Title, 5)');
+  Says('0', 'locate(''bar'', b.Title, 5)');
+  Says('4', 'position(''bar'' in b.Title)');
+  Says('bar', 'substring(b.Title, position(''bar'' in b.Title), length(''bar''))');
+  Says('Il bArone', 'replace(b.Title, ''a'', ''A'')');
+  Says('Ilbarone', 'replace(b.Title, '' '', '''')');
+  SaysOf('Perché no|', FBooks.CreateQuery('select trim(b.Title) from TBook b where b.id = 2'));
+  SaysOf('Perché no  .|', FBooks.CreateQuery('select trim(leading from b.Title) || ''.'' from TBook b where b.id = 2'));
+  SaysOf('  Perché no|', FBooks.CreateQuery('select trim(trailing from b.Title) from TBook b where b.id = 2'));
+  SaysOf('Perché no|', FBooks.CreateQuery('select trim(both from b.Title) from TBook b where b.id = 2'));
+  Says('l barone', 'trim(leading ''I'' from b.Title)');
+  Says('Il baron', 'trim(trailing ''e'' from b.Title)');
+  Says('bcb', 'trim(both ''a'' from ''aabcbaa'')');
+  Says('bcb', 'trim(''a'' from ''aabcbaa'')');
+  SaysOf('bc|', FBooks.CreateQuery('select trim(:sign from ''èèbcè'') from TBook b where b.id = 1').SetText('sign', 'è'));
+  Says('007', 'pad(''7'' with 3 leading ''0'')');
+  Says('7..', 'pad(''7'' with 3 trailing ''.'')');
+  Says('  7', 'pad(''7'' with 3 leading)');
+  Says('Il', 'pad(b.Title with 2 leading)');
+  Says('Il', 'pad(b.Title with 2 trailing ''.'')');
+  Says('ababab', 'repeat(''ab'', 3)');
+  Says('', 'repeat(''ab'', 0)');
+  Says('IL BARONE:il barone:9', 'upper(b.Title), lower(b.Title), length(b.Title)');
+  { ---- what can be null ---- }
+  Says('null:10', 'nullif(b.Pages, 10), nullif(b.Pages, 11)');
+  Says('null', 'nullif(b.Title, ''Il barone'')');
+  SaysOf('none:0|', FBooks.CreateQuery('select ifnull(b.Title, ''none''), ifnull(b.Pages, 0) from TBook b where b.id = 3'));
+  SaysOf('0.5|', FBooks.CreateQuery('select coalesce(b.Pages, 0.5) from TBook b where b.id = 3'));
+  Says('7:10', 'least(b.Pages, 7, 12), greatest(b.Pages, 7)');
+  Says('a:b', 'least(''b'', ''a''), greatest(''b'', ''a'')');
+  Says('10.5', 'greatest(b.Pages, 10.5)');
+  SaysOf('null:null|', FBooks.CreateQuery('select least(b.Pages, 7), greatest(1, b.Pages) from TBook b where b.id = 3'));
+  SaysOf('null|', FBooks.CreateQuery('select greatest(b.Pages, :none) from TBook b where b.id = 1').SetNull('none'));
+  { ---- numbers ---- }
+  Says('3:3:2.5', 'abs(7 - b.Pages), abs(3), abs(-2.5)');
+  Says('1:-1', 'mod(b.Pages, 3), mod(-b.Pages, 3)');
+  Says('1:-1:0:-1', 'sign(b.Pages), sign(-b.Pages), sign(b.Pages - 10), sign(-0.5)');
+  Says('4:8:0.25', 'sqrt(b.Pages + 6), power(2, 3), power(2, -2)');
+  Says('10:2:-3', 'floor(b.Pages), floor(2.7), floor(-2.1)');
+  Says('10:3:-2', 'ceiling(b.Pages), ceiling(2.1), ceiling(-2.7)');
+  Says('10:3:-3:2:3', 'round(b.Pages), round(2.5), round(-2.5), round(2.4), round(2.6)');
+  Says('1.3:-1.3:2.35', 'round(1.25, 1), round(-1.25, 1), round(2.349, 2)');
+  Says('2.5', 'ceiling(4.2) / 2');
+  Says('3.5', 'round(b.Pages / 4.0 + 4) / 2');
+  Says('5', 'power(b.Pages, 1) / 2');
+  SaysOf('null:null:null|', FBooks.CreateQuery('select abs(b.Pages), round(b.Pages / 2.0), sign(b.Pages) from TBook b where b.id = 3'));
+  SaysOf('null:null:null|', FBooks.CreateQuery('select abs(:none), lower(:none), left(:none, 1) from TBook b where b.id = 1').SetNull('none'));
+  { ---- from a type to another ---- }
+  Says('10!:10', 'str(b.Pages) || ''!'', cast(b.Pages as String)');
+  Says('2.5:3:x', 'str(2.5), str(3.0), str(''x'')');
+  Says('42:2:-2', 'cast(''42'' as Integer), cast(2.7 as Int64), cast(-2.7 as Long)');
+  Says('2.5:5', 'cast(''2.5'' as Double), cast(b.Pages as Float64) / 2');
+  Says('1923-03-09', 'str(b.Author.Born)');
+  AssertEquals('Il barone', Shelf(FBooks.CreateQuery('from TBook b where str(b.Pages) = ''10''')));
+  AssertEquals('Il barone', Shelf(FBooks.CreateQuery('from TBook b where b.Title <> str(b.Pages) and b.Title || str(b.Pages) = :both').SetText('both', 'Il barone10')));
+  { more than one function around parameters only }
+  SaysOf('il b:7:3|', FBooks.CreateQuery(
+    'select lower(left(:text, :four)), greatest(:four, :seven), round(:half + 0.5) from TBook b where b.id = 1')
+    .SetText('text', 'Il barone').SetInteger('four', 4).SetInteger('seven', 7).SetFloat('half', 2.1));
+  SaysOf('La baroneLa barone|', FBooks.CreateQuery(
+    'select repeat(replace(:text, :old, :new), 2) from TBook b where b.id = 1').SetText('text', 'Il barone').SetText('old', 'Il').SetText('new', 'La'));
+  { grouped by a function that binds a text of its own on SQLite }
+  SaysOf('2.5-2.5-:2|', FBooks.CreateQuery(
+    'select repeat(str(2.5) || ''-'', 2), count(*) from TBook b where b.Pages > 0 group by repeat(str(2.5) || ''-'', 2), left(''abc'', 2)'));
+  { in conditions, on both sides }
+  AssertEquals('Il barone', Shelf(FBooks.CreateQuery('from TBook b where lower(left(b.Title, 2)) = ''il'' and length(replace(b.Title, '' '', '''')) = 8')));
+  AssertEquals('Il barone', Shelf(FBooks.CreateQuery('from TBook b where b.Title like concat(:start, ''%'')').SetText('start', 'Il')));
+  AssertEquals('Il barone', Shelf(FBooks.CreateQuery('from TBook b where b.Pages in (greatest(:a, :b), abs(:a))').SetInteger('a', 3).SetInteger('b', 10)));
+  AssertEquals('Il barone', Shelf(FBooks.CreateQuery('from TBook b where b.Title = coalesce(:a, ''Il '') || substring(b.Title, 4)').SetNull('a')));
+  { what is refused, before the database is asked }
+  AssertEquals('hql-type: query, column 30: substring and an integer do not go together', QueryFault('from TBook b where substring(b.Pages, 1) = ''x'''));
+  AssertEquals('hql-type', FaultCode(FBooks, 'from TBook b where left(b.Title, ''x'') = ''x'''));
+  AssertEquals('hql-type', FaultCode(FBooks, 'from TBook b where abs(b.Title) = 1'));
+  AssertEquals('hql-type', FaultCode(FBooks, 'from TBook b where greatest(b.Title, 1) = 1'));
+  AssertEquals('hql-type', FaultCode(FBooks, 'from TBook b where nullif(b.Title, 1) = ''x'''));
+  AssertEquals('hql-type', FaultCode(FBooks, 'from TBook b where mod(b.Pages, 2.5) = 1'));
+  AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where str(a.Active) = ''1'''));
+  AssertEquals('hql-arguments: query, column 20: substring takes «substring(text, start [, length])»', QueryFault('from TBook b where substring(b.Title) = ''x'''));
+  AssertEquals('hql-arguments: query, column 20: lower takes one text', QueryFault('from TBook b where lower(b.Title, b.Title) = ''x'''));
+  AssertEquals('hql-arguments', FaultCode(FBooks, 'from TBook b where pad(b.Title, 3) = ''x'''));
+  AssertEquals('hql-arguments', FaultCode(FBooks, 'from TBook b where ifnull(b.Title, ''x'', ''y'') = ''x'''));
+  AssertEquals('hql-arguments', FaultCode(FBooks, 'from TBook b where power() = 1'));
+  AssertEquals('hql-one-character: query, column 33: «trim» takes one character here', QueryFault('from TBook b where trim(leading ''ab'' from b.Title) = ''x'''));
+  AssertEquals('hql-one-character', FaultCode(FBooks, 'from TBook b where pad(b.Title with 3 leading '''') = ''x'''));
+  AssertEquals('hql-one-character', Copy(RunFault(FBooks.CreateQuery('from TBook b where trim(:sign from b.Title) = ''x''').SetText('sign', 'ab')), 0, 17));
+  AssertEquals('hql-syntax: query, column 38: expected leading, trailing, found «)»', QueryFault('from TBook b where pad(b.Title with 3) = ''x'''));
+  AssertEquals('hql-syntax: query, column 36: expected string, integer, int, long, int64, double, float, float64, localdate, tdate, date, localtime, '
+    + 'ttime, time, localdatetime, tdatetime, datetime, found «Boolean»', QueryFault('from TBook b where cast(b.Pages as Boolean) = 1'));
+  AssertEquals('', FWrong);
+end;
+
+{ The query language: the parts of a date, and the date of today. }
+procedure TPasbernateTests.QueryDates;
+var
+  Moment: TDateTime;
+  Today, After: TDate;
+  Row: TOrmRow;
+begin
+  FWrong := '';
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  NewUnitOfWork();
+  Says('1923:3:9', 'year(b.Author.Born), month(b.Author.Born), day(b.Author.Born)');
+  Says('1923:3:9', 'extract(year from b.Author.Born), extract(month from b.Author.Born), extract(day from b.Author.Born)');
+  Moment := MakeDateTime(MakeDate(2027, 1, 2), MakeTime(3, 4, 5));
+  SaysOf('2027:1:2:3:4:5|', FBooks.CreateQuery('select year(:at), month(:at), day(:at), hour(:at), minute(:at), second(:at) from TBook b')
+    .SetDateTime('at', Moment));
+  SaysOf('2027-01-02:03:04:05|', FBooks.CreateQuery('select extract(date from :at), extract(time from :at) from TBook b').SetDateTime('at', Moment));
+  SaysOf('2027:3:5|', FBooks.CreateQuery('select year(:at), hour(:at), second(:at) from TBook b')
+    .SetInstant('at', MakeInstantUtc(Moment.Date, Moment.Time)));
+  SaysOf('3:4:5|', FBooks.CreateQuery('select hour(:at), minute(:at), second(:at) from TBook b').SetTime('at', Moment.Time));
+  SaysOf('2027-01-02|', FBooks.CreateQuery('select cast(:text as Date) from TBook b').SetText('text', '2027-01-02'));
+  SaysOf('03:04:05:2027-01-02:4|', FBooks.CreateQuery('select cast(:time as Time), extract(date from cast(:at as DateTime)), minute(cast(:at as DateTime)) from TBook b')
+    .SetText('time', '03:04:05').SetText('at', '2027-01-02 03:04:05'));
+  SaysOf('2027-01-02:03:04:05|', FBooks.CreateQuery(
+    'select coalesce(:none, :day), case when b.Pages > 0 then :time else :none end from TBook b')
+    .SetNull('none').SetDate('day', Moment.Date).SetTime('time', Moment.Time));
+  Says('1923-03-09:1923:0', 'cast(b.Author.Born as TDate), year(cast(b.Author.Born as LocalDateTime)), hour(cast(b.Author.Born as TDateTime))');
+  AssertEquals('Calvino', Writers(FAuthors.CreateQuery('from TAuthor a where year(a.Born) = 1923 and a.Born = cast(''1923-03-09'' as Date)')));
+  AssertEquals('Morante, Calvino', Writers(FAuthors.CreateQuery('from TAuthor a where year(a.Born) > :year order by month(a.Born), year(a.Born)').SetInteger('year', 1906)));
+  SaysOf('1900:1|1910:1|1920:1|null:1|', FAuthors.CreateQuery(
+    'select year(a.Born) / 10 * 10, count(*) from TAuthor a group by year(a.Born) / 10 * 10 order by 1 nulls last'));
+  { today: that of the program, in all its names; midnight can pass in the middle }
+  Today := LocalNow(SystemOffset()).Date;
+  Row := FBooks.CreateQuery('select local date, current_date, current date, cast(local datetime as Date), cast(current_timestamp as Date), year(local date), '
+    + 'local time, hour(local datetime) - hour(local time), extract(date from local_datetime) from TBook b').FirstRow();
+  After := LocalNow(SystemOffset()).Date;
+  if DateEquals(Today, After) then
+    AssertEquals(Today.ToString() + ' ' + Today.ToString() + ' ' + Today.ToString() + ' ' + Today.ToString() + ' ' + Today.ToString() + ' '
+      + IntToStr(Today.Year) + ' 0 ' + Today.ToString(),
+      Row.AsText(0) + ' ' + Row.AsText(1) + ' ' + Row.AsText(2) + ' ' + Row.AsText(3) + ' ' + Row.AsText(4) + ' ' + Row.AsText(5) + ' ' + Row.AsText(7)
+      + ' ' + Row.AsText(8));
+  AssertEquals(3, Int(FAuthors.CreateQuery('from TAuthor a where a.Born < local date').Count()));
+  AssertEquals('Calandra', Writers(FAuthors.CreateQuery('from TAuthor a where coalesce(a.Born, local date) >= local date')));
+  SaysOf('3:3|1:1|', FAuthors.CreateQuery('select count(*), count(*) from TAuthor a group by case when a.Born < local date then 1 else 2 end order by 1 desc'));
+  { what is refused }
+  AssertEquals('hql-type: query, column 27: year and a text do not go together', QueryFault('from TBook b where   year(b.Title) = 1'));
+  AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where hour(a.Born) = 1'));
+  AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a.Born < local datetime'));
+  AssertEquals('hql-syntax: query, column 30: expected year, month, day, hour, minute, second, date, time, found «week»',
+    QueryFault('from TBook b where   extract(week from local date) = 1'));
+  AssertEquals('', FWrong);
 end;
 
 procedure TPasbernateTests.QueryJoinsOnSqlite;
