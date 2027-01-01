@@ -139,7 +139,7 @@ type
     FExcluded: TList<String>;
     FCriteria: TList<TOrmCriterion>;
     FOrders: TList<TOrmOrder>;
-    FFetches: TList<String>;
+    FFetches, FLeftJoins: TList<String>;
     FGroups: TList<TOrmExample>;
     function Add(const PropertyName: string; Compare: TOrmCompare; Kind: TOrmKind; const Value: TOrmValue): TOrmExample;
   public
@@ -152,7 +152,11 @@ type
     function IgnoreCase: TOrmExample;
     { A property of the example that must not act as a condition. }
     function Exclude(const PropertyName: string): TOrmExample;
-    { Extra criteria, beyond what the example says. }
+    { Extra criteria, beyond what the example says. A name with dots goes through linked objects (Reference):
+      'Author.Name', 'Author.Country.Name'. As in Hibernate, and by the same rule as the query language, that is
+      an inner join: a row with no linked object is not among the results, in a group of alternatives and in
+      OrderBy too, unless LeftJoin says to keep it. 'Author.Id', and 'Author' alone (its key: WhereNull('Author')),
+      need no join and lose no row. }
     function WhereInteger(const PropertyName: string; Compare: TOrmCompare; Value: Int64): TOrmExample;
     function WhereText(const PropertyName: string; Compare: TOrmCompare; const Value: string): TOrmExample;
     function WhereFloat(const PropertyName: string; Compare: TOrmCompare; Value: Float64): TOrmExample;
@@ -166,12 +170,21 @@ type
     function OrderBy(const PropertyName: string): TOrmExample;
     function OrderByDescending(const PropertyName: string): TOrmExample;
     { A linked object (Reference) to read together with each row, in the same statement: the
-      table is joined and the property is filled. Hibernate's join fetch. }
+      table is joined and the property is filled. Hibernate's join fetch. By itself it loses no row (a left
+      join): who has no linked object comes with nil. }
     function Fetch(const LinkName: string): TOrmExample;
+    { The rows with no such linked object stay: every name of this example that goes through it (criteria, groups,
+      order, what is counted or summed) uses a left join, as with root.join("author", JoinType.LEFT) in Hibernate
+      and "left join b.Author" in the query language. What it has is then NULL. 'Author.Country' keeps the rows
+      without the author and those without the country. It reads nothing by itself (that is Fetch), and changes
+      nothing if no name goes through the link. }
+    function LeftJoin(const LinkPath: string): TOrmExample;
+    function LeftJoins: TList<String>;
     function Fetches: TList<String>;
     { A group of alternatives: at least one of the criteria of Alternatives must hold ("or"); the
       group as a whole is one more condition, in "and" with the rest. Alternatives carries criteria
-      only (and IgnoreCase, for its own texts); with no criteria it adds no condition. }
+      only (and IgnoreCase, for its own texts; LeftJoin goes on the example around it); with no criteria it adds
+      no condition. }
     function AnyOf(Alternatives: TOrmExample): TOrmExample;
     function Groups: TList<TOrmExample>;
     { True if a criterion, here or in a group, goes through a link. }
@@ -218,16 +231,11 @@ type
     function IsList: Boolean;
   end;
 
-  { A linked object a query goes through: its table is joined (left join) under an alias. }
-  TOrmJoin = class
-  public
-    Link: TOrmLink;
-    Related: TOrmPlan;
-    RelatedClass: TOrmClass;
-    Alias: string;
-    { the columns of the linked object are read too, each as alias_column }
-    Fetched: Boolean;
-  end;
+  TOrmHql = class;
+  THqlTable = class;
+
+  { What a name is asked for: a condition, an order, a grouping, a sum. }
+  TOrmUse = (ouCriterion, ouOrder, ouGroup, ouSum);
 
   { Where a property named in a criterion or in an order is: the column, its name as the
     statement writes it (with the alias, when the query joins) and the class it belongs to. }
@@ -237,19 +245,27 @@ type
     SqlName, TypeName: string;
   end;
 
-  { What a query joins. Joined is decided before composing: with no join the statement names
+  { What a query by example joins. Joined is decided before composing: with no join the statement names
     the columns alone, as it always did. }
   TOrmQuery = class
   public
     Joined: Boolean;
-    Joins: TList<TOrmJoin>;
+    { the class of the query (t0), then the linked objects it goes through, as in a written query }
+    Tables: TList<THqlTable>;
+    Aliases: Int;
+    { the links declared with LeftJoin, lowercase, each with those before it ('author', 'author.country'): those of
+      the example, and for the order also those of the DAO's own order }
+    Kept, OrderKept: TList<String>;
+    { the example that gives the order: the one asked for, or the DAO's own order }
+    Order: TOrmExample;
     constructor Create;
     { 't0.' when the query joins, '' otherwise. }
     function MainPrefix: string;
+    { What goes before a column of that table. }
+    function PrefixOf(Table: THqlTable): string;
+    function Keeps(const LinkPath: string; Use: TOrmUse): Boolean;
   end;
 
-  TOrmHql = class;
-  THqlTable = class;
   THqlPiece = class;
 
   { A row of a query that selects values, or several objects, or both (select b.Title, count(*) …,
@@ -382,24 +398,30 @@ type
     procedure ReadThrough(Related: TOrmPlan; RelatedClass: TOrmClass; Link: TOrmLink; Keys: TList<String>;
       Into: TList<TObject>; Owners: TList<String>);
     function ColumnFor(const PropertyName, What: string): TOrmColumn;
-    { The query for an example and an order: it joins if one of the names goes through a link. }
-    function QueryFor(Example: TOrmExample; const FirstProperty: string): TOrmQuery;
-    { Where PropertyName is: a property of the class, or 'Link.Property' through a linked object
-      (one link only), whose table the query then joins. }
-    function TargetFor(Query: TOrmQuery; const PropertyName, What: string): TOrmTarget;
+    { The query for an example and an order: its class, the links to keep, and whether it joins. }
+    function QueryFor(Example: TOrmExample; const OtherProperty: string): TOrmQuery;
+    { True if the name can join a table: it has a dot, or is a linked object. }
+    function MayJoin(const PropertyName: string): Boolean;
+    { Where PropertyName is: a property of the class, one reached through linked objects, whose tables the
+      query then joins, or a linked object, by its key. }
+    function TargetFor(Query: TOrmQuery; const PropertyName, What: string; Use: TOrmUse): TOrmTarget;
     function MainTarget(Query: TOrmQuery; Column: TOrmColumn): TOrmTarget;
-    { The join of the query for a link: the one already there, or a new one. }
-    function JoinFor(Query: TOrmQuery; Link: TOrmLink): TOrmJoin;
+    { The link called LinkName of a class a path goes through: an error if it cannot be crossed. }
+    function LinkToCross(Source: TOrmPlan; const LinkName, What, Path: string): TOrmLink;
+    { Adds to Into the links of Example.LeftJoin. }
+    procedure AddKept(Example: TOrmExample; Into: TList<String>);
+    { The joins of the order for a statement that has none (a count, a sum): the rows it loses are lost there too. }
+    procedure JoinForOrder(Query: TOrmQuery; const FirstProperty: string);
     { The one value of «select Expression(column) as row_value» over the rows of the example. }
     function Aggregate(Example: TOrmExample; const PropertyName, Operation, What: string; Kind: TOrmKind; out Value: TOrmValue): Boolean;
     { The linked object of a fetched join, read from the current row: nil if the row has none. }
-    function Fetched(Join: TOrmJoin; Followed: Boolean): TObject;
+    function Fetched(Join: THqlTable; Followed: Boolean): TObject;
     { ' from table', with the joins of the query. }
     function FromOf(Query: TOrmQuery): string;
     function Condition(Target: TOrmTarget; Compare: TOrmCompare; Kind: TOrmKind; const Value: TOrmValue;
       IgnoreCase: Boolean; Bound: TList<TOrmBound>): string;
     function WhereOf(Query: TOrmQuery; Example: TOrmExample; Bound: TList<TOrmBound>): string;
-    function OrderOf(Query: TOrmQuery; Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean): string;
+    function OrderOf(Query: TOrmQuery; const FirstProperty: string; FirstDescending: Boolean): string;
     procedure Search(Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean; Offset, Limit: Int64;
       Into: TList<TObject>; Followed: Boolean);
     procedure Bind(const Param: string; Entity: TObject; Column: TOrmColumn);
@@ -525,10 +547,14 @@ type
     procedure FindSome(Example: TOrmExample; Offset, Limit: Int64; Into: TList<TObject>);
     { The first one, into Target. False, and Target stays as it is, if there is none. }
     function FindFirst(Example: TOrmExample; Target: TObject): Boolean;
+    { How many rows FindFiltered gives: also those an order through a link loses are not counted. }
     function CountFiltered(Example: TOrmExample): Int64;
-    { Projections: what the rows of an example add up to, without reading them.
+    { The same for FindSorted, with its FirstProperty: the total of a paged table. }
+    function CountSorted(Example: TOrmExample; const FirstProperty: string): Int64;
+    { Projections: what the rows of an example (those FindFiltered gives) add up to, without reading them.
       CountBy: how many rows for each value of a property (or of 'Link.Property'), the rows
-      without a value first, then in the order of the value.
+      without a value first, then in the order of the value; by a linked object ('Author'), for each key.
+      With 'Link.Property' the rows with no linked object are not counted, unless LeftJoin keeps them.
       SumOf: the sum of an integer property; SumFloatOf: of a number, integer or not. Zero when
       no row is found. }
     procedure CountBy(Example: TOrmExample; const PropertyName: string; Into: TList<TOrmCount>);
@@ -638,7 +664,7 @@ type
     function Unwritten: string;
   end;
 
-  { A table of a written query: the one of the class, or one reached through a link. }
+  { A table of a query: the one of the class, or one reached through a link. }
   THqlTable = class
   public
     { Alias: the one of the SQL (t0, t1); Name: the one of the query, lowercase ('' if none);
@@ -1911,7 +1937,10 @@ end;
 constructor TOrmQuery.Create;
 begin
   Joined := False;
-  Joins := TList<TOrmJoin>.Create();
+  Tables := TList<THqlTable>.Create();
+  Aliases := 1;
+  Kept := TList<String>.Create();
+  OrderKept := TList<String>.Create();
 end;
 
 function TOrmQuery.MainPrefix: string;
@@ -1922,25 +1951,166 @@ begin
     Result := '';
 end;
 
-function TOrmDao.QueryFor(Example: TOrmExample; const FirstProperty: string): TOrmQuery;
+function TOrmQuery.PrefixOf(Table: THqlTable): string;
+begin
+  if Table = Tables[0] then
+    Result := MainPrefix()
+  else
+    Result := Table.Alias + '.';
+end;
+
+function TOrmQuery.Keeps(const LinkPath: string; Use: TOrmUse): Boolean;
+begin
+  if Use = ouOrder then
+    Result := OrderKept.IndexOf(LowerCase(LinkPath)) >= 0
+  else
+    Result := Kept.IndexOf(LowerCase(LinkPath)) >= 0;
+end;
+
+{ The names of a path: 'Author.Country.Name' gives three. }
+function PathNames(const Path: string): TList<String>;
+var
+  Rest: string;
+  Dot: Int;
+begin
+  Result := TList<String>.Create();
+  Rest := Path;
+  Dot := Pos('.', Rest);
+  while Dot >= 0 do
+  begin
+    Result.Add(Copy(Rest, 0, Dot));
+    Rest := Copy(Rest, Dot + 1, Length(Rest) - Dot - 1);
+    Dot := Pos('.', Rest);
+  end;
+  Result.Add(Rest);
+end;
+
+{ A property with a column, by its name; 'id' is the key whatever its name. }
+function NamedColumn(Plan: TOrmPlan; const Name: string): TOrmColumn;
+begin
+  Result := Plan.ColumnOf(Name);
+  if (Result = nil) and (LowerCase(Name) = 'id') then
+    Result := Plan.Key;
+end;
+
+{ Where a link of a path with dots leads, joined if it was not: with an inner join, as in HQL, or, with
+  KeepRows, with one that loses no row of the owner. The one rule of the written queries and of the criteria.
+  Aliases: the number of the next alias. }
+function JoinedTable(Tables: TList<THqlTable>; Parent: THqlTable; Link: TOrmLink; KeepRows: Boolean; var Aliases: Int): THqlTable;
+const
+  LeftWord = ' left join ';
 var
   Index: Int;
-  Wanted: TOrmExample;
+  Path, Word: string;
+  RelatedClass: TOrmClass;
+begin
+  Path := Parent.Alias + '.' + Link.Nested.LowerName;
+  for Index := 0 to Tables.Count - 1 do
+    if (Tables[Index].Path = Path) and not Tables[Index].IsLeft then
+      Exit(Tables[Index]);
+  for Index := 0 to Tables.Count - 1 do
+    if Tables[Index].Path = Path then
+    begin
+      if KeepRows then
+        Exit(Tables[Index]);
+      { joined for a path that loses no row, and now for one that does: one join, the inner one. A "left join"
+        written in the query stays what it says, and the path has a join of its own }
+      if not Tables[Index].Declared then
+      begin
+        Result := Tables[Index];
+        Result.JoinSql := ' join ' + Copy(Result.JoinSql, Length(LeftWord), Length(Result.JoinSql) - Length(LeftWord));
+        Result.IsLeft := False;
+        Result.MayMiss := False;
+        Exit;
+      end;
+    end;
+  Result := THqlTable.Create();
+  Result.Path := Path;
+  Result.Name := '';
+  Result.Alias := 't' + IntToStr(Aliases);
+  Aliases := Aliases + 1;
+  Result.Plan := RelatedPlan(Parent.Plan, Link, RelatedClass);
+  Result.RelatedClass := RelatedClass;
+  Result.Parent := Parent;
+  Result.Link := Link;
+  Result.Fetched := False;
+  Result.MayMiss := KeepRows;
+  Result.IsLeft := KeepRows;
+  Result.Many := Parent.Many;
+  Word := ' join ';
+  if KeepRows then
+    Word := LeftWord;
+  Result.JoinSql := Word + Result.Plan.Table + ' ' + Result.Alias + ' on ' + Result.Alias + '.' + Result.Plan.Key.Column
+    + ' = ' + Parent.Alias + '.' + Parent.Plan.ColumnOf(Link.By).Column + OrmAndFilter(Result.Plan, Result.Alias + '.');
+  Tables.Add(Result);
+end;
+
+function TOrmDao.MayJoin(const PropertyName: string): Boolean;
+begin
+  Result := (Pos('.', PropertyName) >= 0) or ((Plan().ColumnOf(PropertyName) = nil) and (Plan().LinkOf(PropertyName) <> nil));
+end;
+
+function TOrmDao.LinkToCross(Source: TOrmPlan; const LinkName, What, Path: string): TOrmLink;
+begin
+  Result := Source.LinkOf(LinkName);
+  if Result = nil then
+    raise OrmFault('path-no-link', [Title(), What, Path, Source.TypeName, LinkName]);
+  if Result.IsList then
+    raise OrmFault('path-through-list', [Title(), What, Path, LinkName]);
+end;
+
+procedure TOrmDao.AddKept(Example: TOrmExample; Into: TList<String>);
+var
+  Index, Step: Int;
+  Names: TList<String>;
+  Source: TOrmPlan;
+  RelatedClass: TOrmClass;
+  LinkPath: string;
+begin
+  for Index := 0 to Example.LeftJoins().Count - 1 do
+  begin
+    Names := PathNames(Example.LeftJoins()[Index]);
+    Source := Plan();
+    LinkPath := '';
+    for Step := 0 to Names.Count - 1 do
+    begin
+      Source := RelatedPlan(Source, LinkToCross(Source, Names[Step], 'LeftJoin', Example.LeftJoins()[Index]), RelatedClass);
+      if Step > 0 then
+        LinkPath := LinkPath + '.';
+      LinkPath := LinkPath + LowerCase(Names[Step]);
+      if Into.IndexOf(LinkPath) < 0 then
+        Into.Add(LinkPath);
+    end;
+  end;
+end;
+
+function TOrmDao.QueryFor(Example: TOrmExample; const OtherProperty: string): TOrmQuery;
+var
+  Index: Int;
+  Main: THqlTable;
 begin
   Result := TOrmQuery.Create();
-  Result.Joined := Pos('.', FirstProperty) >= 0;
-  Wanted := Example;
-  if (Wanted <> nil) and (Wanted.Fetches().Count > 0) then
-    Result.Joined := True;
-  if (Wanted <> nil) and Wanted.NamesLinks() then
-    Result.Joined := True;
-  if (Wanted = nil) or (Wanted.Orders().Count = 0) then
+  Main := THqlTable.Create();
+  Main.Alias := 't0';
+  Main.Plan := Plan();
+  Result.Tables.Add(Main);
+  Result.Joined := MayJoin(OtherProperty);
+  if Example <> nil then
   begin
-    Wanted := TOrmExample.Create(nil);
-    DefaultOrder(Wanted);
+    if (Example.Fetches().Count > 0) or Example.NamesLinks() then
+      Result.Joined := True;
+    AddKept(Example, Result.Kept);
+    AddKept(Example, Result.OrderKept);
   end;
-  for Index := 0 to Wanted.Orders().Count - 1 do
-    if Pos('.', Wanted.Orders()[Index].PropertyName) >= 0 then
+  Result.Order := Example;
+  if (Example = nil) or (Example.Orders().Count = 0) then
+  begin
+    Result.Order := TOrmExample.Create(nil);
+    DefaultOrder(Result.Order);
+    AddKept(Result.Order, Result.OrderKept);
+  end;
+  for Index := 0 to Result.Order.Orders().Count - 1 do
+    if MayJoin(Result.Order.Orders()[Index].PropertyName) then
       Result.Joined := True;
 end;
 
@@ -1952,86 +2122,124 @@ begin
   Result.TypeName := Plan().TypeName;
 end;
 
-function TOrmDao.TargetFor(Query: TOrmQuery; const PropertyName, What: string): TOrmTarget;
+function TOrmDao.TargetFor(Query: TOrmQuery; const PropertyName, What: string; Use: TOrmUse): TOrmTarget;
 var
-  Dot: Int;
-  LinkName, Rest: string;
+  Names: TList<String>;
+  Step, Last: Int;
+  LinkPath: string;
+  Current: THqlTable;
   Link: TOrmLink;
-  Join: TOrmJoin;
+  Related: TOrmPlan;
+  RelatedClass: TOrmClass;
+
+  { The key of what the link leads to is the column of the link: no join. }
+  procedure TakeLinkColumn;
+  begin
+    Result.Column := Related.Key;
+    Result.SqlName := Query.PrefixOf(Current) + Current.Plan.ColumnOf(Link.By).Column;
+    Result.TypeName := Related.TypeName;
+  end;
+
 begin
-  Dot := Pos('.', PropertyName);
-  if Dot < 0 then
-    Exit(MainTarget(Query, ColumnFor(PropertyName, What)));
-  LinkName := Copy(PropertyName, 0, Dot);
-  Rest := Copy(PropertyName, Dot + 1, Length(PropertyName) - Dot - 1);
-  if Pos('.', Rest) >= 0 then
-    raise OrmFault('path-too-deep', [Title(), What, PropertyName]);
-  Link := Plan().LinkOf(LinkName);
-  if Link = nil then
-    raise OrmFault('path-no-link', [Title(), What, PropertyName, Plan().TypeName, LinkName]);
-  if Link.IsList then
-    raise OrmFault('path-through-list', [Title(), What, PropertyName, LinkName]);
-  Join := JoinFor(Query, Link);
+  Names := PathNames(PropertyName);
+  Last := Names.Count - 1;
+  Current := Query.Tables[0];
+  LinkPath := '';
   Result := TOrmTarget.Create();
-  Result.Column := Join.Related.ColumnOf(Rest);
+  for Step := 0 to Last - 1 do
+  begin
+    Link := LinkToCross(Current.Plan, Names[Step], What, PropertyName);
+    if Step = Last - 1 then
+    begin
+      Related := RelatedPlan(Current.Plan, Link, RelatedClass);
+      if NamedColumn(Related, Names[Last]) = Related.Key then
+      begin
+        TakeLinkColumn();
+        Exit;
+      end;
+    end;
+    if Step > 0 then
+      LinkPath := LinkPath + '.';
+    LinkPath := LinkPath + Names[Step];
+    Current := JoinedTable(Query.Tables, Current, Link, Query.Keeps(LinkPath, Use), Query.Aliases);
+  end;
+  Result.Column := NamedColumn(Current.Plan, Names[Last]);
   if Result.Column = nil then
-    raise OrmFault('no-column-for', [Title(), What, Join.Related.TypeName, Rest]);
-  Result.SqlName := OrmColumnSql(Result.Column, Join.Alias + '.');
-  Result.TypeName := Join.Related.TypeName;
+  begin
+    { a linked object stands for its key, but there is nothing to sum in a key }
+    Link := Current.Plan.LinkOf(Names[Last]);
+    if (Link = nil) or Link.IsList or (Use = ouSum) then
+      raise OrmFault('no-column-for', [Title(), What, Current.Plan.TypeName, Names[Last]]);
+    Related := RelatedPlan(Current.Plan, Link, RelatedClass);
+    if Use = ouCriterion then
+    begin
+      TakeLinkColumn();
+      Exit;
+    end;
+    { ordered or grouped by: those with no such object have a place too, as in the query language }
+    Current := JoinedTable(Query.Tables, Current, Link, True, Query.Aliases);
+    Result.Column := Related.Key;
+  end;
+  Result.SqlName := OrmColumnSql(Result.Column, Query.PrefixOf(Current));
+  Result.TypeName := Current.Plan.TypeName;
 end;
 
-function TOrmDao.JoinFor(Query: TOrmQuery; Link: TOrmLink): TOrmJoin;
+procedure TOrmDao.JoinForOrder(Query: TOrmQuery; const FirstProperty: string);
 var
   Index: Int;
+
+  procedure JoinFor(const PropertyName: string);
+  var
+    Names: TList<String>;
+    Dot: Int;
+  begin
+    if Pos('.', PropertyName) < 0 then
+      Exit;
+    { what LeftJoin keeps loses nothing: a count does without it }
+    Names := PathNames(PropertyName);
+    Dot := Length(PropertyName) - Length(Names[Names.Count - 1]) - 1;
+    if not Query.Keeps(Copy(PropertyName, 0, Dot), ouOrder) then
+      TargetFor(Query, PropertyName, OrmFaultText('word-order', ['']), ouOrder);
+  end;
+
 begin
-  for Index := 0 to Query.Joins.Count - 1 do
-    if Query.Joins[Index].Link = Link then
-      Exit(Query.Joins[Index]);
-  Result := TOrmJoin.Create();
-  Result.Link := Link;
-  Result.Related := RelatedPlan(Plan(), Link, Result.RelatedClass);
-  Result.Alias := 't' + IntToStr(Query.Joins.Count + 1);
-  Result.Fetched := False;
-  Query.Joins.Add(Result);
+  JoinFor(FirstProperty);
+  for Index := 0 to Query.Order.Orders().Count - 1 do
+    JoinFor(Query.Order.Orders()[Index].PropertyName);
 end;
 
-function TOrmDao.Fetched(Join: TOrmJoin; Followed: Boolean): TObject;
+function TOrmDao.Fetched(Join: THqlTable; Followed: Boolean): TObject;
 var
   Index: Int;
   Value: TOrmValue;
   Column: TOrmColumn;
 begin
   Result := nil;
-  if not Db().Read(Join.Alias + '_' + Join.Related.Key.Column, Join.Related.Key.Prop.Kind, Value)
-      or (OrmKeyText(Join.Related.Key.Prop.Kind, Value) = '') then
+  if not Db().Read(Join.Alias + '_' + Join.Plan.Key.Column, Join.Plan.Key.Prop.Kind, Value)
+      or (OrmKeyText(Join.Plan.Key.Prop.Kind, Value) = '') then
     Exit;
   Result := Join.RelatedClass.NewObject();
-  for Index := 0 to Join.Related.Columns.Count - 1 do
+  for Index := 0 to Join.Plan.Columns.Count - 1 do
   begin
-    Column := Join.Related.Columns[Index];
+    Column := Join.Plan.Columns[Index];
     if ReadColumn(Db(), Join.Alias + '_' + Column.Column, Column, Value) then
       OrmStore(Result, Column.Prop, Value);
   end;
   { a managed row receives the linked object the session manages }
   if Followed then
-    Result := Adopt(Join.Related, Result);
+    Result := Adopt(Join.Plan, Result);
 end;
 
 function TOrmDao.FromOf(Query: TOrmQuery): string;
 var
   Index: Int;
-  Join: TOrmJoin;
 begin
   Result := ' from ' + Plan().Table;
   if not Query.Joined then
     Exit;
   Result := Result + ' t0';
-  for Index := 0 to Query.Joins.Count - 1 do
-  begin
-    Join := Query.Joins[Index];
-    Result := Result + ' left join ' + Join.Related.Table + ' ' + Join.Alias + ' on ' + Join.Alias + '.' + Join.Related.Key.Column
-      + ' = t0.' + ColumnFor(Join.Link.By, Join.Link.Nested.Name).Column + OrmAndFilter(Join.Related, Join.Alias + '.');
-  end;
+  for Index := 1 to Query.Tables.Count - 1 do
+    Result := Result + Query.Tables[Index].JoinSql;
 end;
 
 function TOrmDao.Condition(Target: TOrmTarget; Compare: TOrmCompare; Kind: TOrmKind; const Value: TOrmValue;
@@ -2112,7 +2320,7 @@ begin
   begin
     NeedSameClass(Example.Sample(), 'FindFiltered');
     for Index := 0 to Example.Criteria().Count - 1 do
-      TargetFor(Query, Example.Criteria()[Index].PropertyName, OrmFaultText('word-criterion', ['']));
+      TargetFor(Query, Example.Criteria()[Index].PropertyName, OrmFaultText('word-criterion', ['']), ouCriterion);
     if KeyOf(Example.Sample()) <> '' then
       { an example with the key searches for that row: the rest of the example does not count }
       Parts.Add(Condition(MainTarget(Query, Plan().Key), ocEqual, Plan().Key.Prop.Kind,
@@ -2154,13 +2362,14 @@ begin
   for Index := 0 to Example.Criteria().Count - 1 do
   begin
     Criterion := Example.Criteria()[Index];
-    Parts.Add(Condition(TargetFor(Query, Criterion.PropertyName, OrmFaultText('word-criterion', [''])), Criterion.Compare, Criterion.Kind, Criterion.Value,
+    Parts.Add(Condition(TargetFor(Query, Criterion.PropertyName, OrmFaultText('word-criterion', ['']), ouCriterion), Criterion.Compare, Criterion.Kind, Criterion.Value,
       Example.IsIgnoreCase(), Bound));
   end;
   for Index := 0 to Example.Groups().Count - 1 do
   begin
     Group := Example.Groups()[Index];
-    if (Group.Sample() <> nil) or (Group.Orders().Count > 0) or (Group.Fetches().Count > 0) or (Group.Groups().Count > 0) then
+    if (Group.Sample() <> nil) or (Group.Orders().Count > 0) or (Group.Fetches().Count > 0) or (Group.Groups().Count > 0)
+      or (Group.LeftJoins().Count > 0) then
       raise OrmFault('group-only-criteria', [Title()]);
     Alternatives := '';
     for Inner := 0 to Group.Criteria().Count - 1 do
@@ -2168,7 +2377,7 @@ begin
       Criterion := Group.Criteria()[Inner];
       if Alternatives <> '' then
         Alternatives := Alternatives + ' or ';
-      Alternatives := Alternatives + Condition(TargetFor(Query, Criterion.PropertyName, OrmFaultText('word-criterion', [''])),
+      Alternatives := Alternatives + Condition(TargetFor(Query, Criterion.PropertyName, OrmFaultText('word-criterion', ['']), ouCriterion),
         Criterion.Compare, Criterion.Kind, Criterion.Value, Example.IsIgnoreCase() or Group.IsIgnoreCase(), Bound);
     end;
     if Alternatives <> '' then
@@ -2183,10 +2392,9 @@ end;
 
 { ' order by …': first the column asked for from outside (a table), then the order of the example
   or that of the DAO, the key last. }
-function TOrmDao.OrderOf(Query: TOrmQuery; Example: TOrmExample; const FirstProperty: string; FirstDescending: Boolean): string;
+function TOrmDao.OrderOf(Query: TOrmQuery; const FirstProperty: string; FirstDescending: Boolean): string;
 var
   Index: Int;
-  Wanted: TOrmExample;
   Seen: TList<String>;
 
   procedure Append(Found: TOrmTarget; Descending: Boolean);
@@ -2205,15 +2413,10 @@ begin
   Result := '';
   Seen := TList<String>.Create();
   if FirstProperty <> '' then
-    Append(TargetFor(Query, FirstProperty, OrmFaultText('word-order', [''])), FirstDescending);
-  Wanted := Example;
-  if (Wanted = nil) or (Wanted.Orders().Count = 0) then
-  begin
-    Wanted := TOrmExample.Create(nil);
-    DefaultOrder(Wanted);
-  end;
-  for Index := 0 to Wanted.Orders().Count - 1 do
-    Append(TargetFor(Query, Wanted.Orders()[Index].PropertyName, OrmFaultText('word-order', [''])), Wanted.Orders()[Index].Descending);
+    Append(TargetFor(Query, FirstProperty, OrmFaultText('word-order', ['']), ouOrder), FirstDescending);
+  for Index := 0 to Query.Order.Orders().Count - 1 do
+    Append(TargetFor(Query, Query.Order.Orders()[Index].PropertyName, OrmFaultText('word-order', ['']), ouOrder),
+      Query.Order.Orders()[Index].Descending);
   Append(MainTarget(Query, Plan().Key), False);
   Result := ' order by ' + Result;
 end;
@@ -2227,7 +2430,7 @@ var
   Query: TOrmQuery;
   Entity, Linked: TObject;
   Waiting: TOrmTracked;
-  Join: TOrmJoin;
+  Join: THqlTable;
   OwnClass: TOrmClass;
   Inner: Int;
   Together: TList<String>;
@@ -2241,20 +2444,21 @@ begin
   Query := QueryFor(Example, FirstProperty);
   { conditions and order first: they say which tables are joined }
   Conditions := WhereOf(Query, Example, Bound);
-  Order := OrderOf(Query, Example, FirstProperty, FirstDescending);
+  Order := OrderOf(Query, FirstProperty, FirstDescending);
+  { a fetched object by itself loses no row; a criterion or an order through the same link does, and it is one join }
   if Example <> nil then
     for Index := 0 to Example.Fetches().Count - 1 do
-      JoinFor(Query, LinkFor(Example.Fetches()[Index], 'Fetch', False)).Fetched := True;
+      JoinedTable(Query.Tables, Query.Tables[0], LinkFor(Example.Fetches()[Index], 'Fetch', False), True, Query.Aliases).Fetched := True;
   OwnClass := OrmClassNamed(Plan().TypeName);
   Selected := OrmSelectList(Plan(), '', '');
   if Query.Joined then
   begin
     Selected := OrmSelectList(Plan(), 't0.', '');
-    for Index := 0 to Query.Joins.Count - 1 do
+    for Index := 1 to Query.Tables.Count - 1 do
     begin
-      Join := Query.Joins[Index];
+      Join := Query.Tables[Index];
       if Join.Fetched then
-        Selected := Selected + ', ' + OrmSelectList(Join.Related, Join.Alias + '.', Join.Alias + '_');
+        Selected := Selected + ', ' + OrmSelectList(Join.Plan, Join.Alias + '.', Join.Alias + '_');
     end;
   end;
   Sql := 'select ' + Selected + FromOf(Query) + Conditions + Order;
@@ -2288,15 +2492,15 @@ begin
         Waiting.Batch := Together;
         Together.Add(Waiting.Key);
       end;
-      for Index := 0 to Query.Joins.Count - 1 do
+      for Index := 1 to Query.Tables.Count - 1 do
       begin
-        Join := Query.Joins[Index];
+        Join := Query.Tables[Index];
         if not Join.Fetched then
           Continue;
         Linked := Fetched(Join, Followed);
         { an object the session already had may have changed its link since: it keeps what it has }
         if (Linked <> nil) and (OrmKeyOf(Entity, ColumnFor(Join.Link.By, Join.Link.Nested.Name))
-          = OrmKeyOf(Linked, Join.Related.Key)) then
+          = OrmKeyOf(Linked, Join.Plan.Key)) then
           OwnClass.SetChild(Entity, Join.Link.Nested.LowerName, Linked);
       end;
       Into.Add(Entity);
@@ -2842,51 +3046,8 @@ begin
 end;
 
 function TOrmHql.TableFor(Parent: THqlTable; Link: TOrmLink; KeepRows: Boolean): THqlTable;
-const
-  LeftWord = ' left join ';
-var
-  Index: Int;
-  Path, Word: string;
-  RelatedClass: TOrmClass;
 begin
-  Path := Parent.Alias + '.' + Link.Nested.LowerName;
-  for Index := 0 to FTables.Count - 1 do
-    if (FTables[Index].Path = Path) and not FTables[Index].IsLeft then
-      Exit(FTables[Index]);
-  for Index := 0 to FTables.Count - 1 do
-    if FTables[Index].Path = Path then
-    begin
-      if KeepRows then
-        Exit(FTables[Index]);
-      { joined for a path that loses no row, and now for one that does: one join, the inner one. A "left join"
-        written in the query stays what it says, and the path has a join of its own }
-      if not FTables[Index].Declared then
-      begin
-        Result := FTables[Index];
-        Result.JoinSql := ' join ' + Copy(Result.JoinSql, Length(LeftWord), Length(Result.JoinSql) - Length(LeftWord));
-        Result.IsLeft := False;
-        Result.MayMiss := False;
-        Exit;
-      end;
-    end;
-  Result := THqlTable.Create();
-  Result.Path := Path;
-  Result.Name := '';
-  Result.Alias := NewAlias();
-  Result.Plan := RelatedPlan(Parent.Plan, Link, RelatedClass);
-  Result.RelatedClass := RelatedClass;
-  Result.Parent := Parent;
-  Result.Link := Link;
-  Result.Fetched := False;
-  Result.MayMiss := KeepRows;
-  Result.IsLeft := KeepRows;
-  Result.Many := Parent.Many;
-  Word := ' join ';
-  if KeepRows then
-    Word := LeftWord;
-  Result.JoinSql := Word + Result.Plan.Table + ' ' + Result.Alias + ' on ' + Result.Alias + '.' + Result.Plan.Key.Column
-    + ' = ' + Parent.Alias + '.' + Parent.Plan.ColumnOf(Link.By).Column + OrmAndFilter(Result.Plan, Result.Alias + '.');
-  FTables.Add(Result);
+  Result := JoinedTable(FTables, Parent, Link, KeepRows, FAliases);
 end;
 
 function TOrmHql.NewAlias: string;
@@ -4490,9 +4651,7 @@ begin
   while True do
   begin
     Name := Node.Names[Index];
-    Column := Current.Plan.ColumnOf(Name);
-    if (Column = nil) and (LowerCase(Name) = 'id') then
-      Column := Current.Plan.Key;
+    Column := NamedColumn(Current.Plan, Name);
     if Column <> nil then
     begin
       if Index < Node.Names.Count - 1 then
@@ -4524,9 +4683,7 @@ begin
     begin
       { the key of the linked object is the column of the link: no join }
       Related := RelatedPlan(Current.Plan, Link, RelatedClass);
-      KeyColumn := Related.ColumnOf(Node.Names[Index + 1]);
-      if (KeyColumn = nil) and (LowerCase(Node.Names[Index + 1]) = 'id') then
-        KeyColumn := Related.Key;
+      KeyColumn := NamedColumn(Related, Node.Names[Index + 1]);
       if KeyColumn = Related.Key then
       begin
         Result.Sql := LinkKeySql(Current, Link, Related);
@@ -6648,6 +6805,11 @@ begin
 end;
 
 function TOrmDao.CountFiltered(Example: TOrmExample): Int64;
+begin
+  Result := CountSorted(Example, '');
+end;
+
+function TOrmDao.CountSorted(Example: TOrmExample; const FirstProperty: string): Int64;
 var
   Bound: TList<TOrmBound>;
   Index: Int;
@@ -6656,10 +6818,9 @@ var
 begin
   Result := 0;
   Bound := TList<TOrmBound>.Create();
-  { the order does not count here: only the criteria can ask for a join }
-  Query := TOrmQuery.Create();
-  Query.Joined := (Example <> nil) and Example.NamesLinks();
+  Query := QueryFor(Example, FirstProperty);
   Conditions := WhereOf(Query, Example, Bound);
+  JoinForOrder(Query, FirstProperty);
   try
     PrepareSql(Db(), Plan().Database, 'select count(*) as row_count' + FromOf(Query) + Conditions);
     for Index := 0 to Bound.Count - 1 do
@@ -6684,10 +6845,10 @@ var
   Row: TOrmCount;
 begin
   Bound := TList<TOrmBound>.Create();
-  Query := TOrmQuery.Create();
-  Query.Joined := ((Example <> nil) and Example.NamesLinks()) or (Pos('.', PropertyName) >= 0);
+  Query := QueryFor(Example, PropertyName);
   Conditions := WhereOf(Query, Example, Bound);
-  Target := TargetFor(Query, PropertyName, OrmFaultText('word-group', ['']));
+  JoinForOrder(Query, '');
+  Target := TargetFor(Query, PropertyName, OrmFaultText('word-group', ['']), ouGroup);
   try
     { the rows without a value first, on every database }
     PrepareSql(Db(), Plan().Database, 'select ' + Target.SqlName + ' as group_value, count(*) as row_count' + FromOf(Query) + Conditions
@@ -6722,10 +6883,10 @@ var
 begin
   Result := False;
   Bound := TList<TOrmBound>.Create();
-  Query := TOrmQuery.Create();
-  Query.Joined := ((Example <> nil) and Example.NamesLinks()) or (Pos('.', PropertyName) >= 0);
+  Query := QueryFor(Example, PropertyName);
   Conditions := WhereOf(Query, Example, Bound);
-  Target := TargetFor(Query, PropertyName, What);
+  JoinForOrder(Query, '');
+  Target := TargetFor(Query, PropertyName, What, ouSum);
   if (Target.Column.Prop.Kind <> okInteger) and ((Kind = okInteger) or (Target.Column.Prop.Kind <> okFloat)) then
     raise OrmFault('sum-not-number', [Title(), What, Target.Column.Prop.Name, Target.TypeName]);
   try
@@ -6776,6 +6937,7 @@ begin
   FCriteria := TList<TOrmCriterion>.Create();
   FOrders := TList<TOrmOrder>.Create();
   FFetches := TList<String>.Create();
+  FLeftJoins := TList<String>.Create();
   FGroups := TList<TOrmExample>.Create();
 end;
 
@@ -6788,6 +6950,17 @@ end;
 function TOrmExample.Fetches: TList<String>;
 begin
   Result := FFetches;
+end;
+
+function TOrmExample.LeftJoin(const LinkPath: string): TOrmExample;
+begin
+  FLeftJoins.Add(LinkPath);
+  Result := Self;
+end;
+
+function TOrmExample.LeftJoins: TList<String>;
+begin
+  Result := FLeftJoins;
 end;
 
 function TOrmExample.AnyOf(Alternatives: TOrmExample): TOrmExample;

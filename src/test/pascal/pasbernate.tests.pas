@@ -150,6 +150,14 @@ type
     function NewEntity: TObject; override;
   end;
 
+  { Books in the order of their authors, when the caller asks for no order; Keep: with those that have none. }
+  TBooksByAuthorDao = class(TBookDao)
+  protected
+    procedure DefaultOrder(Into: TOrmExample); override;
+  public
+    Keep: Boolean;
+  end;
+
   TCountryDao = class(TOrmDao)
   protected
     function NewEntity: TObject; override;
@@ -248,6 +256,10 @@ type
     procedure QueryTuples;
     procedure QueryThrough;
     procedure ImplicitJoins;
+    { the books an example gives, by every road: all, counted, in pages }
+    function Agreed(Example: TOrmExample): string;
+    function Grouped(Example: TOrmExample; const PropertyName: string): string;
+    procedure CriteriaJoins;
     procedure QueryTogether;
     procedure Tries(const Expected, Text: string);
     procedure BulkWork;
@@ -311,6 +323,7 @@ type
     procedure QueryTuplesOnSqlite;
     procedure QueryThroughOnSqlite;
     procedure ImplicitJoinsOnSqlite;
+    procedure CriteriaJoinsOnSqlite;
     procedure QueryTogetherOnSqlite;
     procedure QueryValuesOnSqlite;
     procedure TheSessionOnSqlite;
@@ -1265,10 +1278,9 @@ begin
   Found := TList<TObject>.Create();
   FBooks.FindFiltered(TOrmExample.Create(nil).IgnoreCase().WhereText('Author.Name', ocStartsWith, 'cal'), Found);
   AssertEquals('Marcovaldo, Il barone rampante', Names(Found));
-  { a left join: the book with no author is there, and can be asked for }
-  Found := TList<TObject>.Create();
-  FBooks.FindFiltered(TOrmExample.Create(nil).WhereNull('Author.Name'), Found);
-  AssertEquals('Anonymous', Names(Found));
+  { an inner join: the book with no author is not there; with LeftJoin it is, and can be asked for }
+  AssertEquals('', Shown(TOrmExample.Create(nil).WhereNull('Author.Name')));
+  AssertEquals('Anonymous', Shown(TOrmExample.Create(nil).LeftJoin('Author').WhereNull('Author.Name')));
   AssertEquals(3, Int(FBooks.CountFiltered(TOrmExample.Create(nil).WhereNotNull('Author.Name'))));
   AssertEquals(1, Int(FBooks.CountFiltered(TOrmExample.Create(nil).WhereFloat('Author.Rating', ocGreater, 4.6))));
   { the order through the link, then a column of the book; two names, one join }
@@ -1327,13 +1339,19 @@ begin
     .AnyOf(TOrmExample.Create(nil).WhereInteger('Pages', ocLess, 300).WhereNull('Author.Name'))
     .AnyOf(TOrmExample.Create(nil)), Found);
   AssertEquals('Il barone rampante', Names(Found));
-  AssertEquals(3, Int(FBooks.CountFiltered(TOrmExample.Create(nil)
+  AssertEquals(2, Int(FBooks.CountFiltered(TOrmExample.Create(nil)
     .AnyOf(TOrmExample.Create(nil).WhereInteger('Pages', ocLess, 100).WhereText('Author.Name', ocEqual, 'Calvino')))));
-  AssertEquals('group-only-criteria: TBookDao: a group of alternatives (AnyOf) carries criteria only: no sample, order, Fetch or group inside',
+  AssertEquals(3, Int(FBooks.CountFiltered(TOrmExample.Create(nil).LeftJoin('Author')
+    .AnyOf(TOrmExample.Create(nil).WhereInteger('Pages', ocLess, 100).WhereText('Author.Name', ocEqual, 'Calvino')))));
+  AssertEquals('group-only-criteria: TBookDao: a group of alternatives (AnyOf) carries criteria only: no sample, order, Fetch, LeftJoin or group inside',
     BookFault(TOrmExample.Create(nil).AnyOf(TOrmExample.Create(nil).OrderBy('Title'))));
-  { projections: how many books for each author, the books with no author first }
+  { projections: how many books for each author, the books with no author, if they are kept, first }
   Counts := TList<TOrmCount>.Create();
   FBooks.CountBy(nil, 'Author.Name', Counts);
+  AssertEquals(2, Counts.Count);
+  AssertEquals('Calvino=2', Counts[0].Text() + '=' + IntToStr(Counts[0].Count));
+  Counts := TList<TOrmCount>.Create();
+  FBooks.CountBy(TOrmExample.Create(nil).LeftJoin('Author'), 'Author.Name', Counts);
   Message := '';
   for Index := 0 to Counts.Count - 1 do
     if Counts[Index].IsNull then
@@ -1379,7 +1397,7 @@ begin
   end;
   AssertEquals('no-reference-declared', Copy(Message, 0, 21));
   { what is refused }
-  AssertEquals('path-too-deep: TBookDao: criterion: «Author.Books.Title» goes through more than one link: only one is followed',
+  AssertEquals('path-through-list: TBookDao: criterion: «Author.Books.Title» goes through the list «Books»: only a linked object (Reference) can be crossed',
     BookFault(TOrmExample.Create(nil).WhereText('Author.Books.Title', ocEqual, 'x')));
   AssertEquals('path-no-link: TBookDao: criterion: «Writer.Name»: the class TBook has no linked object «Writer» (declare it with Reference)',
     BookFault(TOrmExample.Create(nil).WhereText('Writer.Name', ocEqual, 'x')));
@@ -2180,6 +2198,8 @@ begin
   QueryThrough();
   Open(Address);
   ImplicitJoins();
+  Open(Address);
+  CriteriaJoins();
   Open(Address);
   QueryTogether();
   Open(Address);
@@ -5541,11 +5561,11 @@ begin
     + ' and a.Rating > 4');
   { queries put together }
   Tries('Buzzati|Calvino|Morante|', 'select b.Author.Name from TBook b union select b.Author.Name from TBook b where b.Pages > 20 order by 1');
-  { the criteria of the DAO keep the rows }
+  { the criteria of the DAO do the same (see CriteriaJoins) }
   AssertEquals('', FWrong);
-  AssertEquals('Anonimo, Apocrifo', Shown(TOrmExample.Create(nil).WhereNull('Author.Name').OrderBy('Title')));
-  AssertEquals(6, Int(FBooks.CountFiltered(TOrmExample.Create(nil).OrderBy('Author.Name'))));
-  AssertEquals('La storia, Il deserto, Apocrifo', Shown(TOrmExample.Create(nil).AnyOf(
+  AssertEquals('', Shown(TOrmExample.Create(nil).WhereNull('Author.Name').OrderBy('Title')));
+  AssertEquals(4, Int(FBooks.CountFiltered(TOrmExample.Create(nil).OrderBy('Author.Name'))));
+  AssertEquals('La storia, Il deserto', Shown(TOrmExample.Create(nil).AnyOf(
     TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Morante').WhereInteger('Pages', ocGreaterOrEqual, 40)).OrderBy('Id')));
   { how many: Count, List and the pages agree }
   AssertEquals(4, Int(FBooks.CreateQuery('from TBook b order by b.Author.Name').Count()));
@@ -5565,6 +5585,172 @@ begin
   AssertEquals(1, Changed('update TBook b set b.Pages = 8 where b.Author is null'));
   AssertEquals(1, Changed('delete from TBook b where b.Author.id = 2 or b.Author.id = 77'));
   AssertEquals('Calvino:1:1|Calvino:2:1|Anonimo:7:0|Apocrifo:8:null|', BooksNow());
+end;
+
+procedure TBooksByAuthorDao.DefaultOrder(Into: TOrmExample);
+begin
+  if Keep then
+    Into.LeftJoin('Author');
+  Into.OrderBy('Author.Name');
+end;
+
+function TPasbernateTests.Agreed(Example: TOrmExample): string;
+var
+  Found, Page: TList<TObject>;
+  Offset: Int;
+begin
+  Result := Shown(Example);
+  Found := TList<TObject>.Create();
+  for Offset := 0 to 3 do
+  begin
+    Page := TList<TObject>.Create();
+    FBooks.FindSome(Example, Offset * 2, 2, Page);
+    Found.AddRange(Page);
+  end;
+  if Names(Found) <> Result then
+    Result := Result + ' but in pages ' + Names(Found);
+  if Int(FBooks.CountFiltered(Example)) <> Found.Count then
+    Result := Result + ' but counted ' + IntToStr(FBooks.CountFiltered(Example));
+end;
+
+function TPasbernateTests.Grouped(Example: TOrmExample; const PropertyName: string): string;
+var
+  Counts: TList<TOrmCount>;
+  Index: Int;
+begin
+  Counts := TList<TOrmCount>.Create();
+  FBooks.CountBy(Example, PropertyName, Counts);
+  Result := '';
+  for Index := 0 to Counts.Count - 1 do
+    if Counts[Index].IsNull then
+      Result := Result + 'none:' + IntToStr(Counts[Index].Count) + '|'
+    else
+      Result := Result + Counts[Index].Text() + ':' + IntToStr(Counts[Index].Count) + '|';
+end;
+
+procedure TPasbernateTests.CriteriaJoinsOnSqlite;
+begin
+  Open(FFolder + '/criteriajoins.sqlite');
+  CriteriaJoins();
+end;
+
+{ The criteria of the DAO: a name through a link is an inner join, as in the query language, and LeftJoin keeps the
+  rows. Two books have no author: one says 0, one has nothing. }
+procedure TPasbernateTests.CriteriaJoins;
+const
+  WithAuthor = 'Il barone, Il visconte, La storia, Il deserto';
+var
+  Sample, First: TBook;
+  Found: TList<TObject>;
+  Sorted: TBooksByAuthorDao;
+  Kept: string;
+begin
+  SeedBooks();
+  Run('insert into pb_books (id, title, author_id, pages) values (6, ''Apocrifo'', null, 50)');
+  { ---- the row is lost: by a criterion, by the order alone, by one side of an "or" ---- }
+  AssertEquals('La storia, Il deserto', Agreed(TOrmExample.Create(nil).WhereText('Author.Name', ocNotEqual, 'Calvino').OrderBy('Id')));
+  AssertEquals('', Agreed(TOrmExample.Create(nil).WhereNull('Author.Name')));
+  AssertEquals('Il deserto, Il barone, Il visconte, La storia', Agreed(TOrmExample.Create(nil).OrderBy('Author.Name').OrderBy('Id')));
+  AssertEquals('La storia, Il visconte, Il barone, Il deserto',
+    Agreed(TOrmExample.Create(nil).OrderByDescending('Author.Name').OrderByDescending('Id')));
+  AssertEquals('La storia, Il deserto', Agreed(TOrmExample.Create(nil)
+    .AnyOf(TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Morante').WhereInteger('Pages', ocGreaterOrEqual, 40)).OrderBy('Id')));
+  { ---- LeftJoin: it stays, and what it has not is NULL ---- }
+  AssertEquals('Anonimo, Apocrifo', Agreed(TOrmExample.Create(nil).LeftJoin('Author').WhereNull('Author.Name').OrderBy('Id')));
+  AssertEquals('La storia, Il deserto, Apocrifo', Agreed(TOrmExample.Create(nil).LeftJoin('author')
+    .AnyOf(TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Morante').WhereInteger('Pages', ocGreaterOrEqual, 40)).OrderBy('Id')));
+  { where the rows with nothing go is up to the database }
+  if FDatabase.Dialect('main') = odPostgres then
+    Kept := 'Il deserto, Il barone, Il visconte, La storia, Anonimo, Apocrifo'
+  else
+    Kept := 'Anonimo, Apocrifo, Il deserto, Il barone, Il visconte, La storia';
+  AssertEquals(Kept, Agreed(TOrmExample.Create(nil).LeftJoin('Author').OrderBy('Author.Name').OrderBy('Id')));
+  { wherever it is written, and alone it changes nothing }
+  AssertEquals(Kept, Agreed(TOrmExample.Create(nil).OrderBy('Author.Name').OrderBy('Id').LeftJoin('Author')));
+  AssertEquals(WithAuthor + ', Anonimo, Apocrifo', Agreed(TOrmExample.Create(nil).LeftJoin('Author').OrderBy('Id')));
+  { ---- no join: the key, and the link itself ---- }
+  AssertEquals('La storia, Apocrifo', Agreed(TOrmExample.Create(nil)
+    .AnyOf(TOrmExample.Create(nil).WhereInteger('Author.Id', ocEqual, 2).WhereInteger('Pages', ocEqual, 50)).OrderBy('Id')));
+  AssertEquals('La storia, Apocrifo', Agreed(TOrmExample.Create(nil)
+    .AnyOf(TOrmExample.Create(nil).WhereInteger('Author', ocEqual, 2).WhereInteger('Pages', ocEqual, 50)).OrderBy('Id')));
+  AssertEquals('Apocrifo', Agreed(TOrmExample.Create(nil).WhereNull('Author.Id')));
+  AssertEquals('Apocrifo', Agreed(TOrmExample.Create(nil).WhereNull('Author')));
+  AssertEquals(WithAuthor + ', Anonimo', Agreed(TOrmExample.Create(nil).WhereNotNull('Author').OrderBy('Id')));
+  { an author that is not there: with a join it would be lost }
+  AssertEquals('Anonimo', Agreed(TOrmExample.Create(nil).WhereInteger('Author.Id', ocEqual, 0)));
+  AssertEquals(6, Int(FBooks.CountFiltered(TOrmExample.Create(nil).OrderBy('Author.Id'))));
+  AssertEquals(6, Int(FBooks.CountFiltered(TOrmExample.Create(nil).OrderBy('Author'))));
+  AssertEquals('Il deserto, La storia, Il barone, Il visconte',
+    Agreed(TOrmExample.Create(nil).WhereInteger('Author', ocGreater, 0).OrderByDescending('Author').OrderBy('Id')));
+  { ---- Fetch loses nothing; with a name through the same link it is that join, in whatever order they are written ---- }
+  AssertEquals(WithAuthor + ', Anonimo, Apocrifo', Agreed(TOrmExample.Create(nil).Fetch('Author').OrderBy('Id')));
+  AssertEquals('Il deserto, Il barone, Il visconte, La storia', Agreed(TOrmExample.Create(nil).Fetch('Author').OrderBy('Author.Name').OrderBy('Id')));
+  AssertEquals(Kept, Agreed(TOrmExample.Create(nil).Fetch('Author').LeftJoin('Author').OrderBy('Author.Name').OrderBy('Id')));
+  Found := TList<TObject>.Create();
+  FBooks.Query(TOrmExample.Create(nil).Fetch('Author').LeftJoin('Author')
+    .AnyOf(TOrmExample.Create(nil).WhereNull('Author.Name').WhereText('Author.Name', ocEqual, 'Buzzati')).OrderBy('Id'), Found);
+  AssertEquals('Il deserto, Anonimo, Apocrifo', Names(Found));
+  AssertEquals('Buzzati', TBook(Found[0]).Author.Name);
+  AssertTrue(TBook(Found[1]).Author = nil);
+  { ---- a paged table: the order comes from outside, and its total with it ---- }
+  Found := TList<TObject>.Create();
+  FBooks.FindSorted(nil, 'Author.Name', True, 0, 10, Found);
+  AssertEquals('La storia, Il barone, Il visconte, Il deserto', Names(Found));
+  AssertEquals(4, Int(FBooks.CountSorted(nil, 'Author.Name')));
+  AssertEquals(6, Int(FBooks.CountSorted(nil, 'Title')));
+  AssertEquals(6, Int(FBooks.CountSorted(nil, '')));
+  AssertEquals(6, Int(FBooks.CountSorted(nil, 'Author')));
+  Found := TList<TObject>.Create();
+  FBooks.FindSorted(TOrmExample.Create(nil).LeftJoin('Author').Fetch('Author'), 'Author.Name', False, 0, 10, Found);
+  AssertEquals(Kept, Names(Found));
+  AssertEquals(6, Int(FBooks.CountSorted(TOrmExample.Create(nil).LeftJoin('Author').Fetch('Author'), 'Author.Name')));
+  { ---- counts for each value, and sums ---- }
+  AssertEquals('Buzzati:1|Calvino:2|Morante:1|', Grouped(nil, 'Author.Name'));
+  AssertEquals('none:2|Buzzati:1|Calvino:2|Morante:1|', Grouped(TOrmExample.Create(nil).LeftJoin('Author'), 'Author.Name'));
+  AssertEquals('none:1|0:1|1:2|2:1|3:1|', Grouped(nil, 'Author.Id'));
+  AssertEquals('none:2|1:2|2:1|3:1|', Grouped(nil, 'Author'));
+  AssertEquals(155, Int(FBooks.SumOf(nil, 'Pages')));
+  AssertEquals(70, Int(FBooks.SumOf(TOrmExample.Create(nil).WhereText('Author.Name', ocNotEqual, 'Calvino'), 'Pages')));
+  AssertEquals(125, Int(FBooks.SumOf(TOrmExample.Create(nil).LeftJoin('Author')
+    .AnyOf(TOrmExample.Create(nil).WhereText('Author.Name', ocNotEqual, 'Calvino').WhereNull('Author.Name')), 'Pages')));
+  { the rows are those of the example, its order included }
+  AssertEquals(100, Int(FBooks.SumOf(TOrmExample.Create(nil).OrderBy('Author.Name'), 'Pages')));
+  AssertEquals(155, Int(FBooks.SumOf(TOrmExample.Create(nil).LeftJoin('Author').OrderBy('Author.Name'), 'Pages')));
+  { ---- the order of the DAO itself, for who asks for none ---- }
+  Sorted := TBooksByAuthorDao.Create(FDatabase);
+  Found := TList<TObject>.Create();
+  Sorted.FindFiltered(nil, Found);
+  AssertEquals('Il deserto, Il barone, Il visconte, La storia', Names(Found));
+  AssertEquals(4, Int(Sorted.CountFiltered(nil)));
+  AssertEquals(6, Int(Sorted.CountFiltered(TOrmExample.Create(nil).OrderBy('Title'))));
+  AssertEquals(6, Int(Sorted.CountFiltered(TOrmExample.Create(nil).LeftJoin('Author'))));
+  Sorted.Keep := True;
+  Found := TList<TObject>.Create();
+  Sorted.FindFiltered(nil, Found);
+  AssertEquals(Kept, Names(Found));
+  AssertEquals(6, Int(Sorted.CountFiltered(nil)));
+  { it speaks for its order, not for the criteria of the caller }
+  AssertEquals(0, Int(Sorted.CountFiltered(TOrmExample.Create(nil).WhereNull('Author.Name'))));
+  { ---- a sample: its columns only. The linked object in it is not looked at, the column of the link is ---- }
+  Sample := TBook.Create();
+  Sample.Author := TAuthor(FAuthors.Find(2));
+  AssertEquals(6, Int(FBooks.CountFiltered(TOrmExample.Create(Sample))));
+  Sample.AuthorId := 1;
+  AssertEquals('Il barone, Il visconte', Agreed(TOrmExample.Create(Sample).OrderBy('Id')));
+  { the first, and none }
+  First := TBook.Create();
+  AssertTrue(FBooks.FindFirst(TOrmExample.Create(nil).OrderBy('Author.Name'), First));
+  AssertEquals('Il deserto', First.Title);
+  AssertFalse(FBooks.FindFirst(TOrmExample.Create(nil).WhereInteger('Pages', ocEqual, 50).OrderBy('Author.Name'), First));
+  AssertTrue(FBooks.QueryFirst(TOrmExample.Create(nil).WhereInteger('Pages', ocEqual, 50).OrderBy('Author.Name')) = nil);
+  { ---- what is refused ---- }
+  AssertEquals('path-no-link: TBookDao: LeftJoin: «Title»: the class TBook has no linked object «Title» (declare it with Reference)',
+    BookFault(TOrmExample.Create(nil).LeftJoin('Title')));
+  AssertEquals('path-through-list: TBookDao: LeftJoin: «Author.Books» goes through the list «Books»: only a linked object (Reference) can be crossed',
+    BookFault(TOrmExample.Create(nil).LeftJoin('Author.Books')));
+  AssertEquals('group-only-criteria', Copy(BookFault(TOrmExample.Create(nil).AnyOf(TOrmExample.Create(nil).LeftJoin('Author'))), 0, 19));
+  AssertEquals('no-column-for: TBookDao: criterion: the class TAuthor has no column for the property «Books»',
+    BookFault(TOrmExample.Create(nil).WhereNull('Author.Books')));
 end;
 
 procedure TPasbernateTests.QueryTogetherOnSqlite;

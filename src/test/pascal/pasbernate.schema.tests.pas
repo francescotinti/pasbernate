@@ -491,6 +491,21 @@ var
         Result := Result + Rows[Index].AsText(0);
   end;
 
+  { the teachers an example gives, and how many it counts if they are not as many }
+  function Given(Example: TOrmExample): string;
+  var
+    Found: TList<TObject>;
+    Index: Int;
+  begin
+    Found := TList<TObject>.Create();
+    Session.DaoOf('TTeacher').FindFiltered(Example, Found);
+    Result := '';
+    for Index := 0 to Found.Count - 1 do
+      Result := Result + TTeacher(Found[Index]).Name;
+    if Int(Session.DaoOf('TTeacher').CountFiltered(Example)) <> Found.Count then
+      Result := Result + ' but counted ' + IntToStr(Session.DaoOf('TTeacher').CountFiltered(Example));
+  end;
+
 begin
   NewUnitOfWork();
   Session := TOrmSession.Create(FDatabase);
@@ -518,6 +533,25 @@ begin
   { in the condition of a left join: who has no mentor is lost; who is joined has to have one }
   AssertEquals('a--', Names('select x.Name from TTeacher t left join TTeacher x on x.Name = t.Mentor.Name and t.id = 2 order by t.id'));
   AssertEquals('--b-', Names('select x.Name from TTeacher t left join TTeacher x on x.id = t.id - 1 and x.Mentor.Name = ''a'' order by t.id'));
+  { ---- the same paths in the criteria of the DAO ---- }
+  AssertEquals('bcd', Given(TOrmExample.Create(nil).WhereText('Mentor.Name', ocNotEqual, 'x')));
+  AssertEquals('cd', Given(TOrmExample.Create(nil)
+    .AnyOf(TOrmExample.Create(nil).WhereText('Mentor.Mentor.Name', ocNotEqual, 'x').WhereInteger('Id', ocEqual, 1))));
+  AssertEquals('cd', Given(TOrmExample.Create(nil).OrderBy('Mentor.Mentor.Name')));
+  AssertEquals('d', Given(TOrmExample.Create(nil).WhereText('Mentor.Mentor.Mentor.School.Name', ocEqual, 'Galilei')));
+  AssertEquals('b', Given(TOrmExample.Create(nil).WhereNull('Mentor.Mentor.Id')));
+  AssertEquals('b', Given(TOrmExample.Create(nil).WhereNull('Mentor.Mentor')));
+  AssertEquals('c', Given(TOrmExample.Create(nil).WhereInteger('Mentor.Mentor.id', ocEqual, 1)));
+  AssertEquals('bcd', Given(TOrmExample.Create(nil).WhereInteger('Mentor.Id', ocGreater, 0).OrderBy('Id')));
+  { two links with the same class at the end are two joins }
+  AssertEquals('c', Given(TOrmExample.Create(nil).WhereText('Mentor.Name', ocEqual, 'b').WhereText('Mentor.Mentor.Name', ocEqual, 'a')));
+  { LeftJoin of two steps keeps both; of the first one, only who has no mentor at all would stay, and the second step loses it }
+  AssertEquals('ab', Given(TOrmExample.Create(nil).LeftJoin('Mentor.Mentor').WhereNull('Mentor.Mentor.Name')));
+  AssertEquals('a', Given(TOrmExample.Create(nil).LeftJoin('Mentor.Mentor').WhereNull('Mentor.Name')));
+  AssertEquals('ab', Given(TOrmExample.Create(nil).LeftJoin('Mentor').WhereNull('Mentor.Mentor.Id')));
+  AssertEquals('cd', Given(TOrmExample.Create(nil).LeftJoin('Mentor').OrderBy('Mentor.Mentor.Name')));
+  AssertEquals('4:2', IntToStr(Session.DaoOf('TTeacher').CountSorted(TOrmExample.Create(nil).LeftJoin('Mentor.Mentor'), 'Mentor.Mentor.Name'))
+    + ':' + IntToStr(Session.DaoOf('TTeacher').CountSorted(TOrmExample.Create(nil).LeftJoin('Mentor'), 'Mentor.Mentor.Name')));
   { a subquery on the same table, whose path starts from the query around }
   AssertEquals('bd', Names('select t.Name from TTeacher t where t.id = 2 or exists (from TTeacher x where x.Name = t.Mentor.Mentor.Name and x.id = 2) order by t.id'));
   { rows that change }

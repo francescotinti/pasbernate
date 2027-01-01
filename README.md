@@ -30,8 +30,9 @@ so that the code reads familiar.
 | `@Version` (optimistic locking) | `Mapping.Version('Version')`: every write asks for the version that was read and stores the next; a row written by someone else in the meantime raises the host's "stale" error (`EOrmStale`) |
 | `mutable="false"` (`@Immutable`) | `Mapping.ReadOnly()`: every write is refused, and the session never writes such an object |
 | `type="yes_no"`, `true_false` | `Mapping.BooleanAs('Active', 'Y', 'N')`: a Boolean stored as two texts |
-| `Disjunction`, `Projections` | `AnyOf(group)`; `CountBy`, `SumOf`, `SumFloatOf`, `CountFiltered` |
-| `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`…; `'Author.Name'` goes through a `Reference` (one link, a left join: Hibernate's alias on an association; the query language, like HQL, uses an inner one) |
+| `Disjunction`, `Projections` | `AnyOf(group)`; `CountBy`, `SumOf`, `SumFloatOf`, `CountFiltered`, `CountSorted` |
+| `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`…; `'Author.Name'`, `'Author.Country.Name'` go through linked objects (`Reference`) with an inner join, like `root.get("author").get("name")` |
+| `root.join("author", JoinType.LEFT)`, `createAlias(…, LEFT_OUTER_JOIN)` | `Example.LeftJoin('Author')`: the rows with no author stay; see *Paths through links* below |
 | `session.createQuery("from Cat c where …")` (HQL) | `Dao.CreateQuery('from TCat c where …')`: see *The query language* below |
 | `query.executeUpdate()` | `Dao.CreateQuery('update TCat c set … where …').Execute()`, and `delete`: see *Changing many rows* below |
 | `FlushMode.AUTO` | inside a transaction a query for managed objects flushes first |
@@ -81,9 +82,11 @@ A unit of work (one web request, one job):
 
     Found := TList<TObject>.Create();
     Authors.FindFiltered(TOrmExample.Create(nil).WhereText('Name', ocStartsWith, 'Cal').OrderBy('Name'), Found);
-    { a criterion or an order can go through a linked object: the table is joined (left join: a book with no author stays) }
+    { a criterion or an order can go through a linked object: the table is joined (inner join: a book with no author is lost) }
     Books.FindFiltered(TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Calvino').OrderBy('Author.Name').OrderBy('Title'), Found);
-    { Fetch: each book comes with its author, read in the same statement (Hibernate's join fetch) }
+    { LeftJoin: the books with no author stay (Hibernate's JoinType.LEFT) }
+    Books.FindFiltered(TOrmExample.Create(nil).LeftJoin('Author').OrderBy('Author.Name').OrderBy('Title'), Found);
+    { Fetch: each book comes with its author, read in the same statement (Hibernate's join fetch); no book is lost }
     Books.FindFiltered(TOrmExample.Create(nil).Fetch('Author').OrderBy('Title'), Found);
     { "or": a group of alternatives is one more condition (Hibernate's disjunction) }
     Books.FindFiltered(TOrmExample.Create(nil).WhereInteger('Pages', ocGreater, 100)
@@ -237,12 +240,12 @@ A query written as text, about classes and properties instead of tables and colu
 manner of HQL. The DAO translates it with the mapping; the objects it gives are managed by the
 session, like those of `Query`.
 
-> **Changed on 2027-01-01: a path with dots is an inner join, as in HQL.** Before, `b.Author.Name` was a left
-> join and a book with no author stayed among the results. Now it is left out, wherever the path is written: in
-> `where`, `select`, `order by`, `group by`, `having`, and `update` and `delete` do not touch its row. To have
-> what there was before: `left join b.Author a`, and `a.Name` in place of `b.Author.Name`. The whole rule is in
-> *Paths through links*, below. The criteria of the DAO (`WhereText('Author.Name', …)`) have not changed: they
-> keep the rows.
+> **Changed on 2027-01-01: a path with dots is an inner join, as in Hibernate**, in the query language and in the
+> criteria of the DAO. Before, `b.Author.Name` and `WhereText('Author.Name', …)` were a left join and a book with no
+> author stayed among the results. Now it is left out, wherever the path is written: in `where`, `select`,
+> `order by`, `group by`, `having`; in `Where…`, `AnyOf`, `OrderBy`, `CountBy`, `SumOf`, `FindSorted`; and `update`
+> and `delete` do not touch its row. To have what there was before: in a query, `left join b.Author a`, and `a.Name` in
+> place of `b.Author.Name`; in the criteria, `LeftJoin('Author')`. The whole rule is in *Paths through links*, below.
 
     Books.CreateQuery('from TBook b where b.Author.Name = :name and (b.Pages > 100 or b.Title like ''Il %'') order by b.Title')
       .SetText('name', 'Calvino')
@@ -521,9 +524,39 @@ treated as inner joins. Multiple occurrences of the same implicit join always re
 - `update` and `delete` have no joins in SQL: a path there is a subquery, and the statement asks as well that what it
   goes through exists, so the rows are those of the inner join. `update TBook b set b.Title = b.Author.Name` leaves
   the books with no author alone, and `delete from TBook b where b.Author.Name is null` does not delete them.
+- The criteria of the DAO follow the same rule, with the same code: see *The same paths in the criteria*, below.
 - The fixed filter of a class (`Where`) cannot go through a link, and a `Formula` is SQL: nothing changes for them.
 - An author the class does not see (its fixed filter) is an author that is not there. `b.Author.id` and `b.Author is
   null` do not ask: they look at the column of the link, where `0` is not NULL either (`EmptyIsNull`).
+
+**The same paths in the criteria.** `TOrmExample` names a linked object in the same way, without the alias:
+
+| Written | A book with no author |
+|---|---|
+| `WhereText('Author.Name', …)`, `WhereNull('Author.Name')`, `OrderBy('Author.Name')`, `FindSorted(…, 'Author.Name', …)`, `CountBy(…, 'Author.Name', …)` | is lost |
+| `AnyOf(TOrmExample.Create(nil).WhereText('Author.Name', …).WhereInteger('Pages', …))` | is lost, whatever its pages |
+| `WhereInteger('Author.Id', …)`, `WhereInteger('Author', …)`, `WhereNull('Author')`, `OrderBy('Author.Id')`, `OrderBy('Author')`, `CountBy(…, 'Author', …)` | stays: the key is the column of the link |
+| `Fetch('Author')` | stays, and its `Author` is nil |
+| any of them with `LeftJoin('Author')` | stays: what the author would have is NULL |
+
+- **`LeftJoin('Author')` keeps the rows**, as `root.join("author", JoinType.LEFT)` does in Hibernate. It is said once, in
+  any position, and holds for every name of that example that goes through the link: criteria, groups, order, what
+  `CountBy` and `SumOf` work on. It goes on the example, not on the group given to `AnyOf`. It reads nothing by
+  itself: to read the authors too, `.LeftJoin('Author').Fetch('Author')`.
+- `LeftJoin('Author.Country')` keeps the books with no author and those whose author has no country, like `left join
+  b.Author.Country c`. With `LeftJoin('Author')` alone, `'Author.Country.Name'` loses both, like `a.Country.Name`.
+- `Fetch` by itself is a left join and loses no row (in Hibernate `root.fetch("author")` is an inner one unless it is told
+  `JoinType.LEFT`). With a criterion or an order through the same link there is one join, the inner one:
+  `Fetch('Author').OrderBy('Author.Name')` loses the books with no author. `Need` and `LoadReferences` are other
+  reads: they lose nothing.
+- **The count is that of the list**: `CountFiltered`, `CountBy`, `SumOf` and `SumFloatOf` work on the rows that
+  `FindFiltered` gives for the same example, so an `OrderBy` through a link counts there too. For a paged table read
+  with `FindSorted`, whose first order comes from outside, the total is `CountSorted(Example, FirstProperty)`.
+- The order a DAO gives of its own (`DefaultOrder`) follows the rule too: `Into.OrderBy('Author.Name')` loses rows for who
+  asks for no order; `Into.LeftJoin('Author').OrderBy('Author.Name')` does not. There `LeftJoin` speaks for that order
+  only, not for the criteria of the caller.
+- The sample object never joins: only its columns are looked at. An object in `Sample.Author` is ignored, as
+  Hibernate's `Example` ignored associations; `Sample.AuthorId`, a column like the others, is a condition.
 
 Where it differs from HQL, on purpose:
 
@@ -971,7 +1004,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (62 tests)
+    ./build.sh            # compiles and runs the tests: OK (63 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary
