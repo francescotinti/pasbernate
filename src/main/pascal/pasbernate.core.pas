@@ -272,7 +272,7 @@ type
     function AsBoolean(Index: Int): Boolean;
     function Value(Index: Int): TOrmValue;
     { An object selected (select a, count(b) …): managed by the session, the same one for the same row
-      whoever reads it. Nil if there is none (a link that leads nowhere, a left join). }
+      whoever reads it. Nil if there is none (a left join that found nothing). }
     function AsObject(Index: Int): TObject;
   end;
 
@@ -642,14 +642,16 @@ type
   THqlTable = class
   public
     { Alias: the one of the SQL (t0, t1); Name: the one of the query, lowercase ('' if none);
-      Path: what an implicit path looks for (the alias of the owner, a dot, the link) }
+      Path: what a path with dots looks for (the alias of the owner, a dot, the link) }
     Alias, Name, Path: string;
     Plan: TOrmPlan;
     RelatedClass: TOrmClass;
     Parent: THqlTable;
     Link: TOrmLink;
-    { ' left join table t1 on …' ('' for the class of the query) }
+    { ' join table t1 on …' ('' for the class of the query) }
     JoinSql: string;
+    { joined with a left join of its own, written in the query or not }
+    IsLeft: Boolean;
     { its columns are read too, each as alias_column, into an object given to its owner }
     Fetched: Boolean;
     { written in the query (the class after "from", a join), not reached by a path with dots: a property
@@ -714,13 +716,14 @@ type
     name the aliases of the query around it, start from one of its links ("from a.Books b") and have its own
     order and limit; "is [not] distinct from"; "(a, b) = (c, d)", "(a, b) in (…)"; queries put together with
     "union", "union all", "intersect", "except". A path with
-    dots goes through linked objects (b.Author.Name): the linked table is joined with a left
-    join, so a row with no linked object is not lost; "id" is the key whatever its name, and
-    b.Author.id needs no join. Numbers, texts between quotes, true and false can be written in
+    dots goes through linked objects (b.Author.Name): as in HQL the linked table is joined with an inner
+    join, so a row with no linked object is not among the results, wherever the path is written ("left join
+    b.Author a" and a.Name keep it); "id" is the key whatever its name, and b.Author.id needs no join. Numbers, texts between quotes, true and false can be written in
     the text: like the parameters, they never reach the SQL, they are bound.
 
     And "update [versioned] Class [as] [alias] set property = value, … [where …]" and "delete [from] Class
-    [as] [alias] [where …]", run with Execute: there a path with dots is a subquery, not a join. }
+    [as] [alias] [where …]", run with Execute: there a path with dots is a subquery, not a join,
+    and the rows with no linked object are left alone. }
   TOrmHql = class
   private
     FDao: TOrmDao;
@@ -749,6 +752,8 @@ type
     FNoAggregates: Boolean;
     { translating an "update" or a "delete": the one table it can name is t0 (see EnterLink) }
     FChanging: Boolean;
+    { there: the linked objects the paths go through, and the condition that each of them exists }
+    FNeededPaths, FNeeded: TList<String>;
     { the same value, written twice in a query that groups, is one parameter (see Translated); each of the
       queries put together by a "union" has its own }
     FShare: Boolean;
@@ -774,8 +779,11 @@ type
     function NamesClass(Join: THqlJoin): Boolean;
     procedure AddJoin(Table: THqlTable; Join: THqlJoin; const Middle, MiddleOn, Linked: string);
     { Where a path that is an object leads (a, b.Author, b.Author.Country), joined if it was not; nil if it
-      is not an object of this query. }
-    function ObjectOf(Node: THqlNode): THqlTable;
+      is not an object of this query. KeepRows: the rows with no such object stay (what the path goes through
+      before it has to be there all the same). }
+    function ObjectOf(Node: THqlNode; KeepRows: Boolean): THqlTable;
+    { The joins of a path that is looked at and not written. }
+    procedure OnlyJoin(Node: THqlNode);
     function ObjectPiece(Table: THqlTable; At: Int): THqlPiece;
     { What the rows are ordered by: a value, or an object, by its key. }
     function SortedOf(Node: THqlNode): THqlPiece;
@@ -795,11 +803,13 @@ type
     function KindWord(Kind: TOrmKind): string;
     function Given(const Name: string): TOrmBound;
     function Put(const Name: string; Kind: TOrmKind; const Value: TOrmValue): TOrmHql;
-    function TableFor(Parent: THqlTable; Link: TOrmLink): THqlTable;
+    { Where a link of a path with dots leads, joined if it was not: with an inner join, as in HQL, or, with
+      KeepRows, with one that loses no row of the owner. }
+    function TableFor(Parent: THqlTable; Link: TOrmLink; KeepRows: Boolean): THqlTable;
     { The table a path starts from, and the index of the first name to resolve in it. }
     function StartOf(Node: THqlNode; out Index: Int): THqlTable;
     { A path that ends at a link (an object or a list): its owner and the link. }
-    procedure LinkAt(Node: THqlNode; out Owner: THqlTable; out Link: TOrmLink);
+    procedure LinkAt(Node: THqlNode; KeepSteps, KeepOwner: Boolean; out Owner: THqlTable; out Link: TOrmLink);
     { '(select What from the items of the list of this owner)'. }
     function ItemsOf(Node: THqlNode; const What: string): string;
     function ItemsWith(Node: THqlNode; const What: string; Member: THqlPiece): string;
@@ -880,7 +890,7 @@ type
     function StartMain: THqlTable;
     function Translated(Counting: Boolean): string;
     function EnterLink(Node: THqlNode; Index: Int; Link: TOrmLink): THqlNode;
-    function LeaveLink(Link: TOrmLink; const What: string): string;
+    function LeaveLink(Link: TOrmLink; const What: string; Needed: Boolean): string;
     { True in an "update" or a "delete", outside its subqueries. }
     function AtTopOfChange: Boolean;
     function AssignedColumn(Path: THqlNode; out Target: THqlPiece): TOrmColumn;
@@ -2831,16 +2841,34 @@ begin
   FMax := Limit;
 end;
 
-function TOrmHql.TableFor(Parent: THqlTable; Link: TOrmLink): THqlTable;
+function TOrmHql.TableFor(Parent: THqlTable; Link: TOrmLink; KeepRows: Boolean): THqlTable;
+const
+  LeftWord = ' left join ';
 var
   Index: Int;
-  Path: string;
+  Path, Word: string;
   RelatedClass: TOrmClass;
 begin
   Path := Parent.Alias + '.' + Link.Nested.LowerName;
   for Index := 0 to FTables.Count - 1 do
-    if FTables[Index].Path = Path then
+    if (FTables[Index].Path = Path) and not FTables[Index].IsLeft then
       Exit(FTables[Index]);
+  for Index := 0 to FTables.Count - 1 do
+    if FTables[Index].Path = Path then
+    begin
+      if KeepRows then
+        Exit(FTables[Index]);
+      { joined for a path that loses no row, and now for one that does: one join, the inner one. A "left join"
+        written in the query stays what it says, and the path has a join of its own }
+      if not FTables[Index].Declared then
+      begin
+        Result := FTables[Index];
+        Result.JoinSql := ' join ' + Copy(Result.JoinSql, Length(LeftWord), Length(Result.JoinSql) - Length(LeftWord));
+        Result.IsLeft := False;
+        Result.MayMiss := False;
+        Exit;
+      end;
+    end;
   Result := THqlTable.Create();
   Result.Path := Path;
   Result.Name := '';
@@ -2850,10 +2878,13 @@ begin
   Result.Parent := Parent;
   Result.Link := Link;
   Result.Fetched := False;
-  Result.MayMiss := True;
+  Result.MayMiss := KeepRows;
+  Result.IsLeft := KeepRows;
   Result.Many := Parent.Many;
-  { a path with dots never loses a row: a left join }
-  Result.JoinSql := ' left join ' + Result.Plan.Table + ' ' + Result.Alias + ' on ' + Result.Alias + '.' + Result.Plan.Key.Column
+  Word := ' join ';
+  if KeepRows then
+    Word := LeftWord;
+  Result.JoinSql := Word + Result.Plan.Table + ' ' + Result.Alias + ' on ' + Result.Alias + '.' + Result.Plan.Key.Column
     + ' = ' + Parent.Alias + '.' + Parent.Plan.ColumnOf(Link.By).Column + OrmAndFilter(Result.Plan, Result.Alias + '.');
   FTables.Add(Result);
 end;
@@ -2983,7 +3014,7 @@ begin
   Result := OrmClassNamed(Join.Path.Names[0]) <> nil;
 end;
 
-function TOrmHql.ObjectOf(Node: THqlNode): THqlTable;
+function TOrmHql.ObjectOf(Node: THqlNode; KeepRows: Boolean): THqlTable;
 var
   Index, Step: Int;
   Start: THqlTable;
@@ -3013,7 +3044,20 @@ begin
   end;
   Result := Start;
   for Step := Index to Node.Names.Count - 1 do
-    Result := TableFor(Result, Result.Plan.LinkOf(Node.Names[Step]));
+    Result := TableFor(Result, Result.Plan.LinkOf(Node.Names[Step]), KeepRows and (Step = Node.Names.Count - 1));
+end;
+
+procedure TOrmHql.OnlyJoin(Node: THqlNode);
+var
+  Before: Int;
+begin
+  if Node.Kind = hnNull then
+    Exit;
+  Before := FBound.Count;
+  if ObjectOf(Node, False) = nil then
+    ValueOf(Node);
+  while FBound.Count > Before do
+    FBound.Delete(FBound.Count - 1);
 end;
 
 function TOrmHql.ObjectPiece(Table: THqlTable; At: Int): THqlPiece;
@@ -3032,7 +3076,8 @@ function TOrmHql.SortedOf(Node: THqlNode): THqlPiece;
 var
   Table: THqlTable;
 begin
-  Table := ObjectOf(Node);
+  { by the key: who has no such object has a place in the order too }
+  Table := ObjectOf(Node, True);
   if Table <> nil then
     Result := ObjectPiece(Table, Node.Position)
   else
@@ -3056,7 +3101,8 @@ begin
   Result := '';
   for Index := 0 to Groups.Count - 1 do
   begin
-    Table := ObjectOf(Groups[Index]);
+    { those with no such object are a group too, unless it is selected, or one of its properties is named }
+    Table := ObjectOf(Groups[Index], True);
     if Table <> nil then
     begin
       { all its columns: not every database knows that the others follow from the key. What is computed is an
@@ -3379,7 +3425,12 @@ begin
     { a limit orders by what is selected, which needs a name for it }
     WithNames := Named or ((Sub.Orders.Count > 0) and ((Sub.Limit <> nil) or (Sub.Offset <> nil)));
     if Reading = hrExists then
-      Chosen := '1'
+    begin
+      Chosen := '1';
+      { what is selected is not read, but the objects it goes through have to be there }
+      for Index := 0 to Sub.Selected.Count - 1 do
+        OnlyJoin(Sub.Selected[Index].Value);
+    end
     else
     begin
       Chosen := '';
@@ -3392,7 +3443,7 @@ begin
         if Sub.Selected.Count = 0 then
           Table := Main
         else if Reading = hrWhole then
-          Table := ObjectOf(Sub.Selected[Index].Value);
+          Table := ObjectOf(Sub.Selected[Index].Value, False);
         if Table <> nil then
         begin
           Piece := ObjectPiece(Table, Sub.ClassPosition);
@@ -4055,7 +4106,9 @@ begin
   Result := Result + ') ' + Word + ' ' + Rows;
 end;
 
-procedure TOrmHql.LinkAt(Node: THqlNode; out Owner: THqlTable; out Link: TOrmLink);
+{ KeepSteps, KeepOwner: whether the rows stay when one of the objects gone through, or the last one (the owner of
+  the link), is not there. }
+procedure TOrmHql.LinkAt(Node: THqlNode; KeepSteps, KeepOwner: Boolean; out Owner: THqlTable; out Link: TOrmLink);
 var
   Index: Int;
 begin
@@ -4075,7 +4128,7 @@ begin
       Exit;
     if Link.IsList then
       raise Stop('hql-through-list', Node.Position, Node.Names[Index], '');
-    Owner := TableFor(Owner, Link);
+    Owner := TableFor(Owner, Link, KeepSteps or (KeepOwner and (Index = Node.Names.Count - 2)));
     Index := Index + 1;
   end;
 end;
@@ -4132,13 +4185,14 @@ begin
   end;
   if Through <> nil then
   begin
-    LinkAt(EnterLink(Node, Index, Through), Owner, Link);
+    LinkAt(EnterLink(Node, Index, Through), False, True, Owner, Link);
     { "in" and not "=": MariaDB turns an "exists" with equalities into an "in", and there has no place for a query }
-    OwnerKey := ' in ' + LeaveLink(Through, Owner.Alias + '.' + Owner.Plan.Key.Column);
+    OwnerKey := ' in ' + LeaveLink(Through, Owner.Alias + '.' + Owner.Plan.Key.Column, Node.Names.Count - Index > 2);
   end
   else
   begin
-    LinkAt(Node, Owner, Link);
+    { an owner that is not there has no items, and its row stays: only its key is looked at }
+    LinkAt(Node, False, True, Owner, Link);
     OwnerKey := ' = ' + Owner.Alias + '.' + Owner.Plan.Key.Column;
   end;
   if not Link.IsList then
@@ -4181,7 +4235,8 @@ var
 begin
   OfClass := NamesClass(Join);
   if not OfClass then
-    LinkAt(Join.Path, Owner, Link);
+    { the objects gone through are joined in the way of the join they lead to, as in Hibernate }
+    LinkAt(Join.Path, Join.IsRight or not Join.Inner, False, Owner, Link);
   if Join.Alias <> '' then
     for Index := 0 to FTables.Count - 1 do
       if FTables[Index].Name = Join.Alias then
@@ -4249,14 +4304,14 @@ begin
   MiddleOn := '';
   if not Link.IsList then
   begin
-    { a path with dots through the same link finds this table, if it is the first for that link and holds
-      just what the link leads to: a left join with a condition has nothing where the condition fails, a
-      right join has objects that no link leads to }
+    { a path with dots through the same link finds this table, if it is an inner join, the first for that link; a
+      left join only where the path has to lose no row, and if it holds just what the link leads to: with a
+      condition it has nothing where the condition fails. A right join has objects that no link leads to }
     Path := Owner.Alias + '.' + Link.Nested.LowerName;
     if not Join.IsRight and (Join.Inner or (Join.Extra = nil)) then
       Table.Path := Path;
     for Index := 0 to FTables.Count - 1 do
-      if FTables[Index].Path = Path then
+      if (FTables[Index].Path = Path) and (not Join.Inner or not FTables[Index].IsLeft) then
         Table.Path := '';
     Linked := Table.Alias + '.' + Table.Plan.Key.Column + ' = ' + Owner.Alias + '.' + Owner.Plan.ColumnOf(Link.By).Column;
   end
@@ -4306,6 +4361,7 @@ begin
   Word := ' join ';
   Table.Declared := True;
   Table.MayMiss := False;
+  Table.IsLeft := not Join.Inner;
   if Join.IsRight then
   begin
     Word := ' right join ';
@@ -4337,7 +4393,9 @@ begin
     Before := FTables.Count;
     Add('(' + ConditionOf(Join.Extra) + ')');
     { the objects the condition goes through are joined before it can name them: those reached from what was
-      there already before this table, those reached from this table together with it, between parentheses }
+      there already before this table, those reached from this table together with it, between parentheses. They
+      are inner joins, as everywhere: a row that lacks the first ones is lost even if this is a left join, an item
+      that lacks the second ones is not joined. Hibernate does the same }
     Place := FTables.IndexOf(Table);
     for Index := Before to FTables.Count - 1 do
     begin
@@ -4482,10 +4540,10 @@ begin
       Rest := EnterLink(Node, Index, Link);
       FEntityAsKey := AsKey;
       Result := PathOf(Rest);
-      Result.Sql := LeaveLink(Link, Result.Sql);
+      Result.Sql := LeaveLink(Link, Result.Sql, True);
       Exit;
     end;
-    Current := TableFor(Current, Link);
+    Current := TableFor(Current, Link, False);
     Index := Index + 1;
   end;
 end;
@@ -5238,10 +5296,10 @@ begin
         Result.Kind := okInteger;
         if Node.Children.Count > 0 then
         begin
-          { count(b), count(b.Author): the rows that have that object }
+          { count(b), count(b.Author): the rows that have that object, and the others are not lost }
           Table := nil;
           if Node.Text = 'count' then
-            Table := ObjectOf(Node.Children[0]);
+            Table := ObjectOf(Node.Children[0], True);
           if Table <> nil then
             Inside := Table.Alias + '.' + Table.Plan.Key.Column;
           if Inside = '*' then
@@ -5799,6 +5857,8 @@ begin
   FMatchGroups := False;
   FHasNow := False;
   FChanging := False;
+  FNeededPaths := TList<String>.Create();
+  FNeeded := TList<String>.Create();
   FAliases := 1;
   Result := THqlTable.Create();
   Result.Alias := 't0';
@@ -5831,9 +5891,10 @@ begin
 end;
 
 { In an "update" or a "delete" there is one table. A path with dots is then a query of its own, which reads
-  the linked object of the row ("(select t1.name from authors t1 where t1.id = t0.author_id)"): nothing
-  where a left join would have nothing. EnterLink opens it, and gives the rest of the path, to be resolved
-  from the linked object; LeaveLink closes it. }
+  the linked object of the row ("(select t1.name from authors t1 where t1.id = t0.author_id)"). EnterLink opens
+  it, and gives the rest of the path, to be resolved from the linked object; LeaveLink closes it. With Needed the
+  rows with no linked object are not changed, as with the inner join of HQL: that it exists becomes one more
+  condition of the statement. }
 function TOrmHql.EnterLink(Node: THqlNode; Index: Int; Link: TOrmLink): THqlNode;
 var
   Table: THqlTable;
@@ -5860,17 +5921,28 @@ begin
     Result.Names.Add(Node.Names[Step]);
 end;
 
-function TOrmHql.LeaveLink(Link: TOrmLink; const What: string): string;
+function TOrmHql.LeaveLink(Link: TOrmLink; const What: string; Needed: Boolean): string;
 var
   Table: THqlTable;
   Index: Int;
+  Path, From: string;
 begin
   Table := FTables[0];
-  Result := '(select ' + What + ' from ' + Table.Plan.Table + ' ' + Table.Alias;
+  From := ' from ' + Table.Plan.Table + ' ' + Table.Alias;
+  Path := Link.Nested.LowerName;
   for Index := 1 to FTables.Count - 1 do
-    Result := Result + FTables[Index].JoinSql;
-  Result := Result + ' where ' + Table.Alias + '.' + Table.Plan.Key.Column + ' = t0.' + FPlan.ColumnOf(Link.By).Column
+  begin
+    From := From + FTables[Index].JoinSql;
+    Path := Path + '.' + FTables[Index].Link.Nested.LowerName;
+  end;
+  From := From + ' where ' + Table.Alias + '.' + Table.Plan.Key.Column + ' = t0.' + FPlan.ColumnOf(Link.By).Column
     + OrmAndFilter(Table.Plan, Table.Alias + '.') + ')';
+  Result := '(select ' + What + From;
+  if Needed and (FNeededPaths.IndexOf(Path) < 0) then
+  begin
+    FNeededPaths.Add(Path);
+    FNeeded.Add('exists (select 1' + From);
+  end;
   FTables := FOuter[FOuter.Count - 1];
   FOuter.Delete(FOuter.Count - 1);
 end;
@@ -6052,6 +6124,12 @@ begin
       Conditions := Conditions + ' and ';
     Conditions := Conditions + '(' + ConditionOf(FStatement.Where) + ')';
   end;
+  for Index := 0 to FNeeded.Count - 1 do
+  begin
+    if Conditions <> '' then
+      Conditions := Conditions + ' and ';
+    Conditions := Conditions + FNeeded[Index];
+  end;
   if Conditions <> '' then
     Conditions := ' where ' + Conditions;
   if (FDialect = odMysql) or ((FDialect = odSqlite) and Updating) then
@@ -6192,7 +6270,7 @@ begin
     begin
       if Index > 0 then
         Selected := Selected + ', ';
-      Table := ObjectOf(FStatement.Selected[Index].Value);
+      Table := ObjectOf(FStatement.Selected[Index].Value, False);
       if Table <> nil then
       begin
         { an object: all its columns, each with the number of what is selected in front of its name }
@@ -6217,6 +6295,19 @@ begin
   if Counting and not Entities and not Objects then
     raise OrmFault('hql-count-grouped', [FTitle]);
   Order := '';
+  if Counting and not FFilter then
+  begin
+    { the order does not count, the objects it goes through do: a row without them is not among those List gives }
+    Inner := FBound.Count;
+    for Index := 0 to FStatement.Orders.Count - 1 do
+    begin
+      Sorted := FStatement.Orders[Index].Value;
+      if (Sorted.Kind <> hnInteger) and (Entities or (SelectedAt(FStatement, Sorted, FColumns) < 0)) then
+        SortedOf(Sorted);
+    end;
+    while FBound.Count > Inner do
+      FBound.Delete(FBound.Count - 1);
+  end;
   if not Counting then
   begin
     for Index := 0 to FStatement.Orders.Count - 1 do

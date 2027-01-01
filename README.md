@@ -31,7 +31,7 @@ so that the code reads familiar.
 | `mutable="false"` (`@Immutable`) | `Mapping.ReadOnly()`: every write is refused, and the session never writes such an object |
 | `type="yes_no"`, `true_false` | `Mapping.BooleanAs('Active', 'Y', 'N')`: a Boolean stored as two texts |
 | `Disjunction`, `Projections` | `AnyOf(group)`; `CountBy`, `SumOf`, `SumFloatOf`, `CountFiltered` |
-| `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`…; `'Author.Name'` goes through a `Reference` (one link, a left join: Hibernate's alias on an association) |
+| `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`…; `'Author.Name'` goes through a `Reference` (one link, a left join: Hibernate's alias on an association; the query language, like HQL, uses an inner one) |
 | `session.createQuery("from Cat c where …")` (HQL) | `Dao.CreateQuery('from TCat c where …')`: see *The query language* below |
 | `query.executeUpdate()` | `Dao.CreateQuery('update TCat c set … where …').Execute()`, and `delete`: see *Changing many rows* below |
 | `FlushMode.AUTO` | inside a transaction a query for managed objects flushes first |
@@ -81,7 +81,7 @@ A unit of work (one web request, one job):
 
     Found := TList<TObject>.Create();
     Authors.FindFiltered(TOrmExample.Create(nil).WhereText('Name', ocStartsWith, 'Cal').OrderBy('Name'), Found);
-    { a criterion or an order can go through a linked object: the table is joined (left join) }
+    { a criterion or an order can go through a linked object: the table is joined (left join: a book with no author stays) }
     Books.FindFiltered(TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Calvino').OrderBy('Author.Name').OrderBy('Title'), Found);
     { Fetch: each book comes with its author, read in the same statement (Hibernate's join fetch) }
     Books.FindFiltered(TOrmExample.Create(nil).Fetch('Author').OrderBy('Title'), Found);
@@ -237,6 +237,13 @@ A query written as text, about classes and properties instead of tables and colu
 manner of HQL. The DAO translates it with the mapping; the objects it gives are managed by the
 session, like those of `Query`.
 
+> **Changed on 2027-01-01: a path with dots is an inner join, as in HQL.** Before, `b.Author.Name` was a left
+> join and a book with no author stayed among the results. Now it is left out, wherever the path is written: in
+> `where`, `select`, `order by`, `group by`, `having`, and `update` and `delete` do not touch its row. To have
+> what there was before: `left join b.Author a`, and `a.Name` in place of `b.Author.Name`. The whole rule is in
+> *Paths through links*, below. The criteria of the DAO (`WhereText('Author.Name', …)`) have not changed: they
+> keep the rows.
+
     Books.CreateQuery('from TBook b where b.Author.Name = :name and (b.Pages > 100 or b.Title like ''Il %'') order by b.Title')
       .SetText('name', 'Calvino')
       .List(Found);
@@ -283,7 +290,8 @@ session, like those of `Query`.
   is refused (`hql-distinct-order`; PostgreSQL refuses it too): an author has several. Say which one:
   `select a from TAuthor a join a.Books b group by a order by min(b.Title)`.
   In a `left join` what does not satisfy the condition is not joined, and whoever has nothing left comes
-  once, with nothing beside: for a many-to-many list too.
+  once, with nothing beside: for a many-to-many list too. A path of several steps is joined all in the way
+  that is written: `left join b.Author.Books x` keeps the books with no author.
 - Several classes, with no link between them: `from TBook b, TAuthor a where b.Author = a`, the same with
   `cross join` (every row with every row), and a class joined on a condition, `from TAuthor a left join
   TBook b on b.Author = a and b.Pages > 100` (without `on` it is an error: there is `cross join` for that).
@@ -313,7 +321,7 @@ session, like those of `Query`.
   subqueries are allowed, `join fetch` is not. A subquery used as a value selects
   exactly one value (an object is its key); the fixed filter of its class applies.
   It can have its own `order by`, `limit` and `offset`: `a.id in (select b.Author.id from TBook b order by
-  b.Pages desc limit 2)`. An order with no limit changes nothing, and is not written. After `in`, `all` and `any`
+  b.Pages desc limit 2)`. An order with no limit is not written (the objects its paths go through still have to be there). After `in`, `all` and `any`
   MySQL and MariaDB refuse a limit, and get the subquery inside another one; there it cannot name the query around it
   (`hql-sub-limit`, on both: MariaDB cannot do it, and the library does not tell it from MySQL). `exists` and
   `= (select … limit 1)` can, on every database.
@@ -369,16 +377,18 @@ session, like those of `Query`.
 
   `select b, a`, `select b, b.Author, b.Pages`, `select b.Author`: an alias or a path that ends at a linked object.
   They are the objects of the session: the same one for the same row, whoever reads it, written by
-  `Flush` when they change, and `Need` loads a link for all those of a query. **Where there is none,
-  `AsObject` is nil** (a book with no author, a `left join` with nothing): check it. `IsNull` says it too; read as
+  `Flush` when they change, and `Need` loads a link for all those of a query. `select b.Author` is an inner join, so the
+  books with no author give no row. **In a `left join` with nothing `AsObject` is nil** (`select b, a from TBook b
+  left join b.Author a`): check it. `IsNull` says it too; read as
   a value, an object is its key. Selecting `b.Author` does not fill the property `Author` of `b`: that is
   `join fetch`, which goes only with queries that give the objects of their own class.
   When a single object is selected, `List` and `First` give it (one for each row, so the same author as
-  many times as the books, and nil in the list for the books with none; `select distinct` gives each once); `Rows`
+  many times as the books; with `left join b.Author a` and `select a`, nil in the list for the books with none; `select distinct` gives each once); `Rows`
   works too. `AsObject` on a value is an error.
 - `group by a`, `group by b.Author`: an object is all its columns, which every database accepts, so `a`, any
   property of `a` and `count(…)` can be selected. `order by a` is by its key. `count(b.Author)` and
-  `count(distinct b.Author)` count the objects that are there.
+  `count(distinct b.Author)` count the objects that are there. None of the three loses a row: the books with no author are a
+  group too, unless the query also selects `b.Author` or names one of its properties.
 - `count(*)`, `count(b)`, `count(distinct …)`, `sum`, `min`, `max`, `avg`; `group by` and `having`:
 
       select a.Name, count(b), max(b.Pages) as longest
@@ -443,8 +453,8 @@ session, like those of `Query`.
   parameter. `SetMax` and `SetFirst` win over them, each over its own: `SetMax(5)` on a query that says
   `limit 10 offset 20` takes 5 rows from the 21st. `Count` ignores all four, `First` and `FirstRow` read
   one row (none with a limit of 0). `fetch first 10 rows only` (`next`, `row`) is `limit 10`.
-- A path with dots goes through linked objects, any number of them (`b.Author.Country.Name`).
-  `id` is the key whatever its name, and `b.Author.id` needs no join.
+- A path with dots goes through linked objects, any number of them (`b.Author.Country.Name`): see *Paths
+  through links*, below. `id` is the key whatever its name.
 - Parameters by name (`:name`), set with `SetText`, `SetInteger`, `SetFloat`, `SetBoolean`,
   `SetDate`, `SetTime`, `SetDateTime`, `SetInstant`. A value for a name the query does not have, a
   parameter left without a value, a value of the wrong type are errors before the database is touched.
@@ -479,12 +489,48 @@ session, like those of `Query`.
 - What does not hold is an `EOrmMapping` raised by `CreateQuery`, with the column:
   `query, column 20: the class TBook has no property «Titel»`.
 
+**Paths through links.** As in HQL (*A Guide to Hibernate Query Language* 7.4, 3.2.7: «Implicit joins are always
+treated as inner joins. Multiple occurrences of the same implicit join always refer to the same SQL join»),
+`b.Author.Name` stands for `join b.Author a` and `a.Name`:
+
+| Written | A book with no author |
+|---|---|
+| `where b.Author.Name = 'X'`, `select b.Title, b.Author.Name`, `order by b.Author.Name`, `group by b.Author.Name`, `having min(b.Author.Rating) > 4` | is lost, even if only the `order by` names the author; `Count` does not count it either |
+| `where b.Author.Name is null` | is lost: this finds the books whose author has no name. The books with no author: `b.Author is null` |
+| `where b.Author.Name = 'X' or b.Pages < 10` | **is lost, even if it has 5 pages**: the join comes before the `or`. So for `not (b.Author.Name = 'X')`, `coalesce(b.Author.Name, '-')`, `b.Author.Name not in :names` and `(:name is null or b.Author.Name = :name)` |
+| `select b.Author`, `select b, b.Author` | gives no row |
+| `b.Author.id`, `b.Author is null`, `b.Author is not null`, `b.Author = :key`, `b.Author = a`, `b.Author in (…)` | stays: there is no join, only the column of the link is looked at |
+| `order by b.Author`, `count(b.Author)`, `group by b.Author` alone | stays |
+| `b.Author.Books is empty`, `size(b.Author.Books)`, `… member of b.Author.Books` | stays: who is not there has no books |
+
+- In a path of several steps every object gone through must be there; the last one too, if more than its key is asked.
+  `b.Author.Country.Name` loses the books with no author and those whose author has no country;
+  `b.Author.Country.id` and `b.Author.Country is null` only the first.
+- To keep the rows, write the join: `from TBook b left join b.Author a where a.Name = 'X' or b.Pages < 10`, and
+  `left join a.Country c` for the next step: `a.Country.Name` would lose the books again.
+- Beside a join written in the query: an inner `join b.Author a` is the same join as `b.Author.Name`. A
+  `left join b.Author a` is not: `b.Author.Name` is a second join, an inner one, and the row is lost. So for
+  `left join fetch b.Author order by b.Author.Name`: give it a name, `left join fetch b.Author a order by a.Name`.
+- In a subquery the rows lost are its own: `exists (select … where a.Name = b.Author.Name)` is false for a book with no
+  author, and the book is still there for the other side of an `or`. A subquery that selects `b.Author`
+  selects its key, with no join: after `not in` mind the NULLs.
+- In the condition of a join the rule is the same. `left join TOther x on x.Name = b.Author.Name` loses the books with
+  no author, though it is a left join; `left join a.Books b with b.Author.Name = 'X' or b.Pages > 1` does not join a book
+  with no author (and a `right join` loses it). A path of the joined table that is in the condition and again in
+  `select` is that same join: it loses nothing more.
+- `update` and `delete` have no joins in SQL: a path there is a subquery, and the statement asks as well that what it
+  goes through exists, so the rows are those of the inner join. `update TBook b set b.Title = b.Author.Name` leaves
+  the books with no author alone, and `delete from TBook b where b.Author.Name is null` does not delete them.
+- The fixed filter of a class (`Where`) cannot go through a link, and a `Formula` is SQL: nothing changes for them.
+- An author the class does not see (its fixed filter) is an author that is not there. `b.Author.id` and `b.Author is
+  null` do not ask: they look at the column of the link, where `0` is not NULL either (`EmptyIsNull`).
+
 Where it differs from HQL, on purpose:
 
 | HQL | Here |
 |---|---|
 | class and property names are case-sensitive | they are not: Pascal names are not |
-| `b.author.name` is an inner join: a book with no author is dropped, wherever the path is written | a left join: the book stays. In an `order by` or a `select` no row is lost. In a condition the result is the same only when a missing author makes it fail: `b.Author.Name is null` finds the books with no author, and `b.Author.Name = 'X' or b.Pages < 10` the short ones, while in HQL both drop them. To have what HQL does, write `join b.Author a` and use `a` |
+| a path in the condition of a join, from a class that a `left join` written before may have left empty (`left join b.Author a left join TOther x on x.Name = a.Country.Name`): the country is joined inside the first `left join` | it is joined after it, and a row with no author or no country is lost |
 | `true` and `false` need a substitution in the configuration | they are there, also for a Boolean stored as two texts |
 | positional parameters `?` | named only |
 | `full join` | not there (MySQL and MariaDB do not have it) |
@@ -498,7 +544,6 @@ Where it differs from HQL, on purpose:
 | a value of any type in `cast`, `trunc`, `format`, `overlay`, `collate`, logarithms and trigonometry, `extract(week from …)`, durations | not there; no Boolean in `cast` |
 | `%` between any numbers, a predicate under `is true` | whole numbers only; a Boolean value only |
 | `select new …`; a result of `Object[]` with entities inside | no `select new`; rows are `TOrmRow`, with `AsObject` for the entities |
-| `select b.Author` drops the books with no author (an inner join) | they stay, with nil: a path is a left join here too. `select a from TBook b join b.Author a` does what HQL does |
 | a name with no alias that two entities have is ambiguous | so here with several classes side by side; with one class and the links joined to it, the class of the query wins |
 | several entities and no `select`: the result type says which ones | the objects of the first class |
 | `join fetch` with several entities selected | only with the objects of the class of the query alone |
@@ -522,8 +567,8 @@ what follows can start one. `case` too is a name unless a value or `when` follow
 
 - `update [versioned] Class [[as] alias] set property = value, … [where …]`, `delete [from] Class [[as]
   alias] [where …]`. To the right of `=` and in `where` goes all that goes in a query: `case`, functions, parameters,
-  lists, subqueries (on the same table too), paths with dots (`b.Author.Name`, NULL where there is no
-  author) and lists (`a.Books is empty`). No `join`, `order by` or `limit`.
+  lists, subqueries (on the same table too), paths with dots (`b.Author.Name`: the rows with no
+  author are not changed) and lists (`a.Books is empty`). No `join`, `order by` or `limit`.
 - What is set is a property of the class, or a linked object by its key: `b.Author = :who`, `b.Author =
   null`. Not the key, not a computed property, not a property of a linked object, and nothing twice.
 - All the values are read from the rows as they were: `set b.A = b.B, b.B = b.A` exchanges them, and a subquery
@@ -926,7 +971,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (61 tests)
+    ./build.sh            # compiles and runs the tests: OK (62 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

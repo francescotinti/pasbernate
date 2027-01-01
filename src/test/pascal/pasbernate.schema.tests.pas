@@ -30,6 +30,7 @@ type
     procedure TheSession;
     function Teachers(Session: TOrmSession): string;
     procedure BulkChanges;
+    procedure PathsOfManySteps;
     function ReadOnlyFault(Session: TOrmSession): string;
     procedure TheDraft;
     procedure OnServer(const Variable: string);
@@ -387,6 +388,10 @@ begin
   for Index := 0 to Script.Count - 1 do
     Run(Script[Index]);
   BulkChanges();
+  DropTables();
+  for Index := 0 to Script.Count - 1 do
+    Run(Script[Index]);
+  PathsOfManySteps();
   TheDraft();
   DropTables();
 end;
@@ -463,6 +468,65 @@ begin
   AssertTrue(Refused <> '');
   AssertEquals(3, Int(Number('select count(*) from ps_teachers where school_id is not null')));
   AssertEquals('read-only-class', ReadOnlyFault(Session));
+end;
+
+{ Paths of two steps and more, on a table that points to itself: every object gone through has to be there, the last
+  one only if something more than its key is asked. a has no mentor, a is the mentor of b, b of c, c of d. }
+procedure TSchemaTests.PathsOfManySteps;
+var
+  Session: TOrmSession;
+
+  function Names(const Text: string): string;
+  var
+    Rows: TList<TOrmRow>;
+    Index: Int;
+  begin
+    Rows := TList<TOrmRow>.Create();
+    Session.CreateQuery(Text).Rows(Rows);
+    Result := '';
+    for Index := 0 to Rows.Count - 1 do
+      if Rows[Index].IsNull(0) then
+        Result := Result + '-'
+      else
+        Result := Result + Rows[Index].AsText(0);
+  end;
+
+begin
+  NewUnitOfWork();
+  Session := TOrmSession.Create(FDatabase);
+  Run('insert into ps_schools (id, name) values (1, ''Galilei'')');
+  Run('insert into ps_teachers (id, name, school_id) values (1, ''a'', 1)');
+  Run('insert into ps_teachers (id, name, school_id, mentor_id) values (2, ''b'', 1, 1)');
+  Run('insert into ps_teachers (id, name, school_id, mentor_id) values (3, ''c'', 1, 2)');
+  Run('insert into ps_teachers (id, name, school_id, mentor_id) values (4, ''d'', 1, 3)');
+  AssertEquals('bcd', Names('select t.Name from TTeacher t where t.Mentor.Name <> ''x'' order by t.id'));
+  AssertEquals('cd', Names('select t.Name from TTeacher t where t.Mentor.Mentor.Name <> ''x'' or t.id = 1 order by t.id'));
+  AssertEquals('cd', Names('select t.Name from TTeacher t order by t.Mentor.Mentor.Name'));
+  AssertEquals('d', Names('select t.Name from TTeacher t where t.Mentor.Mentor.Mentor.School.Name = ''Galilei'''));
+  AssertEquals('ab', Names('select t.Mentor.Mentor.Name from TTeacher t order by t.id'));
+  { the key of the second needs the first and not the second }
+  AssertEquals('-12', Names('select t.Mentor.Mentor.id from TTeacher t order by t.id'));
+  AssertEquals('b', Names('select t.Name from TTeacher t where t.Mentor.Mentor is null'));
+  AssertEquals('bcd', Names('select t.Name from TTeacher t order by t.Mentor.Mentor nulls first, t.id'));
+  AssertEquals('3', Names('select count(t.Mentor.Mentor.id) + 1 from TTeacher t'));
+  { the path of a join goes in the way of the join }
+  AssertEquals('--ab', Names('select m.Name from TTeacher t left join t.Mentor.Mentor m order by t.id'));
+  AssertEquals('ab', Names('select m.Name from TTeacher t join t.Mentor.Mentor m order by t.id'));
+  AssertEquals('abcd', Names('select t.Name from TTeacher t left join t.Mentor m left join m.Mentor w where w.Name is null or w.id > 0 order by t.id'));
+  { and a path from what a left join did not find loses the row }
+  AssertEquals('cd', Names('select t.Name from TTeacher t left join t.Mentor m order by m.Mentor.Name'));
+  { in the condition of a left join: who has no mentor is lost; who is joined has to have one }
+  AssertEquals('a--', Names('select x.Name from TTeacher t left join TTeacher x on x.Name = t.Mentor.Name and t.id = 2 order by t.id'));
+  AssertEquals('--b-', Names('select x.Name from TTeacher t left join TTeacher x on x.id = t.id - 1 and x.Mentor.Name = ''a'' order by t.id'));
+  { a subquery on the same table, whose path starts from the query around }
+  AssertEquals('bd', Names('select t.Name from TTeacher t where t.id = 2 or exists (from TTeacher x where x.Name = t.Mentor.Mentor.Name and x.id = 2) order by t.id'));
+  { rows that change }
+  AssertEquals(2, Session.CreateQuery('update TTeacher t set t.Name = t.Mentor.Mentor.Name').Execute());
+  AssertEquals('abab', Names('select t.Name from TTeacher t order by t.id'));
+  AssertEquals(1, Session.CreateQuery('update TTeacher t set t.Name = ''second'' where t.Mentor.Mentor is null').Execute());
+  AssertEquals(0, Session.CreateQuery('delete TTeacher t where t.Mentor.Name is null or t.Mentor.Mentor.Name is null').Execute());
+  AssertEquals(1, Session.CreateQuery('delete TTeacher t where t.Mentor.Mentor.Name = ''second''').Execute());
+  AssertEquals('asecond' + 'a', Names('select t.Name from TTeacher t order by t.id'));
 end;
 
 function TSchemaTests.ReadOnlyFault(Session: TOrmSession): string;

@@ -202,6 +202,7 @@ type
     procedure Links;
     procedure AcrossLinks;
     function BookFault(Example: TOrmExample): string;
+    function Shown(Example: TOrmExample): string;
     procedure Session;
     procedure Cascade;
     procedure Versions;
@@ -246,6 +247,7 @@ type
     procedure QueryInside;
     procedure QueryTuples;
     procedure QueryThrough;
+    procedure ImplicitJoins;
     procedure QueryTogether;
     procedure Tries(const Expected, Text: string);
     procedure BulkWork;
@@ -308,6 +310,7 @@ type
     procedure QueryInsideOnSqlite;
     procedure QueryTuplesOnSqlite;
     procedure QueryThroughOnSqlite;
+    procedure ImplicitJoinsOnSqlite;
     procedure QueryTogetherOnSqlite;
     procedure QueryValuesOnSqlite;
     procedure TheSessionOnSqlite;
@@ -1212,6 +1215,16 @@ begin
   AssertEquals(0, TAuthor(Found[2]).Books.Count);
 end;
 
+{ The titles of the books a search by criteria finds. }
+function TPasbernateTests.Shown(Example: TOrmExample): string;
+var
+  Found: TList<TObject>;
+begin
+  Found := TList<TObject>.Create();
+  FBooks.FindFiltered(Example, Found);
+  Result := Names(Found);
+end;
+
 function TPasbernateTests.BookFault(Example: TOrmExample): string;
 begin
   Result := '';
@@ -1611,11 +1624,11 @@ begin
   AssertEquals('Il visconte', Shelf(FBooks.CreateQuery('from TBook b where b.Pages not in (10) and b.Author.id = 1')));
   AssertEquals('La storia, Anonimo', Shelf(FBooks.CreateQuery('from TBook b where b.id >= 3 and b.Title not like ''Il%''')));
   AssertEquals('Il visconte, La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Pages not between 0 and 10')));
-  { a book with no author is not lost when the order goes through the link }
-  AssertEquals('Il barone, Il visconte, La storia, Anonimo', Shelf(FBooks.CreateQuery(
+  { a path through a link is an inner join: a book with no author is lost, also when only the order goes through it }
+  AssertEquals('Il barone, Il visconte, La storia', Shelf(FBooks.CreateQuery(
     'from TBook b order by coalesce(b.Author.Name, ''zzz''), b.Title')));
-  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b order by b.Author.Name').Count()));
-  AssertEquals('Anonimo', Shelf(FBooks.CreateQuery('from TBook b where b.Author.Name is null')));
+  AssertEquals(3, Int(FBooks.CreateQuery('from TBook b order by b.Author.Name').Count()));
+  AssertEquals('', Shelf(FBooks.CreateQuery('from TBook b where b.Author.Name is null')));
   AssertEquals('Calandra', Writers(FAuthors.CreateQuery('from TAuthor a where a.Born is null')));
   AssertEquals('', Writers(FAuthors.CreateQuery('from TAuthor a where a.Note is not null')));
   { arithmetic and functions }
@@ -2165,6 +2178,8 @@ begin
   QueryTuples();
   Open(Address);
   QueryThrough();
+  Open(Address);
+  ImplicitJoins();
   Open(Address);
   QueryTogether();
   Open(Address);
@@ -3083,8 +3098,10 @@ begin
   AssertEquals(60, Int(Row.AsInteger(Row.IndexOf('Twice'))));
   AssertEquals('Il visconte:40|Il barone:20|', Table(FBooks.CreateQuery(
     'select b.Title, b.Pages * 2 as twice from TBook b order by twice desc').SetFirst(1).SetMax(2)));
-  AssertEquals('Il barone:Calvino|Anonimo:null|', Table(FBooks.CreateQuery(
+  AssertEquals('Il barone:Calvino|', Table(FBooks.CreateQuery(
     'select b.Title, b.Author.Name from TBook b where b.Pages <= 10 order by b.Pages desc')));
+  AssertEquals('Il barone:Calvino|Anonimo:null|', Table(FBooks.CreateQuery(
+    'select b.Title, a.Name from TBook b left join b.Author a where b.Pages <= 10 order by b.Pages desc')));
   { count, sum, min, max, avg over all the rows }
   AssertEquals(4, Int(FBooks.CreateQuery('select count(*) from TBook').FirstRow().AsInteger(0)));
   Row := FBooks.CreateQuery('select count(b), sum(b.Pages), min(b.Pages), max(b.Pages), avg(b.Pages) from TBook b where b.Pages > :none')
@@ -3240,11 +3257,12 @@ begin
     'from TAuthor a where a.id in (select b.Author.id from TBook b where b.Pages in :pages)').SetIntegers('pages', Ints([30, 31]))));
   AssertEquals('Calvino:2|', Table(FAuthors.CreateQuery(
     'select a.Name, count(b) from TAuthor a join a.Books b group by a.Name having count(b) in :counts').SetIntegers('counts', Ints([2, 3]))));
-  { nothing is in an empty list, and everything is out of it, a book with no author too }
+  { nothing is in an empty list, and everything is out of it; the book with no author is lost by the path }
   Nothing := TList<Int>.Create();
   AssertEquals('', Shelf(FBooks.CreateQuery('from TBook b where b.id in :ids').SetIntegers('ids', Nothing)));
   AssertEquals(0, Int(FBooks.CreateQuery('from TBook b where b.id in (:ids)').SetIntegers('ids', Nothing).Count()));
-  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b where b.Author.Name not in :names').SetTexts('names', TList<String>.Create()).Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b left join b.Author a where a.Name not in :names').SetTexts('names', TList<String>.Create()).Count()));
+  AssertEquals(3, Int(FBooks.CreateQuery('from TBook b where b.Author.Name not in :names').SetTexts('names', TList<String>.Create()).Count()));
   AssertEquals(4, Int(FBooks.CreateQuery('from TBook b where not (b.id in :ids)').SetIntegers('ids', Nothing).Count()));
   AssertEquals('Il barone', Shelf(FBooks.CreateQuery('from TBook b where b.Pages + 1 in :ids or b.Pages = :pages')
     .SetIntegers('ids', Nothing).SetInteger('pages', 10)));
@@ -3341,7 +3359,8 @@ begin
   AssertEquals('hql-type', FaultCode(FBooks, 'from TBook b where +b.Title = ''x'''));
   AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a.Rating % 2 = 1'));
   { a value joined with NULL is NULL, on every database }
-  AssertEquals(2, Int(FBooks.CreateQuery('from TBook b where b.Title || b.Author.Name is null').Count()));
+  AssertEquals(2, Int(FBooks.CreateQuery('from TBook b left join b.Author a where b.Title || a.Name is null').Count()));
+  AssertEquals(0, Int(FBooks.CreateQuery('from TBook b where b.Title || b.Author.Name is null').Count()));
   { like with its escape, and without looking at the case }
   AssertEquals('50% di sconto', Shelf(FBooks.CreateQuery('from TBook b where b.Title like ''%!%%'' escape ''!''')));
   AssertEquals('A_B', Shelf(FBooks.CreateQuery('from TBook b where b.Title like :pattern escape :sign').SetText('pattern', '%\_%').SetText('sign', '\')));
@@ -3365,6 +3384,8 @@ begin
   AssertEquals('Calandra, Buzzati, Morante, Calvino', Writers(FAuthors.CreateQuery(
     'select distinct a from TAuthor a left join a.Books b order by a.Born nulls first')));
   AssertEquals('A_B, 50% di sconto, Il visconte, Il barone, La storia', Shelf(FBooks.CreateQuery(
+    'from TBook b left join b.Author a order by a.Name || :end nulls first, b.Title desc').SetText('end', 'x')));
+  AssertEquals('Il visconte, Il barone, La storia', Shelf(FBooks.CreateQuery(
     'from TBook b order by b.Author.Name || :end nulls first, b.Title desc').SetText('end', 'x')));
   AssertEquals('Calandra:null|Buzzati:null|Morante:30|Calvino:20|', Table(FAuthors.CreateQuery(
     'select a.Name, max(b.Pages) as longest from TAuthor a left join a.Books b group by a.Name order by longest desc nulls first, a.Name desc')));
@@ -4078,16 +4099,18 @@ begin
   Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
   Run('insert into pb_favourites (author_id, book_id) values (3, 1)');
   NewUnitOfWork();
-  { several objects in a row, with values beside them; a link that leads nowhere is nil }
-  AssertEquals('Il barone:Calvino:10|Il visconte:Calvino:20|La storia:Morante:30|Anonimo:nil:5|', Mixed(FBooks.CreateQuery(
+  { several objects in a row, with values beside them; a link that leads nowhere gives no row, in a left join nil }
+  AssertEquals('Il barone:Calvino:10|Il visconte:Calvino:20|La storia:Morante:30|', Mixed(FBooks.CreateQuery(
     'select b, b.Author, b.Pages from TBook b order by b.id')));
+  AssertEquals('Il barone:Calvino:10|Il visconte:Calvino:20|La storia:Morante:30|Anonimo:nil:5|', Mixed(FBooks.CreateQuery(
+    'select b, a, b.Pages from TBook b left join b.Author a order by b.id')));
   AssertEquals('Calvino:Il visconte|Morante:La storia|', Mixed(FAuthors.CreateQuery(
     'select a, b from TAuthor a join a.Books b where b.Pages >= 20 order by a.Name')));
   { they are the objects of the session: the same one for the same row, whoever reads it }
   NewUnitOfWork();
   Calvino := TAuthor(FAuthors.Find(1));
   Rows := TList<TOrmRow>.Create();
-  FBooks.CreateQuery('select b, b.Author as writer from TBook b order by b.id').Rows(Rows);
+  FBooks.CreateQuery('select b, a as writer from TBook b left join b.Author a order by b.id').Rows(Rows);
   AssertEquals(4, Rows.Count);
   AssertTrue(Rows[0].AsObject(1) = Calvino);
   AssertTrue(Rows[1].AsObject(Rows[1].IndexOf('Writer')) = Calvino);
@@ -4109,6 +4132,9 @@ begin
   NewUnitOfWork();
   Found := TList<TObject>.Create();
   FBooks.CreateQuery('select b.Author from TBook b order by b.id').List(Found);
+  AssertEquals('Calvino, Calvino, Morante', Names(Found));
+  Found := TList<TObject>.Create();
+  FBooks.CreateQuery('select a from TBook b left join b.Author a order by b.id').List(Found);
   AssertEquals(4, Found.Count);
   AssertEquals('Calvino', TAuthor(Found[0]).Name);
   AssertTrue(Found[0] = Found[1]);
@@ -4142,8 +4168,10 @@ begin
     'select a, count(b) from TAuthor a left join a.Books b group by a order by a.Name')));
   AssertEquals('Calvino:30:Calvino|', Mixed(FAuthors.CreateQuery(
     'select a, sum(b.Pages) as pages, a.Name from TAuthor a join a.Books b group by a having count(b) > 1 order by pages')));
-  AssertEquals('nil:1:5|Calvino:2:20|Morante:1:30|', Mixed(FBooks.CreateQuery(
+  AssertEquals('Calvino:2:20|Morante:1:30|', Mixed(FBooks.CreateQuery(
     'select b.Author, count(*), max(b.Pages) as longest from TBook b group by b.Author order by longest')));
+  AssertEquals('nil:1:5|Calvino:2:20|Morante:1:30|', Mixed(FBooks.CreateQuery(
+    'select a, count(*), max(b.Pages) as longest from TBook b left join b.Author a group by a order by longest')));
   AssertEquals('1:2|2:1|', Mixed(FBooks.CreateQuery(
     'select b.Author.id, count(b) from TBook b where b.Pages > 5 group by b.Author having b.Author <> 7 order by b.Author')));
   AssertEquals('Calvino', Writers(FAuthors.CreateQuery('select a from TAuthor a join a.Books b group by a having count(b) > 1')));
@@ -4166,21 +4194,24 @@ begin
     'select b, b.Author from TBook b where b.Pages > 5 order by b.Author desc, b')));
   AssertEquals('La storia:Morante|Il visconte:Calvino|Il barone:Calvino|', Mixed(FBooks.CreateQuery(
     'select b, b.Author as writer from TBook b where b.Pages > 5 order by writer desc, 1 desc')));
-  AssertEquals('nil|Calvino|Morante|', Mixed(FBooks.CreateQuery('select distinct b.Author from TBook b order by b.Author nulls first')));
+  AssertEquals('Calvino|Morante|', Mixed(FBooks.CreateQuery('select distinct b.Author from TBook b order by b.Author nulls first')));
+  AssertEquals('nil|Calvino|Morante|', Mixed(FBooks.CreateQuery('select distinct a from TBook b left join b.Author a order by a nulls first')));
   AssertEquals('Anonimo, La storia, Il barone, Il visconte', Shelf(FBooks.CreateQuery('from TBook b order by b.Author desc nulls first')));
   { counted: the objects with that link, each once }
   AssertEquals('3:2:4|', Table(FBooks.CreateQuery('select count(b.Author), count(distinct b.Author), count(b) from TBook b')));
   { Count says how many List, or Rows, would give }
-  AssertEquals(4, Int(FBooks.CreateQuery('select b, b.Author from TBook b').Count()));
-  AssertEquals(4, Int(FBooks.CreateQuery('select b.Author from TBook b').Count()));
-  AssertEquals(3, Int(FBooks.CreateQuery('select distinct b.Author from TBook b').Count()));
-  AssertEquals(3, Int(FBooks.CreateQuery('select b.Author, count(*) from TBook b where b.Pages > :none group by b.Author order by 2')
+  AssertEquals(3, Int(FBooks.CreateQuery('select b, b.Author from TBook b').Count()));
+  AssertEquals(3, Int(FBooks.CreateQuery('select b.Author from TBook b').Count()));
+  AssertEquals(2, Int(FBooks.CreateQuery('select distinct b.Author from TBook b').Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('select b, a from TBook b left join b.Author a').Count()));
+  AssertEquals(3, Int(FBooks.CreateQuery('select distinct a from TBook b left join b.Author a').Count()));
+  AssertEquals(2, Int(FBooks.CreateQuery('select b.Author, count(*) from TBook b where b.Pages > :none group by b.Author order by 2')
     .SetInteger('none', 0).Count()));
   AssertEquals(1, Int(FAuthors.CreateQuery('select a from TAuthor a join a.Books b group by a having count(b) > 1').Count()));
   AssertEquals(2, Int(FAuthors.CreateQuery('select a.Name, a from TAuthor a where a.Rating > 4.2').SetMax(1).Count())
     + Int(Number('select count(*) from pb_authors where rating = 3.5')));
   { an object waiting to be deleted is not found: its row goes, or it is nil where there could be none }
-  Query := FBooks.CreateQuery('select b, b.Author from TBook b order by b.id');
+  Query := FBooks.CreateQuery('select b, a from TBook b left join b.Author a order by b.id');
   FBooks.Remove(FBooks.Find(1));
   FAuthors.Remove(FAuthors.Find(2));
   AssertEquals('Il visconte:Calvino|La storia:nil|Anonimo:nil|', Mixed(Query));
@@ -4190,7 +4221,7 @@ begin
   AssertTrue(FCities.Save(City('Roma', 'IT')) > 0);
   AssertTrue(FCities.Save(City('Atlantide', '')) > 0);
   Rows := TList<TOrmRow>.Create();
-  FCities.CreateQuery('select c, c.Country, count(*) from TCity c group by c, c.Country order by c').Rows(Rows);
+  FCities.CreateQuery('select c, n, count(*) from TCity c left join c.Country n group by c, n order by c').Rows(Rows);
   AssertEquals('Roma Italia IT', TCity(Rows[0].AsObject(0)).Name + ' ' + TCountry(Rows[0].AsObject(1)).Name + ' ' + Rows[0].AsText(1));
   AssertTrue(Rows[1].AsObject(1) = nil);
   { what is refused }
@@ -4279,7 +4310,7 @@ begin
   AssertEquals('hql-ambiguous: query, column 36: «id» is a property of more than one class of the query (TBook, TAuthor): write its alias in front',
     QueryFault('from TBook b, TAuthor a where a.id=id'));
   { a path through a link joined with a condition is still the whole link }
-  AssertEquals('Il barone:nil:Calvino|Il visconte:nil:Calvino|La storia:Morante:Morante|Anonimo:nil:nil|', Mixed(FBooks.CreateQuery(
+  AssertEquals('Il barone:nil:Calvino|Il visconte:nil:Calvino|La storia:Morante:Morante|', Mixed(FBooks.CreateQuery(
     'select b, a, b.Author from TBook b left join b.Author a with a.Rating > 4.6 order by b.id')));
   { «cross» is a name unless «join» follows }
   AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook cross where cross.Pages = 30')));
@@ -4333,8 +4364,10 @@ begin
   AssertEquals('Il barone', TBook(Found[2]).Title);
   AssertEquals(5, Int(FBooks.CreateQuery('from TBook b right join b.Author a').Count()));
   AssertEquals(4, Int(FBooks.CreateQuery('select distinct b from TBook b right join b.Author a').Count()));
-  AssertEquals('nil:Buzzati|nil:Calandra|', Mixed(FBooks.CreateQuery(
+  AssertEquals('', Mixed(FBooks.CreateQuery(
     'select b.Author, a from TBook b right join b.Author a where b.id is null order by a.Name')));
+  AssertEquals('nil:Buzzati|nil:Calandra|', Mixed(FBooks.CreateQuery(
+    'select w, a from TBook b right join b.Author a left join b.Author w where b.id is null order by a.Name')));
   { the filter of the class of the query decides what there is to join, and drops no row of the other }
   AssertEquals('nil:Il barone|Il visconte:Il visconte|La storia:La storia|nil:Anonimo|', Mixed(
     TOrmSession.Create(FDatabase).CreateQuery('select l, b from TLongBook l right join TBook b on l.id = b.id order by b.id')));
@@ -4426,10 +4459,11 @@ begin
   AssertEquals(4, Changed('update TBook b set b.Title = ''other'' where not exists (select x.id from TBook x where x.Title = ''other'') and b.Title <> ''longest'''));
   AssertEquals(2, Changed('update TBook b set b.Pages = b.Pages * 2 where b.AuthorId in (select x.AuthorId from TBook x group by x.AuthorId having count(*) > 1)'));
   AssertEquals('other:2:1|other:6:1|other:6:2|other:10:3|longest:15:0|', BooksNow());
-  { a path with dots on the right, in an expression, in a subquery; nothing where there is no author }
-  AssertEquals(5, Changed('update TBook b set b.Title = b.Author.Name || ''!'''));
-  AssertEquals('Calvino!:2:1|Calvino!:6:1|Morante!:6:2|Buzzati!:10:3|null:15:0|', BooksNow());
-  AssertEquals(1, Changed('update TBook b set b.Title = ''Anonimo'' where b.Author.Name is null'));
+  { a path with dots on the right, in an expression, in a subquery; the book with no author is not changed }
+  AssertEquals(4, Changed('update TBook b set b.Title = b.Author.Name || ''!'''));
+  AssertEquals('Calvino!:2:1|Calvino!:6:1|Morante!:6:2|Buzzati!:10:3|longest:15:0|', BooksNow());
+  AssertEquals(0, Changed('update TBook b set b.Title = ''Anonimo'' where b.Author.Name is null'));
+  AssertEquals(1, Changed('update TBook b set b.Title = ''Anonimo'' where not exists (from TAuthor a where b.Author = a)'));
   AssertEquals(1, Changed('update TBook b set b.Pages = 1 where exists (select a.id from TAuthor a where a.Name = b.Author.Name and a.Name like ''Mor%'')'));
   { the lists: of the class, of a linked object }
   AssertEquals(1, FAuthors.CreateQuery('update TAuthor a set a.Note = ''no books'' where a.Books is empty').Execute());
@@ -5411,14 +5445,15 @@ begin
   Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
   Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
   FWrong := '';
-  Tries('Il barone:Calvino|Il visconte:Calvino|La storia:null|Il deserto:null|Anonimo:null|', 'select b.Title, w.Name from TBook b left join TAuthor w on w.id = b.AuthorId and b.Author.Name = ''Calvino'' order by b.id');
+  Tries('Il barone:Calvino|Il visconte:Calvino|La storia:null|Il deserto:null|', 'select b.Title, w.Name from TBook b left join TAuthor w on w.id = b.AuthorId and b.Author.Name = ''Calvino'' order by b.id');
+  Tries('Il barone:Calvino|Il visconte:Calvino|La storia:null|Il deserto:null|Anonimo:null|', 'select b.Title, w.Name from TBook b left join b.Author a left join TAuthor w on w.id = b.AuthorId and a.Name = ''Calvino'' order by b.id');
   Tries('Calvino:null|Morante:La storia|Buzzati:null|Calandra:null|', 'select a.Name, b.Title from TAuthor a left join a.Books b with b.Author.Name = ''Morante'' order by a.id, b.id');
   Tries('Morante:La storia|', 'select a.Name, b.Title from TAuthor a join a.Books b with b.Author.Name = ''Morante''');
   Tries('Calvino:Il deserto:Buzzati|Morante:null:null|Buzzati:null:null|Calandra:null:null|', 'select a.Name, f.Title, f.Author.Name from TAuthor a left join a.Favourites f with f.Author.Name = ''Buzzati'' order by a.'
     + 'id');
   Tries('Calvino:Il deserto|', 'select a.Name, f.Title from TAuthor a join a.Favourites f with f.Author.Name = ''Buzzati''');
   Tries('Il visconte:Calvino|La storia:Morante|Il deserto:Buzzati|null:Calandra|', 'select b.Title, a.Name from TBook b right join TAuthor a on b.Author.Name = a.Name and b.Pages > 10 order by a.id, b.id');
-  Tries('null:1|null:2|La storia:3|null:4|null:5|', 'select b.Title, x.id from TBook b right join TBook x on x.id = b.id and x.Author.Name = ''Morante'' order by x.id');
+  Tries('null:1|null:2|La storia:3|null:4|', 'select b.Title, x.id from TBook b right join TBook x on x.id = b.id and x.Author.Name = ''Morante'' order by x.id');
   Tries('Il barone', 'from TBook b join TBook x on x.Author.Name = b.Author.Name and x.Pages > b.Pages');
   Tries('Il barone:Il visconte:Calvino|', 'select b.Title, x.Title, x.Author.Name from TBook b join TBook x on x.Author.Name = b.Author.Name and x.Pages > b.Pages '
     + 'where b.Author.Rating > 4');
@@ -5427,6 +5462,109 @@ begin
   Tries('Il deserto:1|Il barone:2|La storia:2|', 'select f.Title, a.id from TAuthor a join a.Favourites f with f.Author.id <> a.id or f.Author.Name = ''Morante'' where f.Au'
     + 'thor.Rating > 4 and (a.id, f.id) <> (1, 3) order by a.id, f.id');
   AssertEquals('', FWrong);
+end;
+
+procedure TPasbernateTests.ImplicitJoinsOnSqlite;
+begin
+  Open(FFolder + '/implicitjoins.sqlite');
+  ImplicitJoins();
+end;
+
+{ The query language: a path through a link is an inner join, wherever it is written, and where it is none. Two
+  books have no author: one says 0, one has nothing. }
+procedure TPasbernateTests.ImplicitJoins;
+begin
+  SeedBooks();
+  Run('insert into pb_books (id, title, author_id, pages) values (6, ''Apocrifo'', null, 50)');
+  Run('insert into pb_favourites (author_id, book_id) values (1, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (1, 5)');
+  FWrong := '';
+  { where; the other side of an "or" does not bring the row back }
+  Tries('Il barone, Il visconte', 'from TBook b where b.Author.Name = ''Calvino'' order by b.id');
+  Tries('La storia, Il deserto', 'from TBook b where b.Author.Name = ''Morante'' or b.Pages >= 40 order by b.id');
+  Tries('La storia, Il deserto, Apocrifo', 'from TBook b left join b.Author a where a.Name = ''Morante'' or b.Pages >= 40 order by b.id');
+  Tries('', 'from TBook b where b.Author.Name is null');
+  Tries('Anonimo, Apocrifo', 'from TBook b left join b.Author a where a.Name is null order by b.id');
+  Tries('La storia, Il deserto', 'from TBook b where not (b.Author.Name = ''Calvino'') order by b.id');
+  Tries('La storia, Il deserto', 'from TBook where Author.Name <> ''Calvino'' order by id');
+  Tries('Il barone, Il visconte, La storia, Il deserto', 'from TBook b where coalesce(b.Author.Name, ''?'') <> ''x'' order by b.id');
+  { select, order by, group by, having: only there }
+  Tries('Il barone:Calvino|Il visconte:Calvino|La storia:Morante|Il deserto:Buzzati|', 'select b.Title, b.Author.Name from TBook b order by b.id');
+  Tries('Il deserto, Il barone, Il visconte, La storia', 'from TBook b order by b.Author.Name, b.id');
+  Tries('Il deserto, Il barone, Il visconte, La storia', 'select distinct b from TBook b order by b.Author.Name, b.id');
+  Tries('4|', 'select count(*) from TBook b order by min(b.Author.Name)');
+  Tries('Buzzati:1|Calvino:2|Morante:1|', 'select b.Author.Name, count(*) from TBook b group by b.Author.Name order by 1');
+  Tries('1:2|2:1|3:1|', 'select b.AuthorId, count(*) from TBook b group by b.AuthorId having min(b.Author.Rating) > 0 order by 1');
+  Tries('4|', 'select sum(case when b.Author.Name = ''x'' then 0 else 1 end) from TBook b');
+  Tries('4|', 'select count(b.Author.Name) from TBook b');
+  { an object that is selected }
+  Tries('Calvino, Calvino, Morante, Buzzati', 'select b.Author from TBook b order by b.id');
+  Tries('Il barone:Calvino|Il visconte:Calvino|La storia:Morante|Il deserto:Buzzati|', 'select b, b.Author from TBook b order by b.id');
+  { no join: the key, "is null", a comparison of objects, the key of a parameter }
+  Tries('Il barone:1|Il visconte:1|La storia:2|Il deserto:3|Anonimo:0|Apocrifo:null|', 'select b.Title, b.Author.id from TBook b order by b.id');
+  Tries('La storia, Apocrifo', 'from TBook b where b.Author.id = 2 or b.Pages = 50 order by b.id');
+  Tries('Apocrifo', 'from TBook b where b.Author.id is null');
+  Tries('Apocrifo', 'from TBook b where b.Author is null');
+  Tries('La storia, Il deserto, Anonimo', 'from TBook b where b.Author is not null and b.id > 2 order by b.id');
+  Tries('Il barone, Il visconte, Apocrifo', 'from TBook b where b.Author = :cut or b.Pages = 50 order by b.id');
+  Tries('Il barone, Apocrifo', 'from TBook b where b.Author in (:cut, 77) and b.Pages < 15 or b.Pages = 50 order by b.id');
+  Tries('Il barone, Apocrifo', 'from TBook b where exists (from TAuthor a where b.Author = a and a.id = 1) and b.Pages < 15 or b.Pages = 50 order by b.id');
+  { an object counted, in the order, in a group that is not selected: no row is lost }
+  Tries('4:3:6|', 'select count(b.Author), count(distinct b.Author), count(*) from TBook b');
+  Tries('Il deserto, La storia, Il barone, Il visconte, Anonimo, Apocrifo', 'from TBook b order by b.Author desc nulls last, b.id');
+  Tries('2|2|1|1|', 'select count(*) from TBook b group by b.Author order by 1 desc');
+  Tries('2|1|1|', 'select count(*) from TBook b group by b.Author having min(b.Author.Rating) > 0 order by 1 desc');
+  { one and the same join, whoever asks first: the one that loses rows wins }
+  Tries('4:4|', 'select count(b.Author), count(b.Author.Name) from TBook b');
+  Tries('Calvino:2|Morante:1|Buzzati:1|', 'select b.Author.Name, count(*) from TBook b group by b.Author order by b.Author');
+  Tries('Calvino:2|Morante:1|Buzzati:1|', 'select b.Author, count(b.Author) from TBook b group by b.Author order by b.Author');
+  { the lists of an object that is not there are empty, and the row stays }
+  Tries('2|2|1|1|0|0|', 'select size(b.Author.Books) from TBook b order by b.id');
+  Tries('Anonimo, Apocrifo', 'from TBook b where b.Author.Books is empty order by b.id');
+  Tries('Il barone, Il visconte, Apocrifo', 'from TBook b where b.Author.Favourites is not empty or b.Pages = 50 order by b.id');
+  { beside a join written in the query: an inner one is the same join, a left one is another }
+  Tries('Il barone:Calvino|Il visconte:Calvino|La storia:Morante|Il deserto:Buzzati|', 'select b.Title, b.Author.Name from TBook b join b.Author a order by b.id');
+  Tries('Il barone:Calvino|Il visconte:Calvino|La storia:Morante|Il deserto:Buzzati|', 'select b.Title, a.Name from TBook b left join b.Author a order by b.Author.id, b.Author.Rating, b.id');
+  Tries('Il barone, Il visconte, La storia, Il deserto', 'from TBook b left join fetch b.Author order by b.Author.id, b.Author.Name, b.id');
+  Tries('Il deserto, Il barone, Il visconte, La storia, Anonimo, Apocrifo', 'from TBook b left join fetch b.Author a order by a.Name nulls last, b.id');
+  Tries('Calvino:La storia|', 'select a.Name, f.Title from TAuthor a left join a.Favourites f where a.id = 1 and f.Author.Name = ''x'' or a.id = 1 order by f.Title nulls first');
+  { the joins written in the query go through a link in their own way }
+  Tries('Il barone:2|Il visconte:2|La storia:1|Il deserto:1|Anonimo:0|Apocrifo:0|', 'select b.Title, count(x) from TBook b left join b.Author.Books x group by b.id, b.Title order by b.id');
+  Tries('Il barone:2|Il visconte:2|La storia:1|Il deserto:1|', 'select b.Title, count(x) from TBook b join b.Author.Books x group by b.id, b.Title order by b.id');
+  { inside a subquery the rows lost are those of the subquery }
+  Tries('Il barone, Il visconte, Apocrifo', 'from TBook b where exists (select a.id from TAuthor a where a.Name = b.Author.Name and a.Rating = 4.5) or b.Pages = 50 order by b.id');
+  Tries('Calvino', 'from TAuthor a where a.id = 1 and exists (select f.Author.Name from a.Favourites f)');
+  Tries('', 'from TAuthor a where exists (select f.Author.Name from a.Favourites f where f.Pages = 5)');
+  Tries('Calvino', 'from TAuthor a where exists (select f.Author.id from a.Favourites f where f.Pages = 5)');
+  Tries('4:6|', 'select (select count(x.Author.Name) from TBook x), (select count(*) from TBook x) from TAuthor a where a.id = 1');
+  Tries('Calvino', 'from TAuthor a where a.Name not in (select b.Author.Name from TBook b where b.id > 2)'
+    + ' and a.Rating > 4');
+  { queries put together }
+  Tries('Buzzati|Calvino|Morante|', 'select b.Author.Name from TBook b union select b.Author.Name from TBook b where b.Pages > 20 order by 1');
+  { the criteria of the DAO keep the rows }
+  AssertEquals('', FWrong);
+  AssertEquals('Anonimo, Apocrifo', Shown(TOrmExample.Create(nil).WhereNull('Author.Name').OrderBy('Title')));
+  AssertEquals(6, Int(FBooks.CountFiltered(TOrmExample.Create(nil).OrderBy('Author.Name'))));
+  AssertEquals('La storia, Il deserto, Apocrifo', Shown(TOrmExample.Create(nil).AnyOf(
+    TOrmExample.Create(nil).WhereText('Author.Name', ocEqual, 'Morante').WhereInteger('Pages', ocGreaterOrEqual, 40)).OrderBy('Id')));
+  { how many: Count, List and the pages agree }
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b order by b.Author.Name').Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('select distinct b from TBook b order by b.Author.Name').Count()));
+  AssertEquals(6, Int(FBooks.CreateQuery('from TBook b order by b.Author').Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b order by b.Author.Name || :end').SetText('end', 'x').Count()));
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b order by b.Author.Name, b.id').SetFirst(3)));
+  { rows that change: those with no author are left alone, by what is written and by the condition }
+  AssertEquals(4, Changed('update TBook b set b.Pages = b.Pages + b.Author.id where b.Author.Name <> ''x'' or b.Pages >= 5'));
+  AssertEquals('Il barone:11:1|Il visconte:21:1|La storia:32:2|Il deserto:43:3|Anonimo:5:0|Apocrifo:50:null|', BooksNow());
+  AssertEquals(4, Changed('update TBook b set b.Title = b.Author.Name, b.Pages = b.id'));
+  AssertEquals('Calvino:1:1|Calvino:2:1|Morante:3:2|Buzzati:4:3|Anonimo:5:0|Apocrifo:50:null|', BooksNow());
+  AssertEquals(0, Changed('delete from TBook b where b.Author.Name is null'));
+  AssertEquals(1, Changed('delete from TBook b where b.Author.Name = ''Buzzati'' or b.Pages >= 5'));
+  { no join, no row left alone }
+  AssertEquals(2, Changed('update TBook b set b.Pages = 7 where b.Author.Books is empty'));
+  AssertEquals(1, Changed('update TBook b set b.Pages = 8 where b.Author is null'));
+  AssertEquals(1, Changed('delete from TBook b where b.Author.id = 2 or b.Author.id = 77'));
+  AssertEquals('Calvino:1:1|Calvino:2:1|Anonimo:7:0|Apocrifo:8:null|', BooksNow());
 end;
 
 procedure TPasbernateTests.QueryTogetherOnSqlite;
