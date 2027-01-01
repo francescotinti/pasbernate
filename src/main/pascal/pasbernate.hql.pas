@@ -6,6 +6,7 @@
     select a, count(b) from TAuthor a join TBook b on b.Author = a group by a
     update TBook b set b.Pages = b.Pages + 1, b.Title = :title where b.Author.Name = 'Calvino'
     delete from TBook b where b.Pages = 0
+    select a.Name from TAuthor a union select b.Title from TBook b order by 1
 
   This unit only reads the text and builds its tree (HqlParse): it knows nothing of classes,
   tables or databases. Whoever translates the tree into SQL is the DAO (pasbernate.core), which
@@ -24,9 +25,10 @@ type
   THqlNodeKind = (
     { values }
     hnPath, hnInteger, hnFloat, hnText, hnBoolean, hnNull, hnParam, hnFunction, hnAggregate, hnNegate, hnArithmetic,
-    hnConcat, hnCase, hnSubquery, hnQuantified,
+    hnConcat, hnCase, hnSubquery, hnQuantified, hnElements, hnTuple,
     { conditions }
-    hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsTrue, hnIsEmpty, hnAnd, hnOr, hnNot, hnExists, hnMember);
+    hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsTrue, hnIsEmpty, hnAnd, hnOr, hnNot, hnExists, hnMember,
+    hnDistinctFrom);
 
   { Where the rows with no value go in an "order by": as the database does, or as it was written. }
   THqlNulls = (hoNullsAsDatabase, hoNullsFirst, hoNullsLast);
@@ -51,7 +53,10 @@ type
     hnCompare     Text (= <> < <= > >=), Children[0], Children[1]
     hnLike        Text (like, ilike), Children[0], Children[1], Children[2] if there is an "escape", Negated
     hnSubquery    Sub (a query between parentheses, used as a value)
-    hnQuantified  Sub, Text (all, any): every row or some row of the query, at the right of a comparison
+    hnQuantified  Sub, Text (all, any): every row or some row of the query, at the right of a comparison; with
+                  no Sub, Children[0] is the path of a list: all(elements(a.Books))
+    hnElements    Text (max, min), Children[0] (the path of a list): max(elements(a.Books))
+    hnTuple       Children, two or more values between parentheses: (b.Title, b.Pages)
     hnExists      Sub
     hnIn          Children[0] and then the values of the list (none, or one hnSubquery), Negated; an hnParam
                   among them can be a list of values, known only when the query is run
@@ -59,6 +64,7 @@ type
     hnIsNull      Children[0], Negated
     hnIsTrue      Children[0], IntValue (1: is true, 0: is false), Negated
     hnIsEmpty     Children[0] (the path of a list), Negated
+    hnDistinctFrom  Children[0], Children[1]: two values, or NULL and a value; Negated: "is not distinct from"
     hnMember      Children[0] (an object or its key), Children[1] (the path of a list), Negated
     hnAnd, hnOr   Children[0], Children[1]       hnNot  Children[0] }
   THqlNode = class
@@ -128,7 +134,10 @@ type
     Value: THqlNode;
   end;
 
-  { A query, read. An "update" has the class, the alias, Assignments and Where; a "delete" the class, the
+  { Several queries put together have Members and Operators, and Orders, Limit and Offset for the whole;
+    the class is that of the first of them.
+
+    A query, read. An "update" has the class, the alias, Assignments and Where; a "delete" the class, the
     alias and Where. }
   THqlStatement = class
   public
@@ -150,7 +159,13 @@ type
     { nil if there is no "where" }
     Where: THqlNode;
     Orders: TList<THqlOrder>;
-    { "limit" and "offset": an hnInteger or an hnParam; nil if they are not there }
+    { the queries of a "union", an "intersect", an "except" (empty: this is one query), and what is between
+      them, one less: "union", "union all", "intersect", "except". Done from left to right }
+    Members: TList<THqlStatement>;
+    Operators: TList<String>;
+    { in a subquery, "from a.Books b": the path of the link (EntityName is ''); nil if a class is named }
+    SourcePath: THqlNode;
+    { "limit" (or "fetch first … rows only") and "offset": an hnInteger or an hnParam; nil if they are not there }
     Limit, Offset: THqlNode;
     { the names of the parameters, lowercase, each once, in order of appearance; a subquery shares
       the list of the query it is in }
@@ -185,7 +200,10 @@ type
     FSource: string;
     FTokens: TList<THqlToken>;
     FNext: Int;
-    FStatement: THqlStatement;
+    { the parameters of the whole text }
+    FParams: TList<String>;
+    { reading a "select" with its "from" still to come }
+    FLeading: Boolean;
     procedure Tokenize;
     function Peek: THqlToken;
     function Take: THqlToken;
@@ -217,11 +235,16 @@ type
     function ParseCharacter: THqlNode;
     function StartsCase: Boolean;
     function OneOf(const Names: array of string): string;
-    function NewStatement(Nested: Boolean): THqlStatement;
+    function NewStatement: THqlStatement;
     procedure ParseTarget(Into: THqlStatement);
     function ParseUpdate: THqlStatement;
     function ParseDelete: THqlStatement;
     function ParseQuery(Nested: Boolean): THqlStatement;
+    function ParseWhole(Nested: Boolean): THqlStatement;
+    function ParseMember(Nested: Boolean): THqlStatement;
+    procedure ParseOrder(Into: THqlStatement);
+    function StartsSet: Boolean;
+    function QueryAt(Index: Int): Boolean;
     procedure ParseSelect(Into: THqlStatement);
     function StartsLimit: Boolean;
     function StartsAlias: Boolean;
@@ -252,7 +275,8 @@ end;
 function THqlNode.IsCondition: Boolean;
 begin
   Result := (Kind = hnCompare) or (Kind = hnLike) or (Kind = hnIn) or (Kind = hnBetween) or (Kind = hnIsNull)
-    or (Kind = hnIsTrue) or (Kind = hnIsEmpty) or (Kind = hnAnd) or (Kind = hnOr) or (Kind = hnNot) or (Kind = hnExists) or (Kind = hnMember);
+    or (Kind = hnIsTrue) or (Kind = hnIsEmpty) or (Kind = hnAnd) or (Kind = hnOr) or (Kind = hnNot) or (Kind = hnExists) or (Kind = hnMember)
+    or (Kind = hnDistinctFrom);
 end;
 
 function IsLetter(Sign: Byte): Boolean;
@@ -500,7 +524,23 @@ end;
 { A name given with no "as". }
 function THqlParser.StartsAlias: Boolean;
 begin
-  Result := (Peek().Kind = htWord) and not IsReserved(Peek().Lower) and not StartsLimit() and not StartsCross();
+  Result := (Peek().Kind = htWord) and not IsReserved(Peek().Lower) and not StartsLimit() and not StartsCross()
+    and not StartsSet();
+end;
+
+{ "union", "intersect" and "except" are names like any other, unless a query follows. }
+function THqlParser.StartsSet: Boolean;
+var
+  After: THqlToken;
+begin
+  Result := False;
+  if FLeading or not (IsWord('union') or IsWord('intersect') or IsWord('except')) then
+    Exit;
+  After := FTokens[FNext + 1];
+  if After.Kind = htWord then
+    Result := (After.Lower = 'all') or (After.Lower = 'select') or (After.Lower = 'from')
+  else
+    Result := (After.Kind = htSymbol) and (After.Text = '(');
 end;
 
 { "cross" is a name like any other, unless "join" follows. }
@@ -606,9 +646,21 @@ begin
         { x > all (select …): the comparison holds for every row of the query, or for some }
         Quantifier := Take();
         Take();
-        if not StartsQuery() then
-          raise Stopped(OrmFaultText('hql-word-sub', ['']));
-        Right := ParseSubquery(hnQuantified, Quantifier.Position);
+        if IsWord('elements') and IsSymbolAfter('(') then
+        begin
+          { x > all(elements(a.Books)): every item of the list, by its key }
+          Take();
+          Take();
+          Right := THqlNode.Create(hnQuantified, Quantifier.Position);
+          Right.Children.Add(ParseValue());
+          NeedSymbol(')');
+        end
+        else
+        begin
+          if not StartsQuery() then
+            raise Stopped(OrmFaultText('hql-word-sub', ['']));
+          Right := ParseSubquery(hnQuantified, Quantifier.Position);
+        end;
         if (Quantifier.Lower = 'all') or (Quantifier.Lower = 'every') then
           Right.Text := 'all'
         else
@@ -632,6 +684,12 @@ begin
     Result.Negated := AcceptWord('not');
     if AcceptWord('empty') then
       Result.Kind := hnIsEmpty
+    else if AcceptWord('distinct') then
+    begin
+      NeedWord('from');
+      Result.Kind := hnDistinctFrom;
+      Result.Children.Add(ParseValue());
+    end
     else if IsWord('true') or IsWord('false') then
     begin
       Result.Kind := hnIsTrue;
@@ -962,6 +1020,7 @@ end;
 function THqlParser.ParsePrimary: THqlNode;
 var
   Token: THqlToken;
+  Tuple: THqlNode;
 begin
   Token := Peek();
   case Token.Kind of
@@ -988,8 +1047,8 @@ begin
         Take();
         Result := THqlNode.Create(hnParam, Token.Position);
         Result.Text := LowerCase(Token.Text);
-        if FStatement.Params.IndexOf(Result.Text) < 0 then
-          FStatement.Params.Add(Result.Text);
+        if FParams.IndexOf(Result.Text) < 0 then
+          FParams.Add(Result.Text);
       end;
     htWord:
       begin
@@ -1019,6 +1078,17 @@ begin
           if not StartsQuery() then
             raise Stopped(OrmFaultText('hql-word-sub', ['']));
           Result := ParseSubquery(hnExists, Token.Position);
+          NeedSymbol(')');
+        end
+        else if IsSymbol('(') and ((Token.Lower = 'min') or (Token.Lower = 'max')) and IsWordAfter('elements')
+          and (FTokens[FNext + 2].Text = '(') and (FTokens[FNext + 2].Kind = htSymbol) then
+        begin
+          { max(elements(a.Books)): a query of its own, not a count of the rows }
+          FNext := FNext + 3;
+          Result := THqlNode.Create(hnElements, Token.Position);
+          Result.Text := Token.Lower;
+          Result.Children.Add(ParseValue());
+          NeedSymbol(')');
           NeedSymbol(')');
         end
         else if IsSymbol('(') and ((Token.Lower = 'count') or (Token.Lower = 'sum') or (Token.Lower = 'min') or (Token.Lower = 'max')
@@ -1075,7 +1145,18 @@ begin
         if StartsQuery() then
           Result := ParseSubquery(hnSubquery, Token.Position)
         else
+        begin
           Result := ParseOr();
+          if IsSymbol(',') then
+          begin
+            { (a, b): several values, compared together }
+            Tuple := THqlNode.Create(hnTuple, Token.Position);
+            Tuple.Children.Add(Result);
+            while AcceptSymbol(',') do
+              Tuple.Children.Add(ParseValue());
+            Result := Tuple;
+          end;
+        end;
         NeedSymbol(')');
       end
       else
@@ -1086,27 +1167,65 @@ end;
 
 function THqlParser.StartsQuery: Boolean;
 begin
-  Result := IsWord('select') or IsWord('from');
+  Result := QueryAt(FNext);
+end;
+
+{ True if a query starts at that token: "select", "from", or a query between parentheses with something after
+  it that only a query has ("(select …) union …"). With nothing after it, "((select …))", or with a value's
+  sign, "((select …) + 1)", it is a value between parentheses. }
+function THqlParser.QueryAt(Index: Int): Boolean;
+var
+  After: THqlToken;
+  Depth, Finish: Int;
+begin
+  Result := False;
+  if FTokens[Index].Kind = htWord then
+    Exit((FTokens[Index].Lower = 'select') or (FTokens[Index].Lower = 'from'));
+  if (FTokens[Index].Kind <> htSymbol) or (FTokens[Index].Text <> '(') or not QueryAt(Index + 1) then
+    Exit;
+  Finish := Index + 1;
+  Depth := 1;
+  while (Depth > 0) and (FTokens[Finish].Kind <> htEnd) do
+  begin
+    if (FTokens[Finish].Kind = htSymbol) and (FTokens[Finish].Text = '(') then
+      Depth := Depth + 1
+    else if (FTokens[Finish].Kind = htSymbol) and (FTokens[Finish].Text = ')') then
+      Depth := Depth - 1;
+    Finish := Finish + 1;
+  end;
+  After := FTokens[Finish];
+  Result := (After.Kind = htWord) and ((After.Lower = 'union') or (After.Lower = 'intersect') or (After.Lower = 'except')
+    or (After.Lower = 'order') or (After.Lower = 'limit') or (After.Lower = 'offset') or (After.Lower = 'fetch'));
 end;
 
 function THqlParser.ParseSubquery(NodeKind: THqlNodeKind; At: Int): THqlNode;
+var
+  Leading: Boolean;
 begin
   Result := THqlNode.Create(NodeKind, At);
-  Result.Sub := ParseQuery(True);
+  Leading := FLeading;
+  FLeading := False;
+  Result.Sub := ParseWhole(True);
+  FLeading := Leading;
 end;
 
 function THqlParser.Parse(const Source: string): THqlStatement;
 begin
   FSource := Source;
   FNext := 0;
-  FStatement := nil;
+  FParams := TList<String>.Create();
+  FLeading := False;
   Tokenize();
   if AcceptWord('update') then
     Result := ParseUpdate()
   else if AcceptWord('delete') then
     Result := ParseDelete()
   else
-    Result := ParseQuery(False);
+  begin
+    Result := ParseWhole(False);
+    if Peek().Kind <> htEnd then
+      raise Stopped(OrmFaultText('hql-word-end', ['']));
+  end;
 end;
 
 { The class whose rows change, and its alias. }
@@ -1131,7 +1250,7 @@ function THqlParser.ParseUpdate: THqlStatement;
 var
   Item: THqlAssignment;
 begin
-  Result := NewStatement(False);
+  Result := NewStatement();
   Result.Action := haUpdate;
   { a word of the language only when a class follows }
   Result.Versioned := IsWord('versioned') and (FTokens[FNext + 1].Kind = htWord) and not IsWordAfter('set') and not IsWordAfter('as');
@@ -1159,7 +1278,7 @@ end;
 { After "delete": "[from] Class [[as] alias] [where condition]". }
 function THqlParser.ParseDelete: THqlStatement;
 begin
-  Result := NewStatement(False);
+  Result := NewStatement();
   Result.Action := haDelete;
   AcceptWord('from');
   ParseTarget(Result);
@@ -1266,8 +1385,8 @@ begin
     Result.Extra := ParseOr();
 end;
 
-{ A statement with nothing in it; a nested one shares the parameters of the one it is in. }
-function THqlParser.NewStatement(Nested: Boolean): THqlStatement;
+{ A statement with nothing in it; all those of a text share its parameters. }
+function THqlParser.NewStatement: THqlStatement;
 begin
   Result := THqlStatement.Create();
   Result.Action := haSelect;
@@ -1280,13 +1399,10 @@ begin
   Result.Orders := TList<THqlOrder>.Create();
   Result.Limit := nil;
   Result.Offset := nil;
-  if Nested then
-    Result.Params := FStatement.Params
-  else
-  begin
-    Result.Params := TList<String>.Create();
-    FStatement := Result;
-  end;
+  Result.Params := FParams;
+  Result.Members := TList<THqlStatement>.Create();
+  Result.Operators := TList<String>.Create();
+  Result.SourcePath := nil;
   Result.Selected := TList<THqlSelected>.Create();
   Result.Distinct := False;
   Result.Groups := TList<THqlNode>.Create();
@@ -1294,20 +1410,85 @@ begin
   Result.Joins := TList<THqlJoin>.Create();
 end;
 
-{ A query: the whole text, or (Nested) one between parentheses inside another. A nested one gives
-  no objects and is not ordered: no "fetch", no "order by"; it stops at its closing parenthesis. }
-function THqlParser.ParseQuery(Nested: Boolean): THqlStatement;
+{ Queries, one or several put together, and their order: the whole text, or (Nested) what is between
+  parentheses inside another query, which stops at its closing parenthesis.
+  "query union [all] | intersect | except query … [order by …] [limit …] [offset …]": the order and the limits
+  are those of the whole; a query between parentheses can have its own. }
+function THqlParser.ParseWhole(Nested: Boolean): THqlStatement;
 var
-  Item: THqlOrder;
+  First, Each: THqlStatement;
+  Operator_: string;
+  At, Index: Int;
 begin
-  Result := NewStatement(Nested);
+  First := ParseMember(Nested);
+  if not StartsSet() then
+  begin
+    { "(from TBook b limit 5)": it has all it can have; with an order only, one after it takes its place }
+    if (First.Limit = nil) and (First.Offset = nil) then
+    begin
+      if IsWord('order') then
+        First.Orders.Clear();
+      ParseOrder(First);
+    end;
+    Exit(First);
+  end;
+  Result := NewStatement();
+  Result.EntityName := First.EntityName;
+  Result.ClassPosition := First.ClassPosition;
+  Result.Members.Add(First);
+  while StartsSet() do
+  begin
+    At := Peek().Position;
+    Operator_ := Take().Lower;
+    if AcceptWord('all') then
+    begin
+      if Operator_ <> 'union' then
+        raise OrmFault('hql-set-all', [IntToStr(At + 1), Operator_]);
+      Operator_ := 'union all';
+    end;
+    { the databases do not agree on which comes first }
+    for Index := 0 to Result.Operators.Count - 1 do
+      if (Result.Operators[Index] = 'intersect') <> (Operator_ = 'intersect') then
+        raise OrmFault('hql-set-mixed', [IntToStr(At + 1), Result.Operators[Index], Operator_]);
+    Each := ParseMember(Nested);
+    Result.Operators.Add(Operator_);
+    Result.Members.Add(Each);
+  end;
+  ParseOrder(Result);
+end;
+
+{ One of the queries put together: as it is, or between parentheses. }
+function THqlParser.ParseMember(Nested: Boolean): THqlStatement;
+begin
+  if not IsSymbol('(') then
+    Exit(ParseQuery(Nested));
+  Take();
+  Result := ParseWhole(Nested);
+  NeedSymbol(')');
+end;
+
+{ One query, without its order. A nested one gives no objects: no "fetch"; and can start from a link of the
+  query around it, "from a.Books b". }
+function THqlParser.ParseQuery(Nested: Boolean): THqlStatement;
+begin
+  Result := NewStatement();
   if AcceptWord('select') then
+  begin
+    FLeading := True;
     ParseSelect(Result);
+  end;
+  FLeading := False;
   NeedWord('from');
   if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
     raise Stopped(OrmFaultText('hql-word-class', ['']));
   Result.ClassPosition := Peek().Position;
-  Result.EntityName := Take().Text;
+  if Nested and IsSymbolAfter('.') then
+  begin
+    Result.EntityName := '';
+    Result.SourcePath := ParsePrimary();
+  end
+  else
+    Result.EntityName := Take().Text;
   if AcceptWord('as') then
   begin
     if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
@@ -1331,8 +1512,13 @@ begin
     Result.Having := ParseOr();
   if (Result.Selected.Count = 0) and AcceptWord('select') then
     ParseSelect(Result);
-  if Nested then
-    Exit;
+end;
+
+{ "order by", "limit", "offset" and "fetch first", if they are there. }
+procedure THqlParser.ParseOrder(Into: THqlStatement);
+var
+  Item: THqlOrder;
+begin
   if AcceptWord('order') then
   begin
     NeedWord('by');
@@ -1355,19 +1541,27 @@ begin
           Take();
           Item.Nulls := hoNullsLast;
         end;
-      Result.Orders.Add(Item);
+      Into.Orders.Add(Item);
     until not AcceptSymbol(',');
   end;
   if AcceptWord('limit') then
-    Result.Limit := ParseRowNumber();
+    Into.Limit := ParseRowNumber();
   if AcceptWord('offset') then
   begin
-    Result.Offset := ParseRowNumber();
+    Into.Offset := ParseRowNumber();
     if not AcceptWord('rows') then
       AcceptWord('row');
   end;
-  if Peek().Kind <> htEnd then
-    raise Stopped(OrmFaultText('hql-word-end', ['']));
+  if (Into.Limit = nil) and AcceptWord('fetch') then
+  begin
+    { the long form of "limit" }
+    if not AcceptWord('first') and not AcceptWord('next') then
+      raise Stopped('«first», «next»');
+    Into.Limit := ParseRowNumber();
+    if not AcceptWord('rows') and not AcceptWord('row') then
+      raise Stopped('«rows»');
+    NeedWord('only');
+  end;
 end;
 
 function HqlParse(const Source: string): THqlStatement;

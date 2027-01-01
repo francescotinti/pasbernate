@@ -241,6 +241,13 @@ type
     procedure BulkSession;
     procedure BulkFaults;
     procedure JoinedLists;
+    procedure QuerySets;
+    procedure QuerySetObjects;
+    procedure QueryInside;
+    procedure QueryTuples;
+    procedure QueryThrough;
+    procedure QueryTogether;
+    procedure Tries(const Expected, Text: string);
     procedure BulkWork;
     procedure BulkFailingWork;
     procedure Subqueries;
@@ -296,6 +303,12 @@ type
     procedure BulkFaultsOnSqlite;
     procedure JoinedListsOnSqlite;
     procedure SubqueriesOnSqlite;
+    procedure QuerySetsOnSqlite;
+    procedure QuerySetObjectsOnSqlite;
+    procedure QueryInsideOnSqlite;
+    procedure QueryTuplesOnSqlite;
+    procedure QueryThroughOnSqlite;
+    procedure QueryTogetherOnSqlite;
     procedure QueryValuesOnSqlite;
     procedure TheSessionOnSqlite;
     procedure SchemaFromTheClassesOnSqlite;
@@ -2143,6 +2156,18 @@ begin
   Open(Address);
   Subqueries();
   Open(Address);
+  QuerySets();
+  Open(Address);
+  QuerySetObjects();
+  Open(Address);
+  QueryInside();
+  Open(Address);
+  QueryTuples();
+  Open(Address);
+  QueryThrough();
+  Open(Address);
+  QueryTogether();
+  Open(Address);
   TheSession();
   Open(Address);
   SchemaFromTheClasses();
@@ -3388,7 +3413,7 @@ begin
   AssertEquals('negative-range', Copy(RunFault(FBooks.CreateQuery('from TBook offset :n').SetInteger('n', -1)), 0, 14));
   AssertEquals('hql-syntax: query, column 34: expected a whole number or a parameter, found «-»', QueryFault('from TBook b order by b.id limit -1'));
   AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook limit 2 order by Pages'));
-  AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where a.id in (select b.id from TBook b limit 1)'));
+  AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where a.id in (select b.id from TBook b limit b.id)'));
   { in a fixed filter: what is the same on every database, and a condition is all it can be }
   AssertEquals('', FilterFault('Pages % 2 = 1 and Title ilike :title and Pages not in :pages and Pages not in () /* all */'));
   AssertEquals('TBook: the fixed filter «from TBook where Pages > 1 limit 2»: there is no place for «limit» in a fixed filter', FilterFault('Pages > 1 limit 2'));
@@ -3976,7 +4001,7 @@ begin
   AssertEquals('hql-join-value', FaultCode(FBooks, 'from TBook b join b.Title t'));
   AssertEquals('hql-no-property', FaultCode(FBooks, 'from TBook b join b.Writer w'));
   AssertEquals('hql-no-property', FaultCode(FBooks, 'select x from TBook b'));
-  AssertEquals('hql-with-path', FaultCode(FAuthors, 'from TAuthor a join a.Books b with b.Author.Name = ''x'''));
+  AssertEquals(0, Int(FAuthors.CreateQuery('from TAuthor a join a.Books b with b.Author.Name = ''x''').Count()));
   AssertEquals('hql-not-list', FaultCode(FBooks, 'from TBook b where b.Author is empty'));
   AssertEquals('hql-through-list', FaultCode(FAuthors, 'from TAuthor a where a.Books.Title = ''x'''));
   AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a join where a.id = 1'));
@@ -4267,7 +4292,7 @@ begin
   AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook b cross join TAuthor a on a.id = 1'));
   AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook b, where b.id = 1'));
   AssertEquals('hql-wrong-class', FaultCode(FBooks, 'from TAuthor a, TBook b'));
-  AssertEquals('hql-with-path', FaultCode(FBooks, 'from TBook b join TAuthor a on b.Author.Name = a.Name'));
+  AssertEquals(3, Int(FBooks.CreateQuery('from TBook b join TAuthor a on b.Author.Name = a.Name').Count()));
   GCityDatabase := 'other';
   OrmMappingsChanged();
   AssertEquals('hql-class-database: query, column 15: the class «TCity» is not in the database of the class TBook: a query reads one database',
@@ -5023,12 +5048,462 @@ begin
   AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a in (select b from TBook b)'));
   AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a member of a.Books'));
   AssertEquals('hql-not-list', FaultCode(FBooks, 'from TBook b where b member of b.Author'));
-  AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where a.id in (select b.id from TBook b order by b.id)'));
+  AssertEquals(4, Int(FAuthors.CreateQuery('from TAuthor a where a.id in (select b.id from TBook b order by b.id)').Count()));
   AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where exists (from TBook b join fetch b.Author)'));
   AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where exists (a.id)'));
   AssertEquals('hql-aggregate-where', FaultCode(FAuthors, 'from TAuthor a where exists (from TBook b where max(b.Pages) > 1)'));
   if GetEnvironmentVariable('PASBERNATE_BENCH') <> '' then
     Measure();
+end;
+
+{ What a query written as text gives, or the code of what is wrong with it. All that is not as expected is kept,
+  for one message. The parameters have always the same values. }
+procedure TPasbernateTests.Tries(const Expected, Text: string);
+var
+  Query: TOrmHql;
+  Got: string;
+  Found: TList<TObject>;
+begin
+  try
+    Query := TOrmSession.Create(FDatabase).CreateQuery(Text);
+    if Pos(':least', Text) >= 0 then
+      Query.SetInteger('least', 15);
+    if Pos(':cut', Text) >= 0 then
+      Query.SetInteger('cut', 1);
+    if Pos(':title', Text) >= 0 then
+      Query.SetText('title', 'Il barone');
+    if Pos(':nothing', Text) >= 0 then
+      Query.SetNull('nothing');
+    if Pos('|', Expected) >= 0 then
+      Got := Mixed(Query)
+    else
+    begin
+      Found := TList<TObject>.Create();
+      Query.List(Found);
+      Got := Names(Found);
+    end;
+  except
+    on E: EOrmMapping do
+      Got := E.Fault;
+    on E: Exception do
+      Got := E.ClassName + ' ' + E.Message;
+  end;
+  if Got <> Expected then
+    FWrong := FWrong + #10 + Text + #10 + '  expected ' + Expected + #10 + '  got      ' + Got;
+end;
+
+procedure TPasbernateTests.QuerySetsOnSqlite;
+begin
+  Open(FFolder + '/querysets.sqlite');
+  QuerySets();
+end;
+
+{ The query language: queries put together, of values. }
+procedure TPasbernateTests.QuerySets;
+begin
+  SeedBooks();
+  Run('insert into pb_favourites (author_id, book_id) values (1, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (1, 4)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  FWrong := '';
+  Tries('Buzzati|Calandra|Calvino|Il deserto|La storia|Morante|', 'select a.Name from TAuthor a union select b.Title from TBook b where b.Pages > 25 order by 1');
+  Tries('1|1|1|2|', 'select b.AuthorId from TBook b where b.AuthorId = 1 union all select a.id from TAuthor a where a.id < 3 order by 1');
+  Tries('1|2|', 'select b.AuthorId from TBook b where b.AuthorId = 1 union select a.id from TAuthor a where a.id < 3 order by 1');
+  Tries('3|2|1|', 'select b.AuthorId from TBook b intersect select a.id from TAuthor a order by 1 desc');
+  Tries('4|', 'select a.id from TAuthor a except select b.AuthorId from TBook b');
+  { the order is by what the first selects: its name, its position, its property; limits are of the whole }
+  Tries('La storia:30|Il visconte:20|Il barone:10|', 'select b.Title as t, b.Pages from TBook b union select a.Name, a.id from TAuthor a order by Pages desc, t limit 3 offset'
+    + ' 1');
+  Tries('Il barone|Il deserto|', 'select b.Title from TBook b union select b.Title from TBook b order by b.Title offset 1 rows fetch next 2 rows only');
+  { between parentheses, each with its own order and limit, or several put together first }
+  Tries('Anonimo|Il deserto|', '(select b.Title from TBook b order by b.Pages desc limit 1) union all (select b.Title from TBook b order by b.Pages limi'
+    + 't :cut) order by 1');
+  Tries('3|4|', 'select a.id from TAuthor a except (select b.AuthorId from TBook b intersect select a.id from TAuthor a where a.id < 3) o'
+    + 'rder by 1');
+  Tries('2|', 'select a.id from TAuthor a where a.id = 1 union select a.id from TAuthor a where a.id = 2 except select b.AuthorId from '
+    + 'TBook b where b.id = 1');
+  Tries('Il barone|', '(select b.Title from TBook b order by b.id) limit 1');
+  { values and parameters have the type of their column; whole numbers with decimals; NULL }
+  Tries('4.5|10|', 'select b.Pages from TBook b where b.id = 1 union select a.Rating from TAuthor a where a.id = 1 order by 1');
+  Tries('author:1|book:1|a much longer text:2|', 'select ''book'' as what, b.id as n from TBook b where b.id = 1 union select ''author'', a.id from TAuthor a where a.id = 1 u'
+    + 'nion select ''a much longer text'', 2 from TBook b where b.id = 1 order by n, what');
+  Tries('null:1|7:1|null:2|', 'select :nothing, b.id from TBook b where b.id = 1 union select :nothing, b.id from TBook b where b.id = 2 union all sele'
+    + 'ct 7, a.id from TAuthor a where a.id = 1 order by 2, 1 nulls first');
+  Tries('1:2.5|1:10|2:1|', 'select b.id, b.Pages from TBook b where b.id = 1 union all select 1, 2.5 from TBook b where b.id = 1 union all select 2,'
+    + ' 1 from TBook b where b.id = 1 order by 1, 2');
+  Tries('1906-03-09|1923-03-09|null|', 'select a.Born from TAuthor a where a.id > 2 union select a.Born from TAuthor a where a.id = 1 order by 1 nulls last');
+  Tries('null|1923-03-09|1906-03-09|', 'select a.Born from TAuthor a where a.id > 2 union select a.Born from TAuthor a where a.id = 1 order by a.Born desc nulls'
+    + ' first');
+  { grouped, and with the same value twice }
+  Tries('all:5|Calvino:2|Buzzati:1|Morante:1|', 'select a.Name, count(b) as n from TAuthor a join a.Books b group by a.Name union all select ''all'', count(*) from TBook b'
+    + ' order by n desc, 1');
+  Tries('0:2|1:1|2:2|2:5|', 'select b.Pages / :least, count(*) from TBook b group by b.Pages / :least union all select 2, count(*) from TBook b havin'
+    + 'g count(*) > 1 order by 1, 2');
+  { inside another query }
+  Tries('Calvino, Calandra', 'from TAuthor a where a.id in (select b.AuthorId from TBook b where b.Pages < 15 union select 4 from TBook b where b.id ='
+    + ' 1) order by a.id');
+  Tries('Morante, Buzzati', 'from TAuthor a where a.id not in ((select b.AuthorId from TBook b where b.Pages < 15) union (select 4 from TBook b where'
+    + ' b.id = 1)) order by a.id');
+  Tries('Morante, Buzzati', 'from TAuthor a where exists (from TBook b where b.Author = a and b.Pages > 5 intersect from TBook c where c.Pages > 25) '
+    + 'order by a.id');
+  Tries('Buzzati, Calandra', 'from TAuthor a where a.id in (select b.AuthorId from TBook b where b.AuthorId > 0 union select w.id from TAuthor w order'
+    + ' by 1 desc limit 2) order by a.id');
+  Tries('Calvino, Buzzati', 'from TAuthor a where a.id in ((select b.AuthorId from TBook b order by b.Pages desc limit 1) union (select 1 from TBook '
+    + 'b where b.id = 1)) order by a.id');
+  Tries('Calvino:20|Morante:30|Buzzati:40|Calandra:0|', 'select a.Name, (select coalesce(max(b.Pages), 0) from TBook b where b.Author = a union select 0 from TBook b where b.id '
+    + '= 1 order by 1 desc limit 1) from TAuthor a order by a.id');
+  Tries('Il deserto', 'from TBook b where b.Pages >= all (select x.Pages from TBook x union select 35 from TBook x where x.id = 1)');
+  Tries('Il visconte, La storia, Il deserto', 'from TBook b where b.Pages > any (select x.Pages from TBook x where x.id = 1 union all select 100 from TBook x where x.i'
+    + 'd = 1) order by b.id');
+  { the words are names where no query follows }
+  Tries('La storia', 'from TBook union where union.Pages = 30');
+  Tries('Il barone|', 'select b.Title except from TBook b where b.id = 1');
+  Tries('1|4|', 'from TAuthor a where a.id = 1 select a.id union from TAuthor a where a.id = 4 select a.id order by id');
+  { what does not stand }
+  Tries('hql-set-all', 'select b.id from TBook b except all select a.id from TAuthor a');
+  Tries('hql-set-mixed', 'select b.id from TBook b union select a.id from TAuthor a intersect select a.id from TAuthor a');
+  Tries('hql-set-size', 'select b.id from TBook b union select a.id, a.Name from TAuthor a');
+  Tries('hql-type', 'select b.id from TBook b union select a.Name from TAuthor a');
+  Tries('hql-type', 'select b.id from TBook b union from TBook b');
+  Tries('hql-set-order', 'select b.id, b.Title from TBook b union select a.id, a.Name from TAuthor a order by b.Pages');
+  Tries('hql-set-order', 'select b.id, b.Title from TBook b union select a.id, a.Name from TAuthor a order by lower(b.Title)');
+  Tries('hql-order-position', 'select b.id from TBook b union select a.id from TAuthor a order by 2');
+  Tries('hql-sub-one', 'from TBook b where b.id in (select b.id from TBook b union select a.id, a.Name from TAuthor a)');
+  Tries('hql-syntax', 'select b.id from TBook b order by b.id union select a.id from TAuthor a');
+  Tries('hql-syntax', '(select b.id from TBook b union select a.id from TAuthor a');
+  AssertEquals('', FWrong);
+end;
+
+procedure TPasbernateTests.QuerySetObjectsOnSqlite;
+begin
+  Open(FFolder + '/querysetobjects.sqlite');
+  QuerySetObjects();
+end;
+
+{ The query language: queries put together, of objects. }
+procedure TPasbernateTests.QuerySetObjects;
+var
+  Barone: TBook;
+  Message: string;
+begin
+  SeedBooks();
+  Run('insert into pb_favourites (author_id, book_id) values (1, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (1, 4)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  FWrong := '';
+  Tries('Il barone, Il visconte, Anonimo', 'from TBook b where b.Pages < 15 union from TBook b where b.Author.Name = ''Calvino''');
+  Tries('Il barone, Il barone, Il visconte, Anonimo', 'from TBook b where b.Pages < 15 union all from TBook b where b.Author.Name = ''Calvino''');
+  Tries('Il barone', 'select b from TBook b where b.Pages < 15 intersect from TBook x where x.Author.Name = ''Calvino''');
+  Tries('Anonimo', 'from TBook b where b.Pages < 15 except from TBook x where x.Author.Name = ''Calvino''');
+  Tries('Il visconte, Il barone', 'from TBook b where b.Pages < 15 union from TBook b where b.Author.Name = ''Calvino'' order by b.Title desc limit 2');
+  Tries('Anonimo, Il barone, Il visconte', 'from TBook where Pages < 15 union from TBook where AuthorId = 1 order by Pages');
+  Tries('Buzzati, Morante', 'select a from TBook b join b.Author a except select w from TAuthor w where w.id = 1 order by a.Born nulls last');
+  Tries('Calvino, Calandra', '(from TAuthor a order by a.id limit 1) union (from TAuthor a order by a.id desc limit :cut)');
+  Tries('Anonimo:nobody|Il deserto:Buzzati|La storia:Morante|', 'select b, a.Name from TBook b join b.Author a where b.Pages > 25 union all select b, ''nobody'' from TBook b where b.Autho'
+    + 'rId = 0 order by b.Title');
+  Tries('Il visconte:Calvino|La storia:Morante|nil:Calandra|', 'select b, a from TAuthor a left join a.Books b where a.id = 4 union select b, b.Author from TBook b where b.Pages in (20'
+    + ', 30) order by 2');
+  Tries('hql-type', 'from TBook b union from TLongBook b');
+  Tries('hql-type', 'from TBook b union select b.id from TBook b');
+  Tries('hql-set-fetch', 'from TBook b join fetch b.Author union from TBook b');
+  Tries('hql-set-order', 'from TBook b union from TBook b order by b.Author.Name');
+  AssertEquals('', FWrong);
+  AssertEquals(3, Int(FBooks.CreateQuery('from TBook b where b.Pages < 15 union from TBook b where b.AuthorId = 1').Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b where b.Pages < 15 union all from TBook b where b.AuthorId = 1').Count()));
+  AssertEquals('Il visconte', Shelf(FBooks.CreateQuery('from TBook b where b.Pages < 15 union from TBook b where b.AuthorId = 1 limit 5').SetFirst(1).SetMax(1)));
+  { the objects of the session }
+  Barone := TBook(FBooks.Find(1));
+  AssertTrue(FBooks.CreateQuery('from TBook b where b.id = 1 union from TBook b where b.id = 2').First() = Barone);
+  Barone.Pages := 11;
+  AssertEquals(1, FBooks.Flush());
+  AssertEquals(11, Int(Number('select pages from pb_books where id = 1')));
+  Message := '';
+  try
+    FBooks.CreateQuery('select b.id from TBook b union select a.id from TAuthor a').Count();
+  except
+    on E: EOrmMapping do
+      Message := E.Fault;
+  end;
+  AssertEquals('hql-count-grouped', Message);
+  { a Boolean kept as two texts, with one that is a value and one that is a number }
+  GTrueText := 'S';
+  GFalseText := 'N';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  Run('update pb_authors set note = ''S''');
+  Run('update pb_authors set note = ''N'' where id = 3');
+  FWrong := '';
+  Tries('1:1|2:1|3:0|4:1|9:0|', 'select a.id as n, a.Active from TAuthor a union all select 9, false from TBook b where b.id = 1 order by n');
+  Tries('Calvino, Morante, Calandra', 'from TAuthor a where a.Active is not distinct from true order by a.id');
+  GTrueText := '';
+  GFalseText := '';
+  OrmMappingsChanged();
+  AssertEquals('', FWrong);
+end;
+
+procedure TPasbernateTests.QueryInsideOnSqlite;
+begin
+  Open(FFolder + '/queryinside.sqlite');
+  QueryInside();
+end;
+
+{ The query language: subqueries with an order and a limit, lists as sources. }
+procedure TPasbernateTests.QueryInside;
+begin
+  SeedBooks();
+  Run('insert into pb_favourites (author_id, book_id) values (1, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (1, 4)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  FWrong := '';
+  Tries('Morante, Buzzati', 'from TAuthor a where a.id in (select b.AuthorId from TBook b order by b.Pages desc limit 2) order by a.id');
+  Tries('Buzzati', 'from TAuthor a where a.id in (select b.AuthorId from TBook b order by b.Pages desc fetch first :cut rows only)');
+  Tries('Calvino, Morante', 'from TAuthor a where a.id in (select b.AuthorId from TBook b order by b.Pages desc offset 1) order by a.id');
+  Tries('Calvino, Morante, Calandra', 'from TAuthor a where a.id not in (select b.AuthorId from TBook b order by b.Pages desc limit 1) order by a.id');
+  Tries('Il visconte, La storia, Il deserto, Anonimo', 'from TBook b where b.Pages = (select x.Pages from TBook x where x.Author = b.Author order by x.Pages desc limit 1) order'
+    + ' by b.id');
+  Tries('La storia, Il deserto', 'from TBook b where b.Pages > all (select x.Pages from TBook x order by x.Pages limit 3) order by b.id');
+  Tries('Calvino', 'from TAuthor a where a.id in (select b.AuthorId from TBook b where b.AuthorId > 0 group by b.AuthorId order by count(*) '
+    + 'desc limit 1)');
+  Tries('Calvino', 'from TAuthor a where a.id in (select b.AuthorId from TBook b where b.AuthorId > 0 group by 1 having count(*) > 1 order b'
+    + 'y count(*) desc nulls last, 1 limit 1)');
+  Tries('Calandra', 'from TAuthor a where a.id = (select w.id from TAuthor w order by w.Born nulls first, w.id limit 1)');
+  Tries('Calvino, Morante, Buzzati', 'from TAuthor a where exists (from TBook b where b.Author = a order by b.Title limit 1) order by a.id');
+  Tries('Calvino', 'from TAuthor a where exists (from TBook b where b.Author = a offset 1)');
+  { the items of a list: the highest, the lowest, all, any }
+  Tries('1:2:3|2:3:1|3:4:null|4:null:null|', 'select a.id, max(elements(a.Books)), min(elements(a.Favourites)) from TAuthor a order by a.id');
+  Tries('Il visconte, La storia, Il deserto', 'from TBook b where b = max(elements(b.Author.Books)) order by b.id');
+  Tries('Buzzati, Calandra', 'from TAuthor a where 3 > all(elements(a.Favourites)) order by a.id');
+  Tries('Calvino, Morante', 'from TAuthor a where not (3 > all(elements(a.Favourites))) order by a.id');
+  Tries('Calvino, Morante', 'from TAuthor a where 3 = any(elements(a.Favourites)) order by a.id');
+  Tries('Calvino', 'from TAuthor a where 4 <= some(elements(a.Favourites))');
+  Tries('La storia', 'from TBook b where exists (from TAuthor a where b = any(elements(a.Favourites)) and a.id = 1) and b.Pages < 35');
+  { a list, or a linked object, of the query around }
+  Tries('Calvino:30|Morante:30|Buzzati:40|Calandra:null|', 'select a.Name, (select sum(b.Pages) from a.Books b) from TAuthor a order by a.id');
+  Tries('1:1|2:0|3:0|4:0|', 'select a.id, (select count(*) from a.Favourites f where f.Pages > 35) from TAuthor a order by a.id');
+  Tries('Morante|Morante|null|null|', 'select (select max(w.Name) from a.Favourites f join f.Author w) from TAuthor a order by a.id');
+  Tries('Il barone', 'from TBook b where exists (from b.Author.Books x where x.Pages > b.Pages)');
+  Tries('Il barone, Il visconte, La storia', 'from TBook b where exists (from b.Author w where w.Rating > 4.4) order by b.id');
+  Tries('2|2|2|0|0|', 'select (select count(*) from b.Author.Favourites f) from TBook b order by b.id');
+  Tries('Il deserto', 'from TBook where exists (from Author.Books x where x.Pages = 40)');
+  Tries('Il barone, Il visconte', 'from TBook b where exists (from b.Author.Favourites f where f.Author.Name = ''Buzzati'') order by b.id');
+  Tries('Calvino, Calandra', 'from TAuthor a where 25 > all (select Pages from a.Books) order by a.id');
+  Tries('5|5|5|5|', 'select (select count(*) from a.Books b right join TBook x on x.id = b.id) from TAuthor a order by a.id');
+  Tries('2|1|1|0|', 'select (select count(b) from a.Books b right join TBook x on x.id = b.id) from TAuthor a order by a.id');
+  Tries('Calvino:2|Morante:1|Buzzati:1|', 'select a.Name, count(b) from TAuthor a join a.Books b group by a.id, a.Name having exists (from a.Books x) order by a.id');
+  Tries('hql-join-value', 'from TAuthor a where exists (from a.Name x)');
+  Tries('hql-no-property', 'from TAuthor a where exists (from a.Novels x)');
+  Tries('hql-through-list', 'from TAuthor a where exists (from a.Books.Author x)');
+  Tries('hql-elements', 'select sum(elements(a.Books)) from TAuthor a');
+  Tries('hql-elements', 'from TAuthor a where elements(a.Books) = 1');
+  Tries('hql-not-list', 'select max(elements(b.Author)) from TBook b');
+  Tries('hql-syntax', 'from a.Books b');
+  Tries('hql-order-position', 'from TAuthor a where a.id in (select b.id from TBook b order by 2)');
+  AssertEquals('', FWrong);
+  { what MariaDB has no way to say: refused there and on MySQL, which looks the same from here }
+  if FOnMysql then
+    AssertEquals('hql-sub-limit', FaultCode(FBooks, 'from TBook b where b.id in (select x.id from TBook x where x.Author = b.Author order by x.Pages desc limit 1)'))
+  else
+    AssertEquals('Il visconte, La storia, Il deserto, Anonimo', Shelf(FBooks.CreateQuery(
+      'from TBook b where b.id in (select x.id from TBook x where x.Author = b.Author order by x.Pages desc limit 1) order by b.id')));
+  { the fixed filter of the class of the list }
+  GWhere := 'Pages > 15';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  AssertEquals('1:2|1:1|1:0|0:0|', Table(FAuthors.CreateQuery(
+    'select (select count(*) from a.Books b), (select count(*) from a.Favourites f) from TAuthor a order by a.id')));
+  GWhere := '';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  { where rows change }
+  Changed('update TBook b set b.Pages = (select max(x.Pages) from b.Author.Books x) where b.AuthorId > 0');
+  AssertEquals('Il barone:20:1|Il visconte:20:1|La storia:30:2|Il deserto:40:3|Anonimo:5:0|', BooksNow());
+  AssertEquals(1, FAuthors.CreateQuery('delete from TAuthor a where not exists (from a.Books b)').Execute());
+  AssertEquals(1, Changed('delete from TBook b where b.Author.id = 3 and b = max(elements(b.Author.Books))'));
+  AssertEquals(1, Changed('delete from TBook b where b.id in (select x.id from TBook x order by x.Pages limit 1)'));
+  AssertEquals('Il barone:20:1|Il visconte:20:1|La storia:30:2|', BooksNow());
+end;
+
+procedure TPasbernateTests.QueryTuplesOnSqlite;
+begin
+  Open(FFolder + '/querytuples.sqlite');
+  QueryTuples();
+end;
+
+{ The query language: several values together; is distinct from; positions in "group by". }
+procedure TPasbernateTests.QueryTuples;
+begin
+  SeedBooks();
+  Run('insert into pb_favourites (author_id, book_id) values (1, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (1, 4)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  FWrong := '';
+  Tries('Il visconte', 'from TBook b where (b.AuthorId, b.Pages) = (1, 20)');
+  Tries('Il barone, La storia, Il deserto, Anonimo', 'from TBook b where (b.AuthorId, b.Pages) <> (1, 20) order by b.id');
+  Tries('Il visconte, La storia, Il deserto', 'from TBook b where (b.AuthorId, b.Pages) > (1, 10) order by b.id');
+  Tries('Il barone, Il visconte, Anonimo', 'from TBook b where (b.AuthorId, b.Pages) <= (1, 20) order by b.id');
+  Tries('Il barone, Il deserto', 'from TBook b where (b.AuthorId, b.Pages) in ((1, 10), (3, 40), (2, :cut)) order by b.id');
+  Tries('Il visconte, La storia, Anonimo', 'from TBook b where (b.AuthorId, b.Pages) not in ((1, 10), (3, 40)) order by b.id');
+  Tries('Il visconte, La storia, Il deserto, Anonimo', 'from TBook b where (b.AuthorId, b.Pages) in (select x.AuthorId, max(x.Pages) from TBook x group by x.AuthorId) order by '
+    + 'b.id');
+  Tries('Il barone', 'from TBook b where (b.AuthorId, b.Pages) not in (select x.AuthorId, max(x.Pages) from TBook x group by x.AuthorId)');
+  Tries('Il visconte', 'from TBook b where (b.AuthorId, b.Pages) = (select x.AuthorId, x.Pages from TBook x where x.id = 2)');
+  Tries('Il deserto', 'from TBook b where (select x.AuthorId, x.Pages from TBook x where x.id = 3) < (b.AuthorId, b.Pages)');
+  Tries('La storia, Il deserto', 'from TBook b where (b.AuthorId, b.Pages) in (select x.AuthorId, x.Pages from TBook x order by x.Pages desc limit 2) orde'
+    + 'r by b.id');
+  Tries('Il barone, Il deserto', 'from TBook b where (b.AuthorId, b.Pages) = any (select 1, 10 from TBook x where x.id = 1 union select 3, 40 from TBook x'
+    + ' where x.id = 1) order by b.id');
+  Tries('5|', 'select count(*) from TBook b where (:title, 10) in (select x.Title, x.Pages from TBook x)');
+  Tries('Il deserto', 'from TBook b where (b.Author, b.Pages) in (select w, 40 from TAuthor w)');
+  Tries('La storia', 'from TBook b join b.Author a where (b.Author, 30) = (a, b.Pages)');
+  Tries('Calvino, Morante, Buzzati', 'from TAuthor a where (a.id, a.Born) not in (select 4, x.Born from TAuthor x where x.id = 4) order by a.id');
+  Tries('Calvino, Morante, Buzzati', 'from TAuthor a where not ((a.id, a.Born) = (4, a.Born)) order by a.id');
+  Tries('hql-tuple-size', 'from TBook b where (b.AuthorId, b.Pages) = (1, 2, 3)');
+  Tries('hql-tuple-size', 'from TBook b where (b.AuthorId, b.Pages) in ((1, 2), (1, 2, 3))');
+  Tries('hql-sub-many', 'from TBook b where (b.AuthorId, b.Pages) in (select x.id from TBook x)');
+  Tries('hql-tuple-place', 'from TBook b where (b.AuthorId, b.Pages) = :least');
+  Tries('hql-tuple-place', 'from TBook b where (b.AuthorId, b.Pages) > all (select x.AuthorId, x.Pages from TBook x)');
+  Tries('hql-tuple-place', 'from TBook b where (b.AuthorId, b.Pages) is null');
+  Tries('hql-tuple-place', 'select (b.AuthorId, b.Pages) from TBook b');
+  Tries('hql-tuple-place', 'from TBook b where b.id in (1, (2, 3))');
+  Tries('hql-type', 'from TBook b where (b.Title, b.Pages) in (select x.Pages, x.Title from TBook x)');
+  { NULL is a value like the others }
+  Tries('4|', 'select count(*) from TAuthor a where a.Note is distinct from ''x''');
+  Tries('4|', 'select count(*) from TAuthor a where a.Note is not distinct from :nothing');
+  Tries('0|', 'select count(*) from TAuthor a where not (a.Note is distinct from ''x'')');
+  Tries('Calandra', 'from TAuthor a where a.Born is not distinct from (select x.Born from TAuthor x where x.id = 4)');
+  Tries('Calvino, Morante, Buzzati', 'from TAuthor a where a.Born is distinct from null order by a.id');
+  Tries('Calandra', 'from TAuthor a where null is not distinct from a.Born');
+  Tries('Morante, Buzzati, Calandra', 'from TAuthor a where (a.id, a.Note) is distinct from (1, :nothing) order by a.id');
+  Tries('Calvino', 'from TAuthor a where (a.id, a.Note) is not distinct from (1, null)');
+  Tries('Il deserto, Anonimo', 'from TBook b join TAuthor w on w.Name = ''Calvino'' join TAuthor m on m.id = 2 where b.Author is distinct from w and b.Aut'
+    + 'hor is distinct from m order by b.id');
+  Tries('hql-type', 'from TAuthor a where a.Name is distinct from 1');
+  { group by 1 }
+  Tries('0:1|1:2|2:1|3:1|', 'select b.AuthorId, count(*) from TBook b group by 1 order by 1');
+  Tries('0:2|1:1|2:2|', 'select b.Pages / :least, count(*) from TBook b group by 1 order by 1');
+  Tries('Calvino:2|Morante:1|Buzzati:1|', 'select a, count(b) from TAuthor a join a.Books b group by 1 order by 2 desc, 1');
+  Tries('hql-group-position', 'select b.AuthorId, count(*) from TBook b group by 2');
+  Tries('hql-group-position', 'select b.AuthorId, count(*) from TBook b group by 3');
+  { fetch first }
+  Tries('Il barone, Il visconte', 'from TBook b order by b.id fetch first 2 rows only');
+  Tries('Il visconte', 'from TBook b order by b.id offset 1 row fetch next 1 row only');
+  Tries('hql-syntax', 'from TBook b fetch first 2 rows with ties');
+  Tries('hql-syntax', 'from TBook b limit 1 fetch first 2 rows only');
+  AssertEquals('', FWrong);
+end;
+
+procedure TPasbernateTests.QueryThroughOnSqlite;
+begin
+  Open(FFolder + '/querythrough.sqlite');
+  QueryThrough();
+end;
+
+{ The query language: a join whose condition goes through another link. }
+procedure TPasbernateTests.QueryThrough;
+begin
+  SeedBooks();
+  Run('insert into pb_favourites (author_id, book_id) values (1, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (1, 4)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  FWrong := '';
+  Tries('Il barone:Calvino|Il visconte:Calvino|La storia:null|Il deserto:null|Anonimo:null|', 'select b.Title, w.Name from TBook b left join TAuthor w on w.id = b.AuthorId and b.Author.Name = ''Calvino'' order by b.id');
+  Tries('Calvino:null|Morante:La storia|Buzzati:null|Calandra:null|', 'select a.Name, b.Title from TAuthor a left join a.Books b with b.Author.Name = ''Morante'' order by a.id, b.id');
+  Tries('Morante:La storia|', 'select a.Name, b.Title from TAuthor a join a.Books b with b.Author.Name = ''Morante''');
+  Tries('Calvino:Il deserto:Buzzati|Morante:null:null|Buzzati:null:null|Calandra:null:null|', 'select a.Name, f.Title, f.Author.Name from TAuthor a left join a.Favourites f with f.Author.Name = ''Buzzati'' order by a.'
+    + 'id');
+  Tries('Calvino:Il deserto|', 'select a.Name, f.Title from TAuthor a join a.Favourites f with f.Author.Name = ''Buzzati''');
+  Tries('Il visconte:Calvino|La storia:Morante|Il deserto:Buzzati|null:Calandra|', 'select b.Title, a.Name from TBook b right join TAuthor a on b.Author.Name = a.Name and b.Pages > 10 order by a.id, b.id');
+  Tries('null:1|null:2|La storia:3|null:4|null:5|', 'select b.Title, x.id from TBook b right join TBook x on x.id = b.id and x.Author.Name = ''Morante'' order by x.id');
+  Tries('Il barone', 'from TBook b join TBook x on x.Author.Name = b.Author.Name and x.Pages > b.Pages');
+  Tries('Il barone:Il visconte:Calvino|', 'select b.Title, x.Title, x.Author.Name from TBook b join TBook x on x.Author.Name = b.Author.Name and x.Pages > b.Pages '
+    + 'where b.Author.Rating > 4');
+  Tries('Calvino', 'from TAuthor a where exists (from TBook b join TBook x on x.Author.Name = b.Author.Name and x.Pages > b.Pages where b.Au'
+    + 'thor = a)');
+  Tries('Il deserto:1|Il barone:2|La storia:2|', 'select f.Title, a.id from TAuthor a join a.Favourites f with f.Author.id <> a.id or f.Author.Name = ''Morante'' where f.Au'
+    + 'thor.Rating > 4 and (a.id, f.id) <> (1, 3) order by a.id, f.id');
+  AssertEquals('', FWrong);
+end;
+
+procedure TPasbernateTests.QueryTogetherOnSqlite;
+begin
+  Open(FFolder + '/querytogether.sqlite');
+  QueryTogether();
+end;
+
+{ The query language: what the tests above try alone, together. }
+procedure TPasbernateTests.QueryTogether;
+var
+  Found: TList<TObject>;
+begin
+  SeedBooks();
+  Run('insert into pb_favourites (author_id, book_id) values (1, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (1, 4)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  FWrong := '';
+  Tries('0|1|', 'select true from TBook b where b.id = 1 union select false from TBook b where b.id = 1 order by 1');
+  Tries('null|', 'select :nothing from TBook b where b.id = 1 union select :nothing from TBook b where b.id = 2');
+  Tries('2|', 'select count(*) from TAuthor a where a.Born in (select local date from TBook b union select x.Born from TAuthor x where '
+    + 'x.id < 3)');
+  Tries('Il barone, Il visconte, La storia, Il deserto', 'from TBook b where b.Author in (select x.Author from TBook x where x.id = 1 union select w from TAuthor w) order by b.id');
+  Tries('hql-type', 'from TBook b where b.Author in (select x.Author from TBook x union select x from TBook x)');
+  Tries('Calvino, Morante, Buzzati', 'from TAuthor a where exists (from a.Books b union from a.Favourites f) order by a.id');
+  Tries('Calvino, Morante, Buzzati', 'from TAuthor a where exists ((from a.Books b order by b.id limit 1) union (from a.Favourites f limit 1)) order by a.id');
+  Tries('Calvino, Morante, Buzzati', 'from TAuthor a where a.id in (select b.AuthorId from TBook b where b.AuthorId > 0 union select w.id from TAuthor w where'
+    + ' w.id = 4 order by 1 nulls last limit 3) order by a.id');
+  Tries('Anonimo', 'from TBook b where not (b.Pages > any (select x.Pages from TBook x where x.id = 1 union select :least from TBook x where'
+    + ' x.id = 1)) and b.id <> 1');
+  Tries('Calandra', 'from TAuthor a where a.id in (select distinct w.id from TAuthor w order by w.id desc limit 1)');
+  Tries('Il visconte, La storia, Il deserto', 'from TBook b where b.id in (select l.id from TLongBook l union all select l.id from TLongBook l) order by b.id');
+  Tries('Calvino:2|Morante:1|Buzzati:1|', 'select b.Author, (select count(*) from b.Author.Books x) from TBook b where b.AuthorId > 0 group by b.Author order by 1');
+  Tries('Il barone:Calvino|', 'select b.Title, a.Name from TBook b join TBook x on x.Author.Name = b.Author.Name and x.Pages > b.Pages join TAuthor a o'
+    + 'n a.Name = x.Author.Name');
+  Tries('Calvino', 'from TAuthor a where (a.Active, a.id) = (true, 1)');
+  Tries('Calvino, Morante', 'from TAuthor a where (a.Active, a.id) in (select x.Active, x.id from TAuthor x where x.id < 3) order by a.id');
+  Tries('Calvino, Morante', 'from TAuthor a where (a.Rating, a.Born) in (select x.Rating, x.Born from TAuthor x where x.id < 3 union select 4, x.Born'
+    + ' from TAuthor x) order by a.id');
+  Tries('Calvino', 'from TAuthor a where a.id = (select w.id from TAuthor w intersect select b.AuthorId from TBook b where b.id = 1)');
+  Tries('hql-alias-twice', 'from TAuthor a where exists (from a.Books b join b.Author b)');
+  Tries('hql-sub-one', 'from TAuthor a where a.id in (from a.Books b)');
+  if FOnMysql then
+    Tries('hql-sub-limit', 'from TAuthor a where exists (from a.Books b union from a.Favourites f order by 1 nulls last limit 1)')
+  else
+    Tries('Calvino, Morante, Buzzati', 'from TAuthor a where exists (from a.Books b union from a.Favourites f order by 1 nulls last limit 1) order by a.id');
+  AssertEquals('', FWrong);
+  { an assignment }
+  AssertEquals(1, Changed('update TBook b set b.Pages = (select x.Pages from TBook x union select 7 from TBook x order by 1 desc limit 1) where b.id = 5'));
+  AssertEquals(40, Int(Number('select pages from pb_books where id = 5')));
+  { keys that are texts }
+  FCountries.Save(Country('IT', 'Italia', 'home'));
+  FCountries.Save(Country('FR', 'Francia', 'eu'));
+  AssertTrue(FCities.Save(City('Roma', 'IT')) > 0);
+  AssertTrue(FCities.Save(City('Milano', 'IT')) > 0);
+  AssertTrue(FCities.Save(City('Lione', 'FR')) > 0);
+  Run('insert into pb_twins (country_code, city_id) values (''IT'', 3)');
+  AssertEquals('FR:1:3:null|IT:2:2:3|', Table(FCountries.CreateQuery(
+    'select c.Code, (select count(*) from c.Cities x), max(elements(c.Cities)), (select min(t.id) from c.Twins t) from TCountry c order by c.Code')));
+  AssertEquals('FR|IT|', Table(FCities.CreateQuery('select c.Country.id from TCity c union select k.Code from TCountry k order by 1')));
+  Found := TList<TObject>.Create();
+  FCountries.CreateQuery('from TCountry c where c.Code = ''IT'' union select x.Country from TCity x').List(Found);
+  AssertEquals(2, Found.Count);
+  AssertEquals('Francia', TCountry(Found[0]).Name);
+  { a computed property, with a parameter of the unit of work, in objects put together }
+  GFormula := '{alias}.pages * :factor';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  FBooks.FormulaInteger('factor', 3);
+  Found := TList<TObject>.Create();
+  FBooks.CreateQuery('from TBook b where b.id = 1 union from TBook b where b.id = 2 order by b.Weight desc').List(Found);
+  AssertEquals('Il visconte, Il barone', Names(Found));
+  AssertEquals(60, Int(TBook(Found[0]).Weight));
+  GFormula := '';
+  OrmMappingsChanged();
+  NewUnitOfWork();
 end;
 
 procedure TPasbernateTests.QueryLanguageOnSqlite;

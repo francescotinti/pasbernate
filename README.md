@@ -274,7 +274,8 @@ session, like those of `Query`.
   is NULL on every database. `%` is the remainder of two whole numbers, with the sign of the first;
   numbers with decimals are refused. `||` binds less than `+`, as in HQL.
 - Joins written in the query: `[inner | left [outer]] join alias.Link [[as] alias] [with | on condition]`
-  (`on` is the word of JPQL, `with` the one of Hibernate: the same thing, a condition more),
+  (`on` is the word of JPQL, `with` the one of Hibernate: the same thing, a condition more, which can go
+  through other links: `left join a.Books b with b.Author.Country.Name = 'Italia'`),
   for a linked object or for a list (many to many too). A joined list gives **one row per item**,
   as in HQL: an author with two books that match comes twice; `select distinct a from TAuthor a
   join a.Books b where …` gives each author once (and `Count` counts them once). With `distinct` the
@@ -309,8 +310,15 @@ session, like those of `Query`.
   a.id)`, `not exists`. One value, compared like a column: `b.Pages = (select max(x.Pages) from
   TBook x where x.Author.id = b.Author.id)`. Inside, the aliases of the queries around it can be
   named (the nearest wins a name used twice); joins, `group by`, `having`, parameters and other
-  subqueries are allowed, `join fetch` and `order by` are not. A subquery used as a value selects
-  exactly one value (`select b.id`, not `select b`); the fixed filter of its class applies.
+  subqueries are allowed, `join fetch` is not. A subquery used as a value selects
+  exactly one value (an object is its key); the fixed filter of its class applies.
+  It can have its own `order by`, `limit` and `offset`: `a.id in (select b.Author.id from TBook b order by
+  b.Pages desc limit 2)`. An order with no limit changes nothing, and is not written. After `in`, `all` and `any`
+  MySQL and MariaDB refuse a limit, and get the subquery inside another one; there it cannot name the query around it
+  (`hql-sub-limit`, on both: MariaDB cannot do it, and the library does not tell it from MySQL). `exists` and
+  `= (select … limit 1)` can, on every database.
+  It can start from a link of the query around it, a list or an object: `select a.Name, (select sum(b.Pages) from
+  a.Books b) from TAuthor a`, `exists (from b.Author.Books x where x.Pages > b.Pages)`.
   Every row or some row: `b.Pages >= all (select x.Pages from TBook x)`, `:pages = any (select …)`;
   `every` is `all`, `some` is `any`. PostgreSQL, MySQL and MariaDB get `all` and `any` as they are;
   SQLite has neither, and gets `exists` and `not exists` around the subquery; under a `not`, where a
@@ -323,7 +331,29 @@ session, like those of `Query`.
   `=`, `<>`, `in`, `is null` and as the value of a subquery; two objects of different tables are
   refused. `b member of a.Favourites` and `b in elements(a.Favourites)` say that the object (or
   the key given as a parameter) is one of the items of the list, `not member of` that it is not;
-  `exists elements(a.Books)` is `a.Books is not empty`.
+  `exists elements(a.Books)` is `a.Books is not empty`. `max(elements(a.Books))` and `min(…)` are the highest and the
+  lowest key of the items, `:book >= all(elements(a.Books))` and `any(elements(…))` compare with the keys of all.
+- `a.Born is distinct from :day`, `is not distinct from`: like `<>` and `=`, but NULL is a value like the others, and the
+  answer is always true or false.
+- Several values together: `(b.Author, b.Pages) = (:who, 20)`, with `<>`, `<`, `<=`, `>`, `>=` (the first that differ
+  decide) and `is [not] distinct from`; `(b.AuthorId, b.Pages) in ((1, 10), (3, 40))`; with a subquery that
+  selects as many, `(b.AuthorId, b.Pages) in (select x.AuthorId, max(x.Pages) from TBook x group by x.AuthorId)`.
+  With `any` only `=`, with `all` only `<>`. They are not a value: not in a `select`, nor before `is null`.
+- Queries put together: `union` (each row once), `union all`, `intersect`, `except`:
+
+      select a.Name as name from TAuthor a
+      union select b.Title from TBook b where b.Pages > 100
+      order by name limit 20
+
+  They select as many values, each of the same type as in the first (whole numbers and numbers with decimals go
+  together), or objects of the same class: `from TBook b where … union from TBook b where …` gives managed objects.
+  The order, `limit` and `offset` at the end are those of the whole. It is ordered by what the **first** query
+  selects: a name given with `as`, a position, the property written there; for an object, one of its own properties
+  (not through a link). A query with its own order or limit goes between parentheses: `(from TBook b order by b.Pages
+  limit 3) union (…)`. `union` and `except` are read from left to right; `intersect` next to them wants
+  parentheses, because the databases do not read it all in the same way. They work as subqueries too, and `Count`
+  counts those of objects. No `join fetch` (use `Need`), and not in a fixed filter. A `union` keeps as one the
+  texts that the database finds equal: on MySQL and MariaDB `'Rome'` and `'rome'`.
 - Values instead of objects: `select b.Title, b.Pages * 2 as twice from TBook b`, read with
   `Rows(Into)` or `FirstRow()` as `TOrmRow` (`AsText(0)`, `AsInteger(Row.IndexOf('twice'))`,
   `AsFloat`, `AsBoolean`, `IsNull`). A name given with `as`, or without (`b.Pages * 2 twice`), can be
@@ -360,7 +390,7 @@ session, like those of `Query`.
   `Rows`, would give (groups and `distinct` included, paging not). `List` and `First` are for queries that give one object.
   An expression can be both grouped by and selected, values and parameters included:
   `select b.Pages / :size, count(*) from TBook b group by b.Pages / :size`. Write it the same way in
-  the two places. Inside a subquery, what the query around it is grouped by is not recognized.
+  the two places, or give its position: `group by 1`. Inside a subquery, what the query around it is grouped by is not recognized.
 - Functions (positions in a text count from 1):
 
   | Function | What it gives |
@@ -412,7 +442,7 @@ session, like those of `Query`.
 - `limit 10`, `offset 20` (`offset 20 rows`), after the order, each alone or together: a number or a
   parameter. `SetMax` and `SetFirst` win over them, each over its own: `SetMax(5)` on a query that says
   `limit 10 offset 20` takes 5 rows from the 21st. `Count` ignores all four, `First` and `FirstRow` read
-  one row (none with a limit of 0). Not in a subquery.
+  one row (none with a limit of 0). `fetch first 10 rows only` (`next`, `row`) is `limit 10`.
 - A path with dots goes through linked objects, any number of them (`b.Author.Country.Name`).
   `id` is the key whatever its name, and `b.Author.id` needs no join.
 - Parameters by name (`:name`), set with `SetText`, `SetInteger`, `SetFloat`, `SetBoolean`,
@@ -459,18 +489,20 @@ Where it differs from HQL, on purpose:
 | positional parameters `?` | named only |
 | `full join` | not there (MySQL and MariaDB do not have it) |
 | `join fetch` of a collection: one statement; since version 6 each owner once, and since 7.4 pages are whole | `join fetch a.Books` reads the list right after the rows, once for all the objects found: two statements, each owner once, pages whole. Only from the class of the query, without `with`; the alias of a fetched list cannot be used |
-| `elements()`, `indices()` anywhere | `elements()` only after `in` and `exists`; no `indices()`: a list has no column for the position |
-| `limit` and `offset` in a subquery; `fetch first 10 rows only` | not there |
+| `elements()`, `indices()` anywhere | `elements()` only after `in`, `exists`, `all`, `any`, and alone inside `max()` and `min()`; no `indices()`: a list has no column for the position |
+| `fetch first 10 percent rows`, `with ties` | not there |
+| `intersect all`, `except all` | refused (`hql-set-all`): SQLite does not have them |
+| `intersect` beside `union` and `except` | wants parentheses (`hql-set-mixed`) |
+| tuples anywhere, `(a, b) > all (select …)` | compared with as many values, or with the rows of a subquery by `=`, `<>`, `<`, `<=`, `>`, `>=`, `in`, `= any`, `<> all` |
 | a list of any type as a parameter | whole numbers and texts |
 | a value of any type in `cast`, `trunc`, `format`, `overlay`, `collate`, logarithms and trigonometry, `extract(week from …)`, durations | not there; no Boolean in `cast` |
 | `%` between any numbers, a predicate under `is true` | whole numbers only; a Boolean value only |
-| `group by 1`, the position | only in `order by` |
 | `select new …`; a result of `Object[]` with entities inside | no `select new`; rows are `TOrmRow`, with `AsObject` for the entities |
 | `select b.Author` drops the books with no author (an inner join) | they stay, with nil: a path is a left join here too. `select a from TBook b join b.Author a` does what HQL does |
 | a name with no alias that two entities have is ambiguous | so here with several classes side by side; with one class and the links joined to it, the class of the query wins |
 | several entities and no `select`: the result type says which ones | the objects of the first class |
 | `join fetch` with several entities selected | only with the objects of the class of the query alone |
-| subqueries | in conditions (`in`, `exists`, one value, `all`, `any`, `some`, `every`) and among the values of `select`; not in `from` (derived tables, `lateral`) nor in `order by`; no `order by` or `limit` inside; there an object selected is its key |
+| subqueries | in conditions (`in`, `exists`, one value, `all`, `any`, `some`, `every`) and among the values of `select`; not in `from` (derived tables, `lateral`) nor in `order by`; there an object selected is its key; on MySQL and MariaDB one with a `limit` after `in`, `all` or `any` cannot name the query around it |
 | `update [versioned]`, `delete` | there, with the differences said in *Changing many rows* |
 | `insert … select`, `insert … values`, `on conflict`, polymorphic queries | not there |
 | `like` and the case of letters | as the database does, like HQL: SQLite (for the letters from a to z), MySQL and MariaDB ignore it, PostgreSQL does not. `ilike` ignores it everywhere |
@@ -894,7 +926,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (55 tests)
+    ./build.sh            # compiles and runs the tests: OK (61 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

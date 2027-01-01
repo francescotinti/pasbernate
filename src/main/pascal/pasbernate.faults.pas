@@ -227,7 +227,17 @@ initialization
   GEnglish.Add('hql-class-no-table', 'query, column %1: the class «%2» has no table');
   GEnglish.Add('hql-class-database', 'query, column %1: the class «%2» is not in the database of the class %3: a query reads one database');
   GEnglish.Add('hql-fetch-parent', 'query, column %1: «join fetch» starts from the class of the query or from an object fetched before');
-  GEnglish.Add('hql-with-path', 'query, column %1: the condition after «with» names only properties of the classes already joined');
+  GEnglish.Add('hql-sub-many', 'query, column %1: the subquery selects %3 values, and is compared with %2');
+  GEnglish.Add('hql-sub-limit', 'on MySQL and MariaDB a subquery with a «limit» after «in», «all» or «any» (or with «nulls first» or «nulls last» on a «union») cannot name the query around it: here it names %1');
+  GEnglish.Add('hql-elements', 'query, column %1: «elements()» goes after «in», «exists», «all», «any», or alone inside «max()» and «min()»');
+  GEnglish.Add('hql-tuple-place', 'query, column %1: several values between parentheses are compared with as many, or go before «in»');
+  GEnglish.Add('hql-tuple-size', 'query, column %1: %2 values are compared with %3');
+  GEnglish.Add('hql-group-position', 'query, column %1: «group by %2»: a number here is the position, from 1, of what is selected, which cannot be a count, a sum and the like');
+  GEnglish.Add('hql-set-all', 'query, column %1: there is no «%2 all»: SQLite does not have it');
+  GEnglish.Add('hql-set-mixed', 'query, column %1: «%2» and «%3» one after the other: say which comes first with parentheses');
+  GEnglish.Add('hql-set-size', 'query, column %1: the queries put together select as many values: the first has %2, this one %3');
+  GEnglish.Add('hql-set-order', 'query, column %1: queries put together are ordered by what the first of them selects: its name, its position, or a property of an object');
+  GEnglish.Add('hql-set-fetch', 'query, column %1: «join fetch» does not go with «union», «intersect» and «except»');
   GEnglish.Add('hql-not-list', 'query, column %1: a list is expected here (alias.List)');
   GEnglish.Add('hql-aggregate-where', 'query, column %1: %2 has no place in «where» or in a join: it goes in «select», «having», «order by»');
   GEnglish.Add('hql-not-entities', '%1: the query selects values, not objects: read it with Rows or FirstRow');
