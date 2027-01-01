@@ -53,6 +53,9 @@ type
     { a computed property: the SQL the database computes it from ('' for a real column). It is
       read under the name in Column and never written. }
     Formula: string;
+    { for the schema only: the length of a text (0 if none is declared), the constraints }
+    MaxLength: Int;
+    NotNull, Unique: Boolean;
     { 'TBook.Title': how messages call it, composed once }
     Title: string;
   end;
@@ -70,6 +73,8 @@ type
     Cascade: string;
     { an item removed from the list is a row to delete }
     Orphans: Boolean;
+    { for the schema only: the column of the link (or the two of the table in the middle) has a foreign key }
+    ForeignKey: Boolean;
   end;
 
   { The mapping of a class, checked and put in order: what is needed to compose the SQL. }
@@ -1011,6 +1016,8 @@ begin
   begin
     Link := Found.Links[Index];
     Related := RelatedPlan(Found, Link, RelatedClass);
+    if Link.ForeignKey and (LowerCase(Found.Database) <> LowerCase(Related.Database)) then
+      raise OrmFault('foreign-key-database', [Found.TypeName, Link.Nested.Name, Found.Database, Related.TypeName, Related.Database]);
     if not Link.IsList then
     begin
       { the column of the link holds the key of the linked object: the same kind, number or text }
@@ -1097,7 +1104,8 @@ begin
     { a read-only property is computed: it has no column, unless it is declared }
     if not Found.Writable then
     begin
-      if Declared.ColumnOf(Found.Name) <> '' then
+      if (Declared.ColumnOf(Found.Name) <> '') or Declared.HasLength(Found.Name) or Declared.IsNotNull(Found.Name)
+        or Declared.IsUnique(Found.Name) then
         raise OrmFault('read-only-column', [Title, Found.Name]);
       Continue;
     end;
@@ -1145,6 +1153,18 @@ begin
     if (Item.TrueText <> '') or (Item.FalseText <> '') then
       if (Found.Kind <> okBoolean) or (Item.TrueText = '') or (Item.FalseText = '') or (Item.TrueText = Item.FalseText) then
         raise OrmFault('boolean-texts', [Title, Found.Name]);
+    Item.MaxLength := Declared.LengthOf(Found.Name);
+    Item.NotNull := Declared.IsNotNull(Found.Name);
+    Item.Unique := Declared.IsUnique(Found.Name);
+    if (Item.Formula <> '') and (Declared.HasLength(Found.Name) or Item.NotNull or Item.Unique) then
+      raise OrmFault('constraint-computed', [Title, Found.Name]);
+    if Declared.HasLength(Found.Name) then
+    begin
+      if (Found.Kind <> okText) and (Item.TrueText = '') then
+        raise OrmFault('length-not-text', [Title, Found.Name]);
+      if Item.MaxLength < 1 then
+        raise OrmFault('length-too-short', [Title, Found.Name, IntToStr(Item.MaxLength)]);
+    end;
     if not OrmIsSqlName(Item.Column) then
       raise OrmFault('bad-column-name', [Title, Item.Column, Found.Name]);
     for Other := 0 to Result.Columns.Count - 1 do
@@ -1183,6 +1203,7 @@ begin
     Link.IsList := Wanted.IsList;
     Link.Cascade := Wanted.Cascade;
     Link.Orphans := Wanted.Orphans;
+    Link.ForeignKey := Declared.HasForeignKey(Wanted.PropertyName);
     Link.Through := Wanted.Through;
     Link.OwnColumn := Wanted.OwnColumn;
     Link.OtherColumn := Wanted.OtherColumn;
@@ -1205,6 +1226,9 @@ begin
     end;
     Result.Links.Add(Link);
   end;
+  for Index := 0 to Declared.ForeignKeyNames().Count - 1 do
+    if Result.LinkOf(Declared.ForeignKeyNames()[Index]) = nil then
+      raise OrmFault('foreign-key-not-link', [Title, Declared.ForeignKeyNames()[Index]]);
   for Index := 0 to Declared.FormulaNames().Count - 1 do
     if Result.ColumnOf(Declared.FormulaNames()[Index]) = nil then
       raise OrmFault('no-such-property', [Title, Declared.FormulaNames()[Index]]);

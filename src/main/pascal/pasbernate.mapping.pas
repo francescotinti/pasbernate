@@ -49,6 +49,11 @@ type
     function IndexOfConverted(const Name: string): Int;
     procedure SetConverted(const PropertyName, Form: string; Converter: TObject);
     FFormulaNames, FFormulaTexts: TList<String>;
+    { what only the schema uses: the texts with a length, and it; the columns that refuse NULL,
+      those that refuse the same value twice; the links whose column has a foreign key }
+    FLengthNames: TList<String>;
+    FLengths: TList<Int>;
+    FNotNull, FUnique, FForeignKeys: TList<String>;
     FWhere: string;
     function IndexOfBoolean(const Name: string): Int;
     FProperties, FColumns, FSkipped, FEmptyIsNull: TList<String>;
@@ -119,11 +124,44 @@ type
     { '' if the property is not stored as text. Case-insensitive. }
     function TrueTextOf(const PropertyName: string): string;
     function FalseTextOf(const PropertyName: string): string;
-    { From here on only the key and the listed properties (Column, EmptyIsNull) are columns: a
-      property added to the class tomorrow does not become a column by itself. }
+    { What follows is for the schema written from the classes (pasbernate.schema) and for nothing
+      else: the library does not check a value before writing it, it is the database that refuses
+      it, if its tables were made from that schema. }
+    { How many characters a text holds: its column is a varchar(Characters). For a property whose
+      column is a text (a string, an enumeration by name, a Boolean stored as two texts, a
+      converter that gives a text). It is Hibernate's length="80". }
+    procedure Length(const PropertyName: string; Characters: Int);
+    { The column refuses NULL (not-null="true"). An empty text and a zero are not NULL, unless
+      the mapping says EmptyIsNull: with both, the database refuses what is left empty. }
+    procedure NotNull(const PropertyName: string);
+    { The column refuses a value another row already has (unique="true"). NULL is not a value: with
+      EmptyIsNull any number of rows can leave it empty. }
+    procedure Unique(const PropertyName: string);
+    { The column of a link has a foreign key to the table of the other class: the database refuses
+      a link to a row that is not there, and refuses to delete a row that others point to.
+      PropertyName is a link of the class, declared before or after this:
+        Reference    the column is in the table of this class. A link that may be missing must be
+                     EmptyIsNull: a zero would point to the row 0;
+        Children     the column is in the table of the items, and it is the same foreign key their
+                     Reference would declare: said on either side, or on both, it is written once;
+        ManyToMany   the two columns of the table in the middle, each to its table.
+      The two classes must be in the same database. }
+    procedure ForeignKey(const PropertyName: string);
+    { 0 if the property has no length. Case-insensitive, as the three below. }
+    function LengthOf(const PropertyName: string): Int;
+    { True if Length named the property, whatever number it gave. }
+    function HasLength(const PropertyName: string): Boolean;
+    function IsNotNull(const PropertyName: string): Boolean;
+    function IsUnique(const PropertyName: string): Boolean;
+    function HasForeignKey(const PropertyName: string): Boolean;
+    { The properties named by ForeignKey, for whoever checks that they are links. }
+    function ForeignKeyNames: TList<String>;
+    { From here on only the key and the listed properties (Column, EmptyIsNull, BooleanAs, Length,
+      NotNull, Unique) are columns: a property added to the class tomorrow does not become a
+      column by itself. }
     procedure OnlyListed;
     function IsOnlyListed: Boolean;
-    { True if the property is named by Column or by EmptyIsNull. }
+    { True if the property is named by one of the methods listed at OnlyListed. }
     function IsListed(const PropertyName: string): Boolean;
     { A property that is not stored in the table. }
     procedure Skip(const PropertyName: string);
@@ -173,7 +211,7 @@ type
     function ColumnOf(const PropertyName: string): string;
     function IsSkipped(const PropertyName: string): Boolean;
     function IsEmptyNull(const PropertyName: string): Boolean;
-    { The properties named by Column, Skip and EmptyIsNull, for whoever checks that they exist. }
+    { The properties named by Column, Skip, EmptyIsNull, Length…, for whoever checks that they exist. }
     function Named: TList<String>;
   end;
 
@@ -281,8 +319,24 @@ begin
   end;
 end;
 
+{ Where a property is in a list of names, -1 if it is not there. Case-insensitive. }
+function NamePosition(Among: TList<String>; const PropertyName: string): Int;
+var
+  Index: Int;
+begin
+  Result := -1;
+  for Index := 0 to Among.Count - 1 do
+    if LowerCase(Among[Index]) = LowerCase(PropertyName) then
+      Result := Index;
+end;
+
 constructor TOrmMapping.Create;
 begin
+  FLengthNames := TList<String>.Create();
+  FLengths := TList<Int>.Create();
+  FNotNull := TList<String>.Create();
+  FUnique := TList<String>.Create();
+  FForeignKeys := TList<String>.Create();
   FTable := '';
   FOnlyListed := False;
   FDatabase := '';
@@ -426,6 +480,70 @@ end;
 procedure TOrmMapping.Key(const PropertyName: string);
 begin
   FKey := PropertyName;
+end;
+
+procedure TOrmMapping.Length(const PropertyName: string; Characters: Int);
+var
+  Position: Int;
+begin
+  Position := NamePosition(FLengthNames, PropertyName);
+  if Position >= 0 then
+    FLengths[Position] := Characters
+  else
+  begin
+    FLengthNames.Add(PropertyName);
+    FLengths.Add(Characters);
+  end;
+end;
+
+procedure TOrmMapping.NotNull(const PropertyName: string);
+begin
+  if not IsNotNull(PropertyName) then
+    FNotNull.Add(PropertyName);
+end;
+
+procedure TOrmMapping.Unique(const PropertyName: string);
+begin
+  if not IsUnique(PropertyName) then
+    FUnique.Add(PropertyName);
+end;
+
+procedure TOrmMapping.ForeignKey(const PropertyName: string);
+begin
+  if not HasForeignKey(PropertyName) then
+    FForeignKeys.Add(PropertyName);
+end;
+
+function TOrmMapping.LengthOf(const PropertyName: string): Int;
+begin
+  Result := 0;
+  if HasLength(PropertyName) then
+    Result := FLengths[NamePosition(FLengthNames, PropertyName)];
+end;
+
+function TOrmMapping.HasLength(const PropertyName: string): Boolean;
+begin
+  Result := NamePosition(FLengthNames, PropertyName) >= 0;
+end;
+
+function TOrmMapping.IsNotNull(const PropertyName: string): Boolean;
+begin
+  Result := NamePosition(FNotNull, PropertyName) >= 0;
+end;
+
+function TOrmMapping.IsUnique(const PropertyName: string): Boolean;
+begin
+  Result := NamePosition(FUnique, PropertyName) >= 0;
+end;
+
+function TOrmMapping.HasForeignKey(const PropertyName: string): Boolean;
+begin
+  Result := NamePosition(FForeignKeys, PropertyName) >= 0;
+end;
+
+function TOrmMapping.ForeignKeyNames: TList<String>;
+begin
+  Result := FForeignKeys;
 end;
 
 procedure TOrmMapping.ReadOnly;
@@ -675,8 +793,17 @@ begin
     Skip(Other.FSkipped[Index]);
   for Index := 0 to Other.FEmptyIsNull.Count - 1 do
     EmptyIsNull(Other.FEmptyIsNull[Index]);
+  for Index := 0 to Other.FLengthNames.Count - 1 do
+    Length(Other.FLengthNames[Index], Other.FLengths[Index]);
+  for Index := 0 to Other.FNotNull.Count - 1 do
+    NotNull(Other.FNotNull[Index]);
+  for Index := 0 to Other.FUnique.Count - 1 do
+    Unique(Other.FUnique[Index]);
   for Index := 0 to Other.FAssociations.Count - 1 do
   begin
+    { a link declared again starts over: its foreign key goes, as its cascade does }
+    if HasForeignKey(Other.FAssociations[Index].PropertyName) then
+      FForeignKeys.Delete(NamePosition(FForeignKeys, Other.FAssociations[Index].PropertyName));
     Associate(Other.FAssociations[Index].PropertyName, Other.FAssociations[Index].By, Other.FAssociations[Index].OrderBy,
       Other.FAssociations[Index].IsList);
     FAssociations[FAssociations.Count - 1].Cascade := Other.FAssociations[Index].Cascade;
@@ -685,6 +812,8 @@ begin
     FAssociations[FAssociations.Count - 1].OwnColumn := Other.FAssociations[Index].OwnColumn;
     FAssociations[FAssociations.Count - 1].OtherColumn := Other.FAssociations[Index].OtherColumn;
   end;
+  for Index := 0 to Other.FForeignKeys.Count - 1 do
+    ForeignKey(Other.FForeignKeys[Index]);
   for Index := 0 to Other.FQueryNames.Count - 1 do
     NamedQuery(Other.FQueryNames[Index], Other.FQueryTexts[Index]);
 end;
@@ -742,7 +871,8 @@ function TOrmMapping.IsListed(const PropertyName: string): Boolean;
 var
   Index: Int;
 begin
-  Result := (IndexOfProperty(PropertyName) >= 0) or (IndexOfBoolean(PropertyName) >= 0) or ((FVersion <> '') and (LowerCase(FVersion) = LowerCase(PropertyName)));
+  Result := (IndexOfProperty(PropertyName) >= 0) or (IndexOfBoolean(PropertyName) >= 0) or HasLength(PropertyName)
+    or IsNotNull(PropertyName) or IsUnique(PropertyName) or ((FVersion <> '') and (LowerCase(FVersion) = LowerCase(PropertyName)));
   for Index := 0 to FEmptyIsNull.Count - 1 do
     if LowerCase(FEmptyIsNull[Index]) = LowerCase(PropertyName) then
       Result := True;
@@ -763,6 +893,12 @@ begin
     Result.Add(FBooleans[Index]);
   for Index := 0 to FConverted.Count - 1 do
     Result.Add(FConverted[Index]);
+  for Index := 0 to FLengthNames.Count - 1 do
+    Result.Add(FLengthNames[Index]);
+  for Index := 0 to FNotNull.Count - 1 do
+    Result.Add(FNotNull[Index]);
+  for Index := 0 to FUnique.Count - 1 do
+    Result.Add(FUnique[Index]);
   if FVersion <> '' then
     Result.Add(FVersion);
 end;

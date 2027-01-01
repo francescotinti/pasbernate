@@ -232,6 +232,11 @@ initialization
   GEnglish.Add('where-value', 'in a fixed filter a value is a whole number, true or false: anything else is a parameter (:name), given once for the unit of work');
   GEnglish.Add('formula-param', 'formula: the parameter «%1» has no value (it is given once for the unit of work: FormulaInteger, FormulaText, FormulaDate)');
   GEnglish.Add('formula-not-stored', '%1: «%2» is computed (Formula): it cannot be the key or the column of a link');
+  GEnglish.Add('length-not-text', '%1: the property «%2» has a length, but its column is not a text');
+  GEnglish.Add('length-too-short', '%1: the length of the property «%2» must be at least 1 (it is %3)');
+  GEnglish.Add('constraint-computed', '%1: «%2» is computed (Formula): it has no column for a length, «not null» or «unique»');
+  GEnglish.Add('foreign-key-not-link', '%1: foreign key: «%2» is not a link declared with Reference, Children or ManyToMany');
+  GEnglish.Add('foreign-key-database', '%1.%2: a foreign key does not leave its database: %1 is in «%3», %4 in «%5»');
   GEnglish.Add('schema-no-table', '%1: the database «%2» has no table %3');
   GEnglish.Add('schema-no-middle', '%1: the database «%2» has no table %3 (the table in the middle of the link)');
   GEnglish.Add('schema-no-column', '%1: the table %3 of the database «%2» has no column %4');

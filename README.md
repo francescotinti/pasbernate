@@ -22,9 +22,10 @@ so that the code reads familiar.
 | `refresh`, `evict`, `contains`, `clear` | the same names on the DAO |
 | first-level cache (identity) | inside a unit of work the same row is the same object, for every DAO |
 | detached objects | `Get`, `Load`, `FindAll`, `FindFiltered`… return objects the session does not manage; `Save`, `Update`, `Delete` write them explicitly |
-| `hbm.xml` / annotations | a `TOrmMapping`: `Table`, `Key`, `Column`, `Skip`, `EmptyIsNull`, `OnlyListed`; given by the class, or by the program at start-up (`OrmDeclareMapping`) |
+| `hbm.xml` / annotations | a `TOrmMapping`: `Table`, `Key`, `Column`, `Skip`, `EmptyIsNull`, `OnlyListed`; `Length`, `NotNull`, `Unique`, `ForeignKey` for the schema; given by the class, or by the program at start-up (`OrmDeclareMapping`) |
 | `many-to-one`, `one-to-many` | `Mapping.Reference('Author', 'AuthorId')`, `Mapping.Children('Books', 'AuthorId', 'Title')` |
 | `many-to-many` | `Mapping.ManyToMany('Tags', 'book_tags', 'book_id', 'tag_id')`: the table in the middle has no class |
+| `length`, `not-null`, `unique`, `foreign-key` | `Mapping.Length('Name', 80)`, `NotNull('Name')`, `Unique('Name')`, `ForeignKey('Author')`: written in the schema, checked by the database (*Lengths and constraints*, below) |
 | `cascade`, `orphanRemoval` | `Mapping.Cascade('Books', 'save' or 'all')`, `Mapping.DeleteOrphans('Books')` |
 | `@Version` (optimistic locking) | `Mapping.Version('Version')`: every write asks for the version that was read and stores the next; a row written by someone else in the meantime raises the host's "stale" error (`EOrmStale`) |
 | `mutable="false"` (`@Immutable`) | `Mapping.ReadOnly()`: every write is refused, and the session never writes such an object |
@@ -135,7 +136,8 @@ the middle of a `ManyToMany` holds it, and `Fetch`, `Need` and the joins of the 
 through it. The column of a link and the key it points to must be of the same kind. With a cascade,
 a linked object with a text key has its key before it has a row: the session asks the table
 whether the row is there (one read) and inserts it if not. In the schema a column that holds a
-text key is `text` (`varchar(190)` on MySQL, where it is indexed).
+text key is `text` (`varchar(190)` on MySQL, where it is indexed), or has the length the key
+declares (`Length`).
 
 ### Versions
 
@@ -388,15 +390,80 @@ draft to read, correct and save as a migration: there is no `update` that applie
 | Boolean | `integer` | `integer` | `integer` |
 | number | `real` | `double precision` | `double` |
 | text, Boolean stored as text | `text` | `text` | `text` |
+| … with `Length('Name', 80)` | `varchar(80)` | `varchar(80)` | `varchar(80)` |
 | date, time | `text` | `date`, `time` | `date`, `time` |
 | date with time | `text` | `timestamp` | `datetime(3)` |
 | instant | `text` | `timestamp with time zone` | `datetime(3)` |
 
 Two classes mapped on the same table give one table with the columns of both. Every many-to-many
-link gives its table in the middle; every column a link goes through gets an index. The mapping
-knows no lengths, `unique`, `not null`, defaults or foreign keys, so the script has none: every
-column but the key accepts NULL (as in Hibernate when nothing is said), and a text is `text`
-(on MySQL a `text` column cannot be `unique` without a length: add what you need by hand).
+link gives its table in the middle; every column a link goes through gets an index. Where the
+mapping says nothing else, every column but the key accepts NULL (as in Hibernate) and a text is
+`text`. Not written, because the mapping does not know them: defaults, indexes of your own, a
+`unique` over several columns, the precision of numbers.
+
+### Lengths and constraints
+
+    procedure TBook.Mapping(Into: TOrmMapping);
+    begin
+      Into.Table('books');
+      Into.Database('main');
+      Into.Length('Title', 120);               { varchar(120) }
+      Into.NotNull('Title');
+      Into.Unique('Isbn');
+      Into.EmptyIsNull('Isbn');                { the books with no ISBN do not clash }
+      Into.Reference('Author', 'AuthorId');
+      Into.EmptyIsNull('AuthorId');            { no author is NULL, not the author 0 }
+      Into.ForeignKey('Author');
+      Into.ManyToMany('Tags', 'book_tags', 'book_id', 'tag_id');
+      Into.ForeignKey('Tags');                 { the two columns of book_tags }
+    end;
+
+    create table books (id bigserial primary key, title varchar(120) not null, isbn text unique, author_id bigint,
+      constraint fk_books_author_id foreign key (author_id) references authors (id))
+
+They are for the schema and for nothing else: the library does not check a value before writing
+it. It is the database that refuses it, if its tables have the constraint, with its own error
+(`EOrmDuplicateKey` for a value already there, `EOrmData` for the rest). `OrmSchemaGaps` still
+looks at names only: a constraint that the database lacks is not a gap.
+
+- **`Length`** is for a property whose column is a text: a string, an enumeration stored by name, a
+  `BooleanAs`, a converter that gives a text. SQLite accepts `varchar(120)`, treats it as `text`
+  and **does not count the characters**: there the length is only written down.
+- **`NotNull`**: an empty text and a zero are not NULL, unless the mapping says `EmptyIsNull`; with
+  both, the database refuses what is left empty. A date never given is always written as NULL. On
+  a text key it is worth saying for SQLite, which alone accepts NULL in a key that is not an integer.
+- **`Unique`**: NULL never clashes, two empty texts do (`EmptyIsNull`). On MySQL a unique text with
+  no length is `varchar(190)`. A unique column has the index of the constraint and no other.
+- **`ForeignKey`** names a link. For a `Reference` the column is here; for `Children` it is in the
+  table of the items, the same foreign key their `Reference` would declare (said on either side,
+  or on both, it is written once; not written if the class of the items is not among those given);
+  for `ManyToMany`, the two columns of the table in the middle. A link that may be missing must be
+  `EmptyIsNull`: a zero would point to the row 0. The two classes must be in the same database. There is
+  no `on delete`: the database refuses to delete a row that others point to. The session deletes the
+  rows of a `cascade` "all" list and the rows in the middle of the object it removes, and nothing
+  further down: rows that point to those items go first. SQLite obeys foreign keys only on a
+  connection where `PRAGMA foreign_keys` is on: `basedb` turns it on for every connection it opens.
+
+The column of a link to a text key takes the length of the key, unless it declares its own. Two
+classes on the same table: what one says and the other does not holds for the column; two different
+lengths are an error, like two different types.
+
+The script puts a table after those its foreign keys point to. Where tables point to each other in a
+circle (a school has a rector, a teacher has a school), on PostgreSQL and MySQL the foreign keys
+that close the circle come after the tables, as `alter table … add constraint`; SQLite cannot do
+that, but accepts a reference to a table that is not there yet, so it has them all in the
+`create table`. If a class is pointed to but is not among those given, its table must already be
+in the database.
+
+In the draft (`OrmSchemaDraft`) a column added to a table that is there carries its foreign key and
+its `unique` (on SQLite, which cannot add a unique column, a `create unique index` follows). `not
+null` would fail, or fill the rows with zeros: the column is added without, and a comment before it
+says what to run once the rows have a value.
+
+    -- books.title is «not null» in the mapping: once every row has a value: alter table books alter column title set not null
+    alter table books add column title varchar(120)
+
+On SQLite the comment says that the table must be made again: there is no other way.
 
 ### Read-only classes, Booleans as text
 
@@ -626,13 +693,14 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (30 tests)
+    ./build.sh            # compiles and runs the tests: OK (39 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary
 folder; with `PASBERNATE_TEST_PG`, `PASBERNATE_TEST_MYSQL` (MariaDB) and `PASBERNATE_TEST_MYSQL8`
 (MySQL), addresses like `postgres://user:password@host:port/database`, the same scenarios run against
-real servers (the tables `pb_authors`, `pb_books`, `pb_favourites`, `pb_countries`, `pb_cities` and `pb_twins` are created and dropped).
+real servers (the tables `pb_authors`, `pb_books`, `pb_favourites`, `pb_countries`, `pb_cities` and `pb_twins`, and those of
+the schema tests, whose names start with `ps_`, are created and dropped).
 
 ## License
 
