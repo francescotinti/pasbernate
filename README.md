@@ -246,7 +246,8 @@ session, like those of `Query`.
     Longest := TBook(Query.First());                // the first one, or nil
 
 - `from Class`, with an alias or without (`from TBook`, `from TBook b`, `from TBook as b`): the
-  class is the one of the DAO. Without an alias the properties are named alone. `select b` (or
+  class is the one of the DAO. Without an alias the properties are named alone (see «several classes» for who
+  has them). `select b` (or
   `select distinct b`) may come first, or after everything but the order (`from TBook b where …
   select b.Title order by …`). `/* a comment */` can be wherever a space can.
 - `where`: `= <> != < <= > >=`, `[not] like`, `[not] ilike`, `[not] in (…)`, `[not] between … and …`,
@@ -276,6 +277,18 @@ session, like those of `Query`.
   for a linked object or for a list (many to many too). A joined list gives **one row per item**,
   as in HQL: an author with two books that match comes twice; `select distinct a from TAuthor a
   join a.Books b where …` gives each author once (and `Count` counts them once).
+- Several classes, with no link between them: `from TBook b, TAuthor a where b.Author = a`, the same with
+  `cross join` (every row with every row), and a class joined on a condition, `from TAuthor a left join
+  TBook b on b.Author = a and b.Pages > 100` (without `on` it is an error: there is `cross join` for that).
+  The class of the DAO is the first one; with no `select` the query gives its objects. The classes must be in
+  the same database; two can be on the same table, and the fixed filter of each one applies wherever
+  the class is named. In `join Name` a link of that name comes before a class. A name with no alias belongs to
+  the class that has it: if there is only one class and its links, what the class has is its own, whatever
+  the joined ones have; with several classes side by side a name that two of them have is an error
+  (`hql-ambiguous`; `id` is a property of all).
+- `right join`, for a link, a list (many to many too) or a class: what is joined stays, even with nothing before it
+  to go with. `from TBook b right join b.Author a` gives `nil` for the authors with no book. Not with
+  `fetch`, nor after a comma. SQLite has it from 3.39.
 - `join fetch b.Author` (or `left join fetch`): the linked object is read with the row and put in
   the property, the same object for the same row. It takes no condition: an object that does not
   satisfy it would look like a link that is not there.
@@ -309,6 +322,27 @@ session, like those of `Query`.
   `Rows(Into)` or `FirstRow()` as `TOrmRow` (`AsText(0)`, `AsInteger(Row.IndexOf('twice'))`,
   `AsFloat`, `AsBoolean`, `IsNull`). A name given with `as`, or without (`b.Pages * 2 twice`), can be
   used in `order by`.
+- Objects among what is selected, alone, several of them, or with values beside:
+
+      Query := Authors.CreateQuery('select a, count(b) as books from TAuthor a left join a.Books b group by a order by books desc');
+      Query.Rows(Rows);
+      Writer := TAuthor(Rows[0].AsObject(0));          // by name: AsObject(Row.IndexOf('…'))
+      HowMany := Rows[0].AsInteger(1);
+
+      Books.CreateQuery('select b.Author from TBook b where b.Pages > 100').List(Writers);      // a list of authors
+
+  `select b, a`, `select b, b.Author, b.Pages`, `select b.Author`: an alias or a path that ends at a linked object.
+  They are the objects of the session: the same one for the same row, whoever reads it, written by
+  `Flush` when they change, and `Need` loads a link for all those of a query. **Where there is none,
+  `AsObject` is nil** (a book with no author, a `left join` with nothing): check it. `IsNull` says it too; read as
+  a value, an object is its key. Selecting `b.Author` does not fill the property `Author` of `b`: that is
+  `join fetch`, which goes only with queries that give the objects of their own class.
+  When a single object is selected, `List` and `First` give it (one for each row, so the same author as
+  many times as the books, and nil in the list for the books with none; `select distinct` gives each once); `Rows`
+  works too. `AsObject` on a value is an error.
+- `group by a`, `group by b.Author`: an object is all its columns, which every database accepts, so `a`, any
+  property of `a` and `count(…)` can be selected. `order by a` is by its key. `count(b.Author)` and
+  `count(distinct b.Author)` count the objects that are there.
 - `count(*)`, `count(b)`, `count(distinct …)`, `sum`, `min`, `max`, `avg`; `group by` and `having`:
 
       select a.Name, count(b), max(b.Pages) as longest
@@ -316,8 +350,9 @@ session, like those of `Query`.
       group by a.Name having count(b) > 0 order by longest desc
 
   As in SQL (and in HQL) whatever is selected without count and the like must be in the `group by`:
-  the database says so, not the library. `Count()`, `List` and `First` are for queries that give
-  objects. An expression can be both grouped by and selected, values and parameters included:
+  the database says so, not the library. `Count()` is for queries with objects in them: how many `List`, or
+  `Rows`, would give (groups and `distinct` included, paging not). `List` and `First` are for queries that give one object.
+  An expression can be both grouped by and selected, values and parameters included:
   `select b.Pages / :size, count(*) from TBook b group by b.Pages / :size`. Write it the same way in
   the two places. Inside a subquery, what the query around it is grouped by is not recognized.
 - Functions (positions in a text count from 1):
@@ -416,7 +451,7 @@ Where it differs from HQL, on purpose:
 | `b.author.name` is an inner join: a book with no author is dropped, wherever the path is written | a left join: the book stays. In an `order by` or a `select` no row is lost. In a condition the result is the same only when a missing author makes it fail: `b.Author.Name is null` finds the books with no author, and `b.Author.Name = 'X' or b.Pages < 10` the short ones, while in HQL both drop them. To have what HQL does, write `join b.Author a` and use `a` |
 | `true` and `false` need a substitution in the configuration | they are there, also for a Boolean stored as two texts |
 | positional parameters `?` | named only |
-| `right join`, `full join` | not there |
+| `full join` | not there (MySQL and MariaDB do not have it) |
 | `join fetch` of a collection: one statement; since version 6 each owner once, and since 7.4 pages are whole | `join fetch a.Books` reads the list right after the rows, once for all the objects found: two statements, each owner once, pages whole. Only from the class of the query, without `with`; the alias of a fetched list cannot be used |
 | `elements()`, `indices()` anywhere | `elements()` only after `in` and `exists`; no `indices()`: a list has no column for the position |
 | `limit` and `offset` in a subquery; `fetch first 10 rows only` | not there |
@@ -424,9 +459,13 @@ Where it differs from HQL, on purpose:
 | a value of any type in `cast`, `trunc`, `format`, `overlay`, `collate`, logarithms and trigonometry, `extract(week from …)`, durations | not there; no Boolean in `cast` |
 | `%` between any numbers, a predicate under `is true` | whole numbers only; a Boolean value only |
 | `group by 1`, the position | only in `order by` |
-| `select new …`, a result of `Object[]` with entities inside | values only, as `TOrmRow`; or the objects of the class of the query |
-| subqueries | in conditions (`in`, `exists`, one value, `all`, `any`, `some`, `every`) and among the values of `select`; not in `from` (derived tables, `lateral`) nor in `order by`; no `order by` or `limit` inside; an object is not a value of `select` (`select b.Author`) |
-| `update`, `delete`, several classes after `from`, polymorphic queries | not there |
+| `select new …`; a result of `Object[]` with entities inside | no `select new`; rows are `TOrmRow`, with `AsObject` for the entities |
+| `select b.Author` drops the books with no author (an inner join) | they stay, with nil: a path is a left join here too. `select a from TBook b join b.Author a` does what HQL does |
+| a name with no alias that two entities have is ambiguous | so here with several classes side by side; with one class and the links joined to it, the class of the query wins |
+| several entities and no `select`: the result type says which ones | the objects of the first class |
+| `join fetch` with several entities selected | only with the objects of the class of the query alone |
+| subqueries | in conditions (`in`, `exists`, one value, `all`, `any`, `some`, `every`) and among the values of `select`; not in `from` (derived tables, `lateral`) nor in `order by`; no `order by` or `limit` inside; there an object selected is its key |
+| `update`, `delete`, polymorphic queries | not there |
 | `like` and the case of letters | as the database does, like HQL: SQLite (for the letters from a to z), MySQL and MariaDB ignore it, PostgreSQL does not. `ilike` ignores it everywhere |
 
 The words `on`, `limit`, `offset`, `nulls`, `escape` and `ilike` are not reserved: a class can have a
@@ -813,7 +852,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (46 tests)
+    ./build.sh            # compiles and runs the tests: OK (49 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

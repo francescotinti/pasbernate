@@ -36,6 +36,10 @@ type
     Author: TAuthor;
   end;
 
+  { The long books: another class on the table of the books, which sees only some of its rows. }
+  TLongBook = class(TBook)
+  end;
+
   { What the generator will write: here by hand. }
   TAuthorClass = class(TOrmClass)
   public
@@ -65,6 +69,13 @@ type
     function ItemCount(Entity: TObject; const Name: string): Int; override;
     function Item(Entity: TObject; const Name: string; Index: Int): TObject; override;
     procedure AddItem(Entity: TObject; const Name: string; Value: TObject); override;
+  end;
+
+  TLongBookClass = class(TBookClass)
+  public
+    function TypeName: string; override;
+    function NewObject: TObject; override;
+    procedure Declare(Entity: TObject; Into: TOrmMapping); override;
   end;
 
   { A class whose key is a text the program gives: the code of a country. }
@@ -122,6 +133,7 @@ type
   public
     Authors: TAuthorClass;
     Books: TBookClass;
+    LongBooks: TLongBookClass;
     Countries: TCountryClass;
     Cities: TCityClass;
     function Find(const TypeName: string): TOrmClass; override;
@@ -207,6 +219,11 @@ type
     procedure QuerySyntax;
     procedure QueryBooleans;
     procedure QueryJoins;
+    { the rows of a query, whatever is in them: an object by its name, nil if there is none }
+    function Mixed(Query: TOrmHql): string;
+    procedure QueryObjects;
+    procedure QueryClasses;
+    procedure QueryRightJoins;
     procedure Says(const Expected, Expression: string);
     procedure SaysOf(const Expected: string; Query: TOrmHql);
     procedure QuerySameValues;
@@ -252,6 +269,9 @@ type
     procedure QuerySyntaxOnSqlite;
     procedure QueryBooleansOnSqlite;
     procedure QueryJoinsOnSqlite;
+    procedure QueryObjectsOnSqlite;
+    procedure QueryClassesOnSqlite;
+    procedure QueryRightJoinsOnSqlite;
     procedure QuerySameValuesOnSqlite;
     procedure QueryCaseOnSqlite;
     procedure QueryFunctionsOnSqlite;
@@ -296,6 +316,8 @@ var
   { how the list of cities of a country is declared ('' = no cascade), and the property a city links by }
   GCityCascade: string;
   GCityBy: string;
+  { the database of the cities }
+  GCityDatabase: string;
   { the country of a city is written with the city }
   GCountryCascade: Boolean;
   { what the mapping of a country says wrongly about converters ('' = nothing) }
@@ -532,6 +554,25 @@ end;
 
 { ---------- TCountryClass ---------- }
 
+function TLongBookClass.TypeName: string;
+begin
+  Result := 'TLongBook';
+end;
+
+function TLongBookClass.NewObject: TObject;
+begin
+  Result := TLongBook.Create();
+end;
+
+procedure TLongBookClass.Declare(Entity: TObject; Into: TOrmMapping);
+begin
+  Into.Table('pb_books');
+  Into.Database('main');
+  Into.Reference('Author', 'AuthorId');
+  Into.Skip('Weight');
+  Into.Where('Pages >= 20');
+end;
+
 constructor TCountryClass.Create;
 begin
   inherited Create();
@@ -655,7 +696,7 @@ end;
 procedure TCityClass.Declare(Entity: TObject; Into: TOrmMapping);
 begin
   Into.Table('pb_cities');
-  Into.Database('main');
+  Into.Database(GCityDatabase);
   Into.EmptyIsNull('CountryCode');
   Into.Reference('Country', GCityBy);
   if GCountryCascade then
@@ -727,6 +768,8 @@ begin
     Result := Authors
   else if LowerCase(TypeName) = 'tbook' then
     Result := Books
+  else if LowerCase(TypeName) = 'tlongbook' then
+    Result := LongBooks
   else
     { the classes described by the generator (shelfdescriptors) }
     Result := OrmClasses().Find(TypeName);
@@ -780,6 +823,7 @@ begin
   OrmMappingsChanged();
   GCityCascade := '';
   GCityBy := 'CountryCode';
+  GCityDatabase := 'main';
   GCountryCascade := False;
   GWrongConverter := '';
   OrmMappingsChanged();
@@ -2049,6 +2093,12 @@ begin
   QueryBooleans();
   Open(Address);
   QueryJoins();
+  Open(Address);
+  QueryObjects();
+  Open(Address);
+  QueryClasses();
+  Open(Address);
+  QueryRightJoins();
   Open(Address);
   QuerySameValues();
   Open(Address);
@@ -3895,11 +3945,352 @@ begin
   AssertEquals('hql-join-value', FaultCode(FBooks, 'from TBook b join b.Title t'));
   AssertEquals('hql-no-property', FaultCode(FBooks, 'from TBook b join b.Writer w'));
   AssertEquals('hql-no-property', FaultCode(FBooks, 'select x from TBook b'));
-  AssertEquals('hql-entity-path', FaultCode(FAuthors, 'select b from TAuthor a join a.Books b'));
   AssertEquals('hql-with-path', FaultCode(FAuthors, 'from TAuthor a join a.Books b with b.Author.Name = ''x'''));
   AssertEquals('hql-not-list', FaultCode(FBooks, 'from TBook b where b.Author is empty'));
   AssertEquals('hql-through-list', FaultCode(FAuthors, 'from TAuthor a where a.Books.Title = ''x'''));
   AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a join where a.id = 1'));
+end;
+
+procedure TPasbernateTests.QueryObjectsOnSqlite;
+begin
+  Open(FFolder + '/objects.sqlite');
+  QueryObjects();
+end;
+
+procedure TPasbernateTests.QueryClassesOnSqlite;
+begin
+  Open(FFolder + '/classes.sqlite');
+  QueryClasses();
+end;
+
+procedure TPasbernateTests.QueryRightJoinsOnSqlite;
+begin
+  Open(FFolder + '/rightjoins.sqlite');
+  QueryRightJoins();
+end;
+
+function TPasbernateTests.Mixed(Query: TOrmHql): string;
+var
+  Found: TList<TOrmRow>;
+  Index, Inner: Int;
+  Cell: TObject;
+begin
+  Found := TList<TOrmRow>.Create();
+  Query.Rows(Found);
+  Result := '';
+  for Index := 0 to Found.Count - 1 do
+  begin
+    for Inner := 0 to Found[Index].Count() - 1 do
+    begin
+      if Inner > 0 then
+        Result := Result + ':';
+      if Found[Index].Cells[Inner].IsObject then
+      begin
+        Cell := Found[Index].AsObject(Inner);
+        if Cell = nil then
+          Result := Result + 'nil'
+        else if Cell is TAuthor then
+          Result := Result + TAuthor(Cell).Name
+        else
+          Result := Result + TBook(Cell).Title;
+      end
+      else if Found[Index].IsNull(Inner) then
+        Result := Result + 'null'
+      else
+        Result := Result + Found[Index].AsText(Inner);
+    end;
+    Result := Result + '|';
+  end;
+end;
+
+{ The query language: objects among what is selected. }
+procedure TPasbernateTests.QueryObjects;
+var
+  Found: TList<TObject>;
+  Rows: TList<TOrmRow>;
+  Row: TOrmRow;
+  Calvino: TAuthor;
+  Query: TOrmHql;
+  Message: string;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (3, 1)');
+  NewUnitOfWork();
+  { several objects in a row, with values beside them; a link that leads nowhere is nil }
+  AssertEquals('Il barone:Calvino:10|Il visconte:Calvino:20|La storia:Morante:30|Anonimo:nil:5|', Mixed(FBooks.CreateQuery(
+    'select b, b.Author, b.Pages from TBook b order by b.id')));
+  AssertEquals('Calvino:Il visconte|Morante:La storia|', Mixed(FAuthors.CreateQuery(
+    'select a, b from TAuthor a join a.Books b where b.Pages >= 20 order by a.Name')));
+  { they are the objects of the session: the same one for the same row, whoever reads it }
+  NewUnitOfWork();
+  Calvino := TAuthor(FAuthors.Find(1));
+  Rows := TList<TOrmRow>.Create();
+  FBooks.CreateQuery('select b, b.Author as writer from TBook b order by b.id').Rows(Rows);
+  AssertEquals(4, Rows.Count);
+  AssertTrue(Rows[0].AsObject(1) = Calvino);
+  AssertTrue(Rows[1].AsObject(Rows[1].IndexOf('Writer')) = Calvino);
+  AssertTrue(Rows[2].AsObject(0) = FBooks.Find(3));
+  AssertTrue(Rows[3].AsObject(1) = nil);
+  AssertTrue(Rows[3].IsNull(1));
+  AssertEquals('1 1', Rows[0].AsText(1) + ' ' + IntToStr(Rows[0].AsInteger(1)));
+  { selecting the linked object does not put it in the property: that is what fetch does }
+  AssertTrue(TBook(Rows[0].AsObject(0)).Author = nil);
+  { what changes in them is written; Need loads a link for all those of the same query }
+  AssertEquals('Morante', TAuthor(Rows[2].AsObject(1)).Name);
+  TAuthor(Rows[2].AsObject(1)).Rating := 3.5;
+  AssertEquals(1, FBooks.Flush());
+  AssertEquals(1, Int(Number('select count(*) from pb_authors where id = 2 and rating = 3.5')));
+  AssertEquals(2, FAuthors.Need(Calvino, 'Books'));
+  AssertEquals(2, Calvino.Books.Count);
+  AssertEquals(1, TAuthor(Rows[2].AsObject(1)).Books.Count);
+  { one object that is not of the class of the query: a list of those, one for each row }
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FBooks.CreateQuery('select b.Author from TBook b order by b.id').List(Found);
+  AssertEquals(4, Found.Count);
+  AssertEquals('Calvino', TAuthor(Found[0]).Name);
+  AssertTrue(Found[0] = Found[1]);
+  AssertTrue(Found[0] = FAuthors.Find(1));
+  AssertTrue(Found[3] = nil);
+  AssertEquals('Il barone, Il visconte, La storia', Shelf(FAuthors.CreateQuery('select b from TAuthor a join a.Books b')));
+  AssertEquals('Il visconte, La storia', Shelf(FAuthors.CreateQuery('select b from TAuthor a join a.Books b').SetFirst(1)));
+  AssertEquals('Il visconte', TBook(FAuthors.CreateQuery('select b from TAuthor a join a.Books b order by b.Title desc').SetFirst(1).First()).Title);
+  AssertTrue(FAuthors.CreateQuery('select b from TAuthor a join a.Books b where b.Pages > 1000').First() = nil);
+  AssertEquals('Calvino, Morante', Writers(FBooks.CreateQuery('select distinct b.Author from TBook b where b.Pages >= 10')));
+  AssertEquals('Morante, Calvino', Writers(FBooks.CreateQuery(
+    'select distinct b.Author from TBook b where b.Pages >= 10 order by b.Author.Name desc')));
+  { two links: the author of the favourite books }
+  AssertEquals('Morante:Il barone:Calvino|Morante:La storia:Morante|Buzzati:Il barone:Calvino|', Mixed(FAuthors.CreateQuery(
+    'select a, f, f.Author from TAuthor a join a.Favourites f order by a.id, f.id')));
+  { an object twice among the rows gets its lists once }
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FAuthors.CreateQuery('from TAuthor a join a.Favourites f order by a.Name, f.id').List(Found);
+  AssertEquals('Buzzati, Morante, Morante', Names(Found));
+  AssertEquals(2, FAuthors.Need(Found[0], 'Favourites'));
+  AssertEquals(2, TAuthor(Found[1]).Favourites.Count);
+  NewUnitOfWork();
+  Found := TList<TObject>.Create();
+  FBooks.CreateQuery('select b.Author from TBook b where b.Pages >= 10 order by b.Pages desc').List(Found);
+  AssertEquals('Morante, Calvino, Calvino', Names(Found));
+  AssertEquals(2, FAuthors.Need(Found[0], 'Books'));
+  AssertEquals(2, TAuthor(Found[1]).Books.Count);
+  { groups: by an object, which is all its columns }
+  AssertEquals('Buzzati:0|Calandra:0|Calvino:2|Morante:1|', Mixed(FAuthors.CreateQuery(
+    'select a, count(b) from TAuthor a left join a.Books b group by a order by a.Name')));
+  AssertEquals('Calvino:30:Calvino|', Mixed(FAuthors.CreateQuery(
+    'select a, sum(b.Pages) as pages, a.Name from TAuthor a join a.Books b group by a having count(b) > 1 order by pages')));
+  AssertEquals('nil:1:5|Calvino:2:20|Morante:1:30|', Mixed(FBooks.CreateQuery(
+    'select b.Author, count(*), max(b.Pages) as longest from TBook b group by b.Author order by longest')));
+  AssertEquals('1:2|2:1|', Mixed(FBooks.CreateQuery(
+    'select b.Author.id, count(b) from TBook b where b.Pages > 5 group by b.Author having b.Author <> 7 order by b.Author')));
+  AssertEquals('Calvino', Writers(FAuthors.CreateQuery('select a from TAuthor a join a.Books b group by a having count(b) > 1')));
+  AssertEquals('Morante, Calvino', Writers(FBooks.CreateQuery(
+    'select b.Author from TBook b where b.Pages > 5 group by b.Author order by max(b.Pages) desc')));
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a.id in (select w.id from TBook b join b.Author w group by w having sum(b.Pages) >= 30)')));
+  { a computed property goes with the object it belongs to, also when the rows are grouped }
+  GFormula := '{alias}.pages * :factor';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  FBooks.FormulaInteger('factor', 3);
+  Row := FAuthors.CreateQuery('select b, count(f) from TAuthor f join f.Favourites b group by b order by b').FirstRow();
+  AssertEquals('Il barone 30 2', TBook(Row.AsObject(0)).Title + ' ' + IntToStr(TBook(Row.AsObject(0)).Weight) + ' ' + Row.AsText(1));
+  GFormula := '';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  { ordered by an object: by its key; also by its name, by its position, with distinct }
+  AssertEquals('La storia:Morante|Il barone:Calvino|Il visconte:Calvino|', Mixed(FBooks.CreateQuery(
+    'select b, b.Author from TBook b where b.Pages > 5 order by b.Author desc, b')));
+  AssertEquals('La storia:Morante|Il visconte:Calvino|Il barone:Calvino|', Mixed(FBooks.CreateQuery(
+    'select b, b.Author as writer from TBook b where b.Pages > 5 order by writer desc, 1 desc')));
+  AssertEquals('nil|Calvino|Morante|', Mixed(FBooks.CreateQuery('select distinct b.Author from TBook b order by b.Author nulls first')));
+  AssertEquals('Anonimo, La storia, Il barone, Il visconte', Shelf(FBooks.CreateQuery('from TBook b order by b.Author desc nulls first')));
+  { counted: the objects with that link, each once }
+  AssertEquals('3:2:4|', Table(FBooks.CreateQuery('select count(b.Author), count(distinct b.Author), count(b) from TBook b')));
+  { Count says how many List, or Rows, would give }
+  AssertEquals(4, Int(FBooks.CreateQuery('select b, b.Author from TBook b').Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('select b.Author from TBook b').Count()));
+  AssertEquals(3, Int(FBooks.CreateQuery('select distinct b.Author from TBook b').Count()));
+  AssertEquals(3, Int(FBooks.CreateQuery('select b.Author, count(*) from TBook b where b.Pages > :none group by b.Author order by 2')
+    .SetInteger('none', 0).Count()));
+  AssertEquals(1, Int(FAuthors.CreateQuery('select a from TAuthor a join a.Books b group by a having count(b) > 1').Count()));
+  AssertEquals(2, Int(FAuthors.CreateQuery('select a.Name, a from TAuthor a where a.Rating > 4.2').SetMax(1).Count())
+    + Int(Number('select count(*) from pb_authors where rating = 3.5')));
+  { an object waiting to be deleted is not found: its row goes, or it is nil where there could be none }
+  Query := FBooks.CreateQuery('select b, b.Author from TBook b order by b.id');
+  FBooks.Remove(FBooks.Find(1));
+  FAuthors.Remove(FAuthors.Find(2));
+  AssertEquals('Il visconte:Calvino|La storia:nil|Anonimo:nil|', Mixed(Query));
+  NewUnitOfWork();
+  { a text key; a city with no country }
+  FCountries.Save(Country('IT', 'Italia', 'home'));
+  AssertTrue(FCities.Save(City('Roma', 'IT')) > 0);
+  AssertTrue(FCities.Save(City('Atlantide', '')) > 0);
+  Rows := TList<TOrmRow>.Create();
+  FCities.CreateQuery('select c, c.Country, count(*) from TCity c group by c, c.Country order by c').Rows(Rows);
+  AssertEquals('Roma Italia IT', TCity(Rows[0].AsObject(0)).Name + ' ' + TCountry(Rows[0].AsObject(1)).Name + ' ' + Rows[0].AsText(1));
+  AssertTrue(Rows[1].AsObject(1) = nil);
+  { what is refused }
+  Message := '';
+  try
+    Rows[0].AsObject(2);
+  except
+    on E: EOrmMapping do
+      Message := E.Fault + ': ' + E.Message;
+  end;
+  AssertEquals('hql-row-object: the value 2 of the row is not an object', Message);
+  Message := '';
+  try
+    FBooks.CreateQuery('select b, b.Author from TBook b').List(Found);
+  except
+    on E: EOrmMapping do
+      Message := E.Fault;
+  end;
+  AssertEquals('hql-not-entities', Message);
+  AssertEquals('hql-fetch-select: query, column 41: «join fetch» is for a query that gives the objects of its class: here «select» chooses others',
+    QueryFault('select b.Author from TBook b join fetch b.Author'));
+  AssertEquals('hql-entity-path', FaultCode(FBooks, 'select max(b.Author) from TBook b'));
+  AssertEquals('hql-through-list', FaultCode(FAuthors, 'select a.Books from TAuthor a'));
+  GCityDatabase := 'other';
+  OrmMappingsChanged();
+  AssertEquals('hql-class-database', FaultCode(FCountries, 'select t from TCountry n join TCity t on t.CountryCode = n.Code'));
+  GCityDatabase := 'main';
+  OrmMappingsChanged();
+end;
+
+{ The query language: several classes in one query, with no link between them. }
+procedure TPasbernateTests.QueryClasses;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  NewUnitOfWork();
+  { a comma, or cross join: every row with every row }
+  AssertEquals(16, Int(FBooks.CreateQuery('select b, a from TBook b, TAuthor a').Count()));
+  AssertEquals(16, Int(FBooks.CreateQuery('select b, a from TBook b cross join TAuthor as a').Count()));
+  AssertEquals('Il barone:Calvino|Il visconte:Calvino|La storia:Morante|', Mixed(FBooks.CreateQuery(
+    'select b, a from TBook b, TAuthor a where b.Author = a order by b.id')));
+  { with no select, the objects of the class of the query }
+  AssertEquals('Il visconte, La storia', Shelf(FBooks.CreateQuery(
+    'from TBook b cross join TAuthor a where b.Author = a and b.Pages >= :least').SetInteger('least', 20)));
+  AssertEquals('Calvino, Morante', Writers(FBooks.CreateQuery('select distinct a from TBook b, TAuthor a where b.AuthorId = a.id')));
+  { the same class twice }
+  AssertEquals('Il barone:Il visconte|', Mixed(FBooks.CreateQuery(
+    'select one, two from TBook one, TBook two where one.Author = two.Author and one.Pages < two.Pages')));
+  { joins after each of them: those of the first class still see it }
+  AssertEquals('Calvino:Il visconte:La storia|', Mixed(FAuthors.CreateQuery(
+    'select a, b, other from TAuthor a join a.Books b, TBook other left join other.Author w left join a.Favourites f '
+    + 'where b.Pages = 20 and other.Pages = 30 and w.Name = ''Morante''')));
+  { a class joined on a condition }
+  AssertEquals('Calvino:Il visconte|Morante:La storia|', Mixed(FAuthors.CreateQuery(
+    'select a, b from TAuthor a join TBook b on b.Author = a and b.Pages > 15 order by a.Name')));
+  AssertEquals('Buzzati:nil|Calandra:nil|Calvino:Il visconte|Morante:La storia|', Mixed(FAuthors.CreateQuery(
+    'select a, b from TAuthor a left join TBook b with b.AuthorId = a.id and b.Pages > :least order by a.Name').SetInteger('least', 15)));
+  AssertEquals('Calvino:2|Morante:1|', Mixed(FAuthors.CreateQuery(
+    'select a, count(b) from TAuthor a join TBook b on b.Author = a group by a order by 2 desc')));
+  { two classes on the same table: each with its own filter, wherever it is }
+  AssertEquals('Il barone:Il visconte|Il barone:La storia|', Mixed(FBooks.CreateQuery(
+    'select b, l from TBook b, TLongBook l where b.Pages = 10 order by l.Pages')));
+  AssertEquals('Il visconte:Il visconte|La storia:La storia|', Mixed(FBooks.CreateQuery(
+    'select b, l from TBook b join TLongBook l on l = b order by b.id')));
+  AssertEquals('Il barone:nil|Il visconte:Il visconte|La storia:La storia|Anonimo:nil|', Mixed(FBooks.CreateQuery(
+    'select b, l from TBook b left join TLongBook l on l.id = b.id order by b.id')));
+  AssertEquals(2, Int(FBooks.CreateQuery('from TBook b cross join TLongBook l where b = l').Count()));
+  AssertTrue(FBooks.CreateQuery('select l from TBook b join TLongBook l on l.id = b.id').First() is TLongBook);
+  { in a subquery }
+  AssertEquals('Calvino', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where exists (from TBook one, TBook two where one.Author = a and two.Author = a and one.Pages < two.Pages)')));
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a.id in (select w.id from TBook b join TAuthor w on b.Author = w where b.Pages >= 20) order by a.Name')));
+  { a name with no alias: the one class that has it }
+  AssertEquals('Calvino:Il visconte|Morante:La storia|', Mixed(FAuthors.CreateQuery(
+    'select a, b from TAuthor a, TBook b where AuthorId = a.id and Pages >= 20 order by Title')));
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook join Author where Rating > 4.6')));
+  AssertEquals('Calvino', Writers(FAuthors.CreateQuery('from TAuthor join Books where Title = ''Il barone''')));
+  AssertEquals('Il visconte, La storia', Shelf(FBooks.CreateQuery(
+    'from TBook b where exists (from TAuthor a where a.id = AuthorId and Pages > 15)')));
+  { a class and its links: what the class has is its own, whatever a joined one has }
+  AssertEquals(2, Int(FAuthors.CreateQuery('from TAuthor a join a.Books b where id = 1').Count()));
+  AssertEquals('hql-ambiguous: query, column 36: «id» is a property of more than one class of the query (TBook, TAuthor): write its alias in front',
+    QueryFault('from TBook b, TAuthor a where a.id=id'));
+  { a path through a link joined with a condition is still the whole link }
+  AssertEquals('Il barone:nil:Calvino|Il visconte:nil:Calvino|La storia:Morante:Morante|Anonimo:nil:nil|', Mixed(FBooks.CreateQuery(
+    'select b, a, b.Author from TBook b left join b.Author a with a.Rating > 4.6 order by b.id')));
+  { «cross» is a name unless «join» follows }
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook cross where cross.Pages = 30')));
+  { what is refused }
+  AssertEquals('hql-join-on: query, column 19: a join with the class «TAuthor» needs a condition («on …»), or «cross join»',
+    QueryFault('from TBook b join TAuthor a'));
+  AssertEquals('hql-unknown-class', FaultCode(FBooks, 'from TBook b, TNobody n'));
+  AssertEquals('hql-alias-twice', FaultCode(FBooks, 'from TBook b, TAuthor b'));
+  AssertEquals('hql-fetch-parent', FaultCode(FBooks, 'from TBook b join fetch TAuthor a on a.id = 1'));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook b cross join TAuthor a on a.id = 1'));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook b, where b.id = 1'));
+  AssertEquals('hql-wrong-class', FaultCode(FBooks, 'from TAuthor a, TBook b'));
+  AssertEquals('hql-with-path', FaultCode(FBooks, 'from TBook b join TAuthor a on b.Author.Name = a.Name'));
+  GCityDatabase := 'other';
+  OrmMappingsChanged();
+  AssertEquals('hql-class-database: query, column 15: the class «TCity» is not in the database of the class TBook: a query reads one database',
+    QueryFault('from TBook b, TCity c'));
+  GCityDatabase := 'main';
+  OrmMappingsChanged();
+end;
+
+{ The query language: right join. }
+procedure TPasbernateTests.QueryRightJoins;
+var
+  Found: TList<TObject>;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (99, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (99, 4)');
+  NewUnitOfWork();
+  { a linked object, a list, many to many (two of its rows lead to no author), a class }
+  AssertEquals('nil:Buzzati|nil:Calandra|Il barone:Calvino|Il visconte:Calvino|La storia:Morante|', Mixed(FBooks.CreateQuery(
+    'select b, a from TBook b right join b.Author a order by a.Name, b.id')));
+  AssertEquals('Calvino:Il barone|Calvino:Il visconte|Morante:La storia|nil:Anonimo|', Mixed(FAuthors.CreateQuery(
+    'select a, b from TAuthor a right outer join a.Books b order by b.id')));
+  AssertEquals('Morante:Il barone|nil:Il visconte|Morante:La storia|nil:Anonimo|', Mixed(FAuthors.CreateQuery(
+    'select a, f from TAuthor a right join a.Favourites f order by f.id')));
+  AssertEquals('nil:Buzzati|nil:Calandra|nil:Calvino|La storia:Morante|', Mixed(FBooks.CreateQuery(
+    'select b, a from TBook b right join TAuthor a on b.Author = a and b.Pages > 25 order by a.Name')));
+  { the objects of the class of the query, nil where there is none; a path from nothing leads nowhere }
+  Found := TList<TObject>.Create();
+  FBooks.CreateQuery('from TBook b right join b.Author a order by a.Name, b.id').List(Found);
+  AssertEquals(5, Found.Count);
+  AssertTrue(Found[0] = nil);
+  AssertEquals('Il barone', TBook(Found[2]).Title);
+  AssertEquals(5, Int(FBooks.CreateQuery('from TBook b right join b.Author a').Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('select distinct b from TBook b right join b.Author a').Count()));
+  AssertEquals('nil:Buzzati|nil:Calandra|', Mixed(FBooks.CreateQuery(
+    'select b.Author, a from TBook b right join b.Author a where b.id is null order by a.Name')));
+  { the filter of the class of the query decides what there is to join, and drops no row of the other }
+  AssertEquals('nil:Il barone|Il visconte:Il visconte|La storia:La storia|nil:Anonimo|', Mixed(
+    TOrmSession.Create(FDatabase).CreateQuery('select l, b from TLongBook l right join TBook b on l.id = b.id order by b.id')));
+  AssertEquals('Il visconte:Il visconte|La storia:La storia|', Mixed(FBooks.CreateQuery(
+    'select b, l from TBook b right join TLongBook l on l.id = b.id order by l.id')));
+  { in a subquery, with a filter: the long books are two, the others go with nothing }
+  AssertEquals('Il barone, Anonimo', Shelf(FBooks.CreateQuery(
+    'from TBook x where x.id in (select b.id from TLongBook l right join TBook b on l.id = b.id where l.id is null)')));
+  { what is refused }
+  AssertEquals('hql-fetch-right', FaultCode(FBooks, 'from TBook b right join fetch b.Author'));
+  AssertEquals('hql-right-root', FaultCode(FBooks, 'from TBook b, TAuthor a right join a.Favourites f'));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook b full join b.Author a'));
 end;
 
 procedure TPasbernateTests.SubqueriesOnSqlite;
@@ -4177,6 +4568,7 @@ initialization
   GRegistry := TTestRegistry.Create();
   GRegistry.Authors := TAuthorClass.Create();
   GRegistry.Books := TBookClass.Create();
+  GRegistry.LongBooks := TLongBookClass.Create();
   GRegistry.Countries := TCountryClass.Create();
   GRegistry.Cities := TCityClass.Create();
   OrmUseRegistry(GRegistry);

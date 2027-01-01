@@ -3,6 +3,7 @@
     from TBook b where b.Author.Name = :name and (b.Pages > 100 or b.Title like 'Il %') order by b.Title
     select distinct a from TAuthor a join a.Books b where b.Pages > 100
     select a.Name, count(b), max(b.Pages) as longest from TAuthor a left join a.Books b group by a.Name having count(b) > 0
+    select a, count(b) from TAuthor a join TBook b on b.Author = a group by a
 
   This unit only reads the text and builds its tree (HqlParse): it knows nothing of classes,
   tables or databases. Whoever translates the tree into SQL is the DAO (pasbernate.core), which
@@ -90,17 +91,24 @@ type
     Name: string;
   end;
 
-  { A join written in the query: "[inner | left [outer]] join [fetch] path [[as] alias] [with | on condition]". }
+  { What is put beside the class of the query: a join, "[inner | left [outer] | right [outer]] join [fetch] path
+    [[as] alias] [with | on condition]"; or one more class, "cross join Class [[as] alias]" and
+    ", Class [[as] alias]". }
   THqlJoin = class
   public
     Position: Int;
-    { the linked object or the list to join: b.Author, a.Books }
+    { the linked object or the list to join: b.Author, a.Books; or a single name, that of a class (always
+      with IsCross and IsRoot; in the others whoever knows the classes tells it from a link) }
     Path: THqlNode;
     { lowercase; '' if none }
     Alias: string;
     AliasPosition: Int;
     { inner: a row with nothing to join is dropped; otherwise (left) it stays }
     Inner: Boolean;
+    { right: what is joined stays, even with nothing before it to go with }
+    IsRight: Boolean;
+    { every row with every row: "cross join", and a class after a comma }
+    IsCross, IsRoot: Boolean;
     { the linked object is read too, into the property of its owner }
     Fetch: Boolean;
     { one more condition for the join; nil if none }
@@ -196,6 +204,8 @@ type
     function StartsLimit: Boolean;
     function StartsAlias: Boolean;
     function StartsJoinCondition: Boolean;
+    function StartsCross: Boolean;
+    function ParseJoin(Nested: Boolean): THqlJoin;
     function ParseRowNumber: THqlNode;
     function StartsQuery: Boolean;
     function ParseSubquery(NodeKind: THqlNodeKind; At: Int): THqlNode;
@@ -468,7 +478,13 @@ end;
 { A name given with no "as". }
 function THqlParser.StartsAlias: Boolean;
 begin
-  Result := (Peek().Kind = htWord) and not IsReserved(Peek().Lower) and not StartsLimit();
+  Result := (Peek().Kind = htWord) and not IsReserved(Peek().Lower) and not StartsLimit() and not StartsCross();
+end;
+
+{ "cross" is a name like any other, unless "join" follows. }
+function THqlParser.StartsCross: Boolean;
+begin
+  Result := IsWord('cross') and IsWordAfter('join');
 end;
 
 { "on" after the path of a join: it opens the condition, unless what follows cannot be the start of one
@@ -1096,12 +1112,78 @@ begin
   Result := ParsePrimary();
 end;
 
+{ One join, or one more class after a comma. }
+function THqlParser.ParseJoin(Nested: Boolean): THqlJoin;
+begin
+  Result := THqlJoin.Create();
+  Result.Position := Peek().Position;
+  Result.Inner := True;
+  Result.IsRight := False;
+  Result.IsCross := False;
+  Result.IsRoot := False;
+  Result.Fetch := False;
+  Result.Alias := '';
+  Result.AliasPosition := 0;
+  Result.Extra := nil;
+  if AcceptSymbol(',') then
+    Result.IsRoot := True
+  else if AcceptWord('cross') then
+    Result.IsCross := True
+  else if AcceptWord('left') then
+  begin
+    Result.Inner := False;
+    AcceptWord('outer');
+  end
+  else if AcceptWord('right') then
+  begin
+    Result.IsRight := True;
+    AcceptWord('outer');
+  end
+  else
+    AcceptWord('inner');
+  if not Result.IsRoot then
+    NeedWord('join');
+  if Result.IsRoot or Result.IsCross then
+  begin
+    if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
+      raise Stopped(OrmFaultText('hql-word-class', ['']));
+    Result.Path := THqlNode.Create(hnPath, Peek().Position);
+    Result.Path.Names.Add(Take().Text);
+  end
+  else
+  begin
+    if Nested and IsWord('fetch') then
+      raise Stopped(OrmFaultText('hql-word-no-fetch', ['']));
+    Result.Fetch := AcceptWord('fetch');
+    if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
+      raise Stopped(OrmFaultText('hql-word-name', ['']));
+    Result.Path := ParsePrimary();
+    if Result.Path.Kind <> hnPath then
+      raise StoppedAt(Result.Path.Position, OrmFaultText('hql-word-name', ['']), '«' + Result.Path.Text + '»');
+  end;
+  if AcceptWord('as') then
+  begin
+    if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
+      raise Stopped(OrmFaultText('hql-word-alias', ['']));
+    Result.AliasPosition := Peek().Position;
+    Result.Alias := Take().Lower;
+  end
+  else if StartsAlias() and not StartsJoinCondition() then
+  begin
+    Result.AliasPosition := Peek().Position;
+    Result.Alias := Take().Lower;
+  end;
+  if Result.IsRoot or Result.IsCross then
+    Exit;
+  if AcceptWord('with') or AcceptWord('on') then
+    Result.Extra := ParseOr();
+end;
+
 { A query: the whole text, or (Nested) one between parentheses inside another. A nested one gives
   no objects and is not ordered: no "fetch", no "order by"; it stops at its closing parenthesis. }
 function THqlParser.ParseQuery(Nested: Boolean): THqlStatement;
 var
   Item: THqlOrder;
-  Joined: THqlJoin;
 begin
   Result := THqlStatement.Create();
   Result.CheckedFor := 0;
@@ -1138,46 +1220,8 @@ begin
   end
   else if StartsAlias() then
     Result.Alias := Take().Lower;
-  while IsWord('join') or IsWord('inner') or IsWord('left') do
-  begin
-    Joined := THqlJoin.Create();
-    Joined.Position := Peek().Position;
-    Joined.Inner := True;
-    Joined.Alias := '';
-    Joined.AliasPosition := 0;
-    Joined.Extra := nil;
-    if AcceptWord('left') then
-    begin
-      Joined.Inner := False;
-      AcceptWord('outer');
-    end
-    else
-      AcceptWord('inner');
-    NeedWord('join');
-    if Nested and IsWord('fetch') then
-      raise Stopped(OrmFaultText('hql-word-no-fetch', ['']));
-    Joined.Fetch := AcceptWord('fetch');
-    if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
-      raise Stopped(OrmFaultText('hql-word-name', ['']));
-    Joined.Path := ParsePrimary();
-    if Joined.Path.Kind <> hnPath then
-      raise StoppedAt(Joined.Path.Position, OrmFaultText('hql-word-name', ['']), '«' + Joined.Path.Text + '»');
-    if AcceptWord('as') then
-    begin
-      if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
-        raise Stopped(OrmFaultText('hql-word-alias', ['']));
-      Joined.AliasPosition := Peek().Position;
-      Joined.Alias := Take().Lower;
-    end
-    else if StartsAlias() and not StartsJoinCondition() then
-    begin
-      Joined.AliasPosition := Peek().Position;
-      Joined.Alias := Take().Lower;
-    end;
-    if AcceptWord('with') or AcceptWord('on') then
-      Joined.Extra := ParseOr();
-    Result.Joins.Add(Joined);
-  end;
+  while IsWord('join') or IsWord('inner') or IsWord('left') or IsWord('right') or StartsCross() or IsSymbol(',') do
+    Result.Joins.Add(ParseJoin(Nested));
   if AcceptWord('where') then
     Result.Where := ParseOr();
   if AcceptWord('group') then
