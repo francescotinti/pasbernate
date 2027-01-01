@@ -311,6 +311,13 @@ begin
       Refusal := E.Fault + ': ' + E.Message;
   end;
   AssertEquals('enum-unknown: TMagazine: «9» is not a value of the property «Frequency»', Refusal);
+  { an "update" writes what the table has: the text or the number of the enumeration, the kilograms }
+  AssertEquals(1, FMagazines.CreateQuery('update TMagazine m set m.State = ''closed'', m.Frequency = m.Frequency - 8, m.WeightGrams = 0.5 where m.Title = :title')
+    .SetText('title', 'Linea').Execute());
+  Issue := TMagazine(FMagazines.Find(Read.Magazines[1].Id));
+  AssertTrue(Issue.State = msClosed);
+  AssertTrue(Issue.Frequency = fqWeekly);
+  AssertEquals(500, Int(Issue.WeightGrams));
   Connection.Close();
 end;
 

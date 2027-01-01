@@ -177,6 +177,7 @@ type
     FCountries: TCountryDao;
     FCities: TCityDao;
     FWorkAuthor: TAuthor;
+    FWorkBook: TBook;
     { what the last query functions tried did not give as expected: all of them, for one message }
     FWrong: string;
     procedure Open(const Address: string);
@@ -230,6 +231,18 @@ type
     procedure QueryCase;
     procedure QueryFunctions;
     procedure QueryDates;
+    function BooksNow: string;
+    function Changed(const Text: string): Int;
+    function ExecuteFault(Query: TOrmHql): string;
+    procedure SeedBooks;
+    procedure BulkUpdate;
+    procedure BulkDelete;
+    procedure BulkRules;
+    procedure BulkSession;
+    procedure BulkFaults;
+    procedure JoinedLists;
+    procedure BulkWork;
+    procedure BulkFailingWork;
     procedure Subqueries;
     procedure Measure;
     procedure Timed(const Title: string; OfBooks: Boolean; const Text: string; Pages: Int64; Rounds, Mode: Int);
@@ -276,6 +289,12 @@ type
     procedure QueryCaseOnSqlite;
     procedure QueryFunctionsOnSqlite;
     procedure QueryDatesOnSqlite;
+    procedure BulkUpdateOnSqlite;
+    procedure BulkDeleteOnSqlite;
+    procedure BulkRulesOnSqlite;
+    procedure BulkSessionOnSqlite;
+    procedure BulkFaultsOnSqlite;
+    procedure JoinedListsOnSqlite;
     procedure SubqueriesOnSqlite;
     procedure QueryValuesOnSqlite;
     procedure TheSessionOnSqlite;
@@ -1654,7 +1673,7 @@ begin
   { what does not hold is said with the column }
   AssertEquals('hql-syntax: query, column 17: expected a value (a property, a number, a text, a parameter), found the end of the query',
     QueryFault('from TBook where'));
-  AssertEquals('hql-syntax: query, column 1: expected «from», found «update»', QueryFault('update TBook set Pages = 1'));
+  AssertEquals('hql-syntax: query, column 1: expected «from», found «upsert»', QueryFault('upsert TBook set Pages = 1'));
   AssertEquals('hql-syntax: query, column 25: expected the end of the query, found «)»', QueryFault('from TBook where id = 1 )'));
   AssertEquals('hql-syntax: query, column 24: expected the closing quote, found the end of the query', QueryFault('from TBook where Title=''x'));
   AssertEquals('hql-wrong-class: TBookDao: the query is about TAuthor, not about TBook', QueryFault('from TAuthor'));
@@ -2109,6 +2128,18 @@ begin
   QueryDates();
   Open(Address);
   QueryValues();
+  Open(Address);
+  BulkUpdate();
+  Open(Address);
+  BulkDelete();
+  Open(Address);
+  BulkRules();
+  Open(Address);
+  BulkSession();
+  Open(Address);
+  BulkFaults();
+  Open(Address);
+  JoinedLists();
   Open(Address);
   Subqueries();
   Open(Address);
@@ -4291,6 +4322,463 @@ begin
   AssertEquals('hql-fetch-right', FaultCode(FBooks, 'from TBook b right join fetch b.Author'));
   AssertEquals('hql-right-root', FaultCode(FBooks, 'from TBook b, TAuthor a right join a.Favourites f'));
   AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook b full join b.Author a'));
+end;
+
+{ The books as the database has them: title, pages, author. }
+function TPasbernateTests.BooksNow: string;
+begin
+  Result := Table(FBooks.CreateQuery('select b.Title, b.Pages, b.AuthorId from TBook b order by b.id'));
+end;
+
+function TPasbernateTests.Changed(const Text: string): Int;
+begin
+  Result := FBooks.CreateQuery(Text).Execute();
+end;
+
+function TPasbernateTests.ExecuteFault(Query: TOrmHql): string;
+begin
+  Result := '';
+  try
+    Query.Execute();
+  except
+    on E: EOrmMapping do
+      Result := E.Fault + ': ' + E.Message;
+  end;
+end;
+
+{ Four authors and five books for the tests of "update" and "delete". }
+procedure TPasbernateTests.SeedBooks;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Il deserto', 3, 40)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  NewUnitOfWork();
+end;
+
+procedure TPasbernateTests.BulkUpdateOnSqlite;
+begin
+  Open(FFolder + '/bulkupdate.sqlite');
+  BulkUpdate();
+end;
+
+procedure TPasbernateTests.BulkUpdate;
+begin
+  SeedBooks();
+  { values, parameters, what the row has; a path with dots; the alias is not needed }
+  AssertEquals(2, FBooks.CreateQuery('update TBook b set b.Pages = b.Pages + :more, b.Title = upper(b.Title) where b.Author.Name = :name')
+    .SetInteger('more', 1).SetText('name', 'Calvino').Execute());
+  AssertEquals('IL BARONE:11:1|IL VISCONTE:21:1|La storia:30:2|Il deserto:40:3|Anonimo:5:0|', BooksNow());
+  AssertEquals(1, Changed('UPDATE TBook /* one */ SET Title = ''Il barone'' WHERE id = 1'));
+  AssertEquals(1, Changed('update TBook as b set Title = ''Il visconte'', Pages = 20 where b.id in (2, 77)'));
+  AssertEquals(1, FBooks.CreateQuery('update TBook set Pages = 10 where id in :ids').SetIntegers('ids', Ints([1, 50])).Execute());
+  AssertEquals(0, FBooks.CreateQuery('update TBook set Pages = 11 where id in :ids').SetIntegers('ids', TList<Int>.Create()).Execute());
+  { an alias called like a word of the language }
+  AssertEquals(1, Changed('update TBook as set set set.Pages = 6 where set.id = 5'));
+  AssertEquals(1, Changed('update TBook versioned set versioned.Pages = 5 where versioned.id = 5'));
+  AssertEquals('Il barone:10:1|Il visconte:20:1|La storia:30:2|Il deserto:40:3|Anonimo:5:0|', BooksNow());
+  { a case, a function, a cast }
+  AssertEquals(5, Changed('update TBook b set b.Pages = case when b.Pages > 25 then b.Pages * 2 when b.AuthorId = 1 then 1 else 7 end'));
+  AssertEquals('Il barone:1:1|Il visconte:1:1|La storia:60:2|Il deserto:80:3|Anonimo:7:0|', BooksNow());
+  AssertEquals(1, Changed('update TBook b set b.Pages = cast(b.Pages * 0.5 as Integer), b.Title = b.Title || '' ('' || str(b.Pages) || '')'' where b.id = 3'));
+  AssertEquals('Il barone:1:1|Il visconte:1:1|La storia (60):30:2|Il deserto:80:3|Anonimo:7:0|', BooksNow());
+  { all the values are those of before: an exchange, and a value that another assignment changes }
+  Run('update pb_books set pages = id * 10, title = ''t''');
+  AssertEquals(4, Changed('update TBook b set b.Pages = b.AuthorId, b.AuthorId = b.Pages where b.id < 5'));
+  AssertEquals('t:1:10|t:1:20|t:2:30|t:3:40|t:50:0|', BooksNow());
+  AssertEquals(4, Changed('update TBook b set b.AuthorId = b.Pages, b.Pages = b.AuthorId + b.Pages where b.id < 5'));
+  AssertEquals('t:11:1|t:21:1|t:32:2|t:43:3|t:50:0|', BooksNow());
+  { queries: on another table, on the same one (each row sees the table as it was) }
+  AssertEquals(5, Changed('update TBook b set b.Title = coalesce((select a.Name from TAuthor a where a.id = b.AuthorId), ''nobody'')'));
+  AssertEquals('Calvino:11:1|Calvino:21:1|Morante:32:2|Buzzati:43:3|nobody:50:0|', BooksNow());
+  Run('update pb_books set pages = id, title = ''t''');
+  AssertEquals(5, FBooks.CreateQuery('update TBook b set b.Pages = (select sum(x.Pages) from TBook x where x.id <= b.id), b.Title = :title')
+    .SetText('title', 'u').Execute());
+  AssertEquals('u:1:1|u:3:1|u:6:2|u:10:3|u:15:0|', BooksNow());
+  AssertEquals(1, Changed('update TBook b set b.Title = ''longest'' where b.Pages = (select max(x.Pages) from TBook x)'));
+  AssertEquals(4, Changed('update TBook b set b.Title = ''other'' where not exists (select x.id from TBook x where x.Title = ''other'') and b.Title <> ''longest'''));
+  AssertEquals(2, Changed('update TBook b set b.Pages = b.Pages * 2 where b.AuthorId in (select x.AuthorId from TBook x group by x.AuthorId having count(*) > 1)'));
+  AssertEquals('other:2:1|other:6:1|other:6:2|other:10:3|longest:15:0|', BooksNow());
+  { a path with dots on the right, in an expression, in a subquery; nothing where there is no author }
+  AssertEquals(5, Changed('update TBook b set b.Title = b.Author.Name || ''!'''));
+  AssertEquals('Calvino!:2:1|Calvino!:6:1|Morante!:6:2|Buzzati!:10:3|null:15:0|', BooksNow());
+  AssertEquals(1, Changed('update TBook b set b.Title = ''Anonimo'' where b.Author.Name is null'));
+  AssertEquals(1, Changed('update TBook b set b.Pages = 1 where exists (select a.id from TAuthor a where a.Name = b.Author.Name and a.Name like ''Mor%'')'));
+  { the lists: of the class, of a linked object }
+  AssertEquals(1, FAuthors.CreateQuery('update TAuthor a set a.Note = ''no books'' where a.Books is empty').Execute());
+  AssertEquals(1, FAuthors.CreateQuery('update TAuthor a set a.Note = ''many'' where size(a.Books) > 1').Execute());
+  AssertEquals('Buzzati:null|Calandra:no books|Calvino:many|Morante:null|',
+    Table(FAuthors.CreateQuery('select a.Name, a.Note from TAuthor a order by a.Name')));
+  AssertEquals(2, Changed('update TBook b set b.Pages = 100 where size(b.Author.Books) = 2'));
+  Run('insert into pb_favourites (author_id, book_id) values (3, 1)');
+  AssertEquals(1, Changed('update TBook b set b.Pages = 200 where b.Author.Favourites is not empty'));
+  AssertEquals('Calvino!:100:1|Calvino!:100:1|Morante!:1:2|Buzzati!:200:3|Anonimo:15:0|', BooksNow());
+  AssertEquals(4, Changed('update TBook b set b.Title = trim(b.Title) || ''?'' where b member of b.Author.Books'));
+  AssertEquals(1, Changed('update TBook b set b.Title = trim(b.Title) || ''?'' where b.Pages >= all (select x.Pages from TBook x)'));
+  AssertEquals('Calvino!?:100:1|Calvino!?:100:1|Morante!?:1:2|Buzzati!??:200:3|Anonimo:15:0|', BooksNow());
+  AssertEquals(1, Changed('update TBook b set b.Title = ''Buzzati!?'' where b.id = 4'));
+  AssertEquals(4, Changed('update TBook b set b.Title = replace(b.Title, ''?'', '''') where b.Title like ''%?'''));
+  { a path with dots before "in", "all", "between", "like", and one that is a list of two steps }
+  AssertEquals(2, Changed('update TBook b set b.Title = b.Title || ''.'' where b.Author.Name in (select a.Name from TAuthor a where a.id = 1)'));
+  AssertEquals(1, Changed('update TBook b set b.Title = b.Title || ''.'' where b.Author.Name >= all (select a.Name from TAuthor a where a.id < 4)'));
+  AssertEquals(1, Changed('update TBook b set b.Title = b.Title || ''.'' where b.Author.Name between ''Ba'' and ''Bz'' and b.Author.Name like ''Buz%'''));
+  AssertEquals(1, Changed('update TBook b set b.Title = b.Title || ''.'' where b.id member of b.Author.Favourites or b.id = 5'));
+  AssertEquals('Calvino!.:100:1|Calvino!.:100:1|Morante!.:1:2|Buzzati!.:200:3|Anonimo.:15:0|', BooksNow());
+  AssertEquals(5, Changed('update TBook b set b.Title = replace(b.Title, ''.'', '''')'));
+  { a linked object is set by its key, or to nothing }
+  AssertEquals(1, FBooks.CreateQuery('update TBook b set b.Author = :who where b.id = 5').SetInteger('who', 2).Execute());
+  AssertEquals(1, Changed('update TBook b set b.Author = null, b.Title = null where b.id = 1'));
+  AssertEquals(1, FBooks.CreateQuery('update TBook b set b.Author = (select a from TAuthor a where a.Name = ''Morante''), b.Pages = :none where b.id = 2')
+    .SetNull('none').Execute());
+  AssertEquals('null:100:null|Calvino!:null:2|Morante!:1:2|Buzzati!:200:3|Anonimo:15:2|', BooksNow());
+  { a decimal number, a date, a Boolean }
+  AssertEquals(1, FAuthors.CreateQuery('update TAuthor a set a.Rating = a.Rating + 0.5, a.Born = :born, a.Active = false where a.Name = ''Buzzati''')
+    .SetDate('born', MakeDate(1906, 10, 16)).Execute());
+  AssertEquals(1, FAuthors.CreateQuery('update TAuthor a set a.Rating = 3, a.Active = :active where a.Name = ''Calvino''').SetBoolean('active', False).Execute());
+  AssertEquals(1, Int(FAuthors.CreateQuery('from TAuthor a where a.Rating > 4.59 and a.Rating < 4.61 and a.Born = :born and not a.Active')
+    .SetDate('born', MakeDate(1906, 10, 16)).Count()));
+  AssertEquals(2, Int(Number('select count(*) from pb_authors where active = 0')));
+end;
+
+procedure TPasbernateTests.BulkDeleteOnSqlite;
+begin
+  Open(FFolder + '/bulkdelete.sqlite');
+  BulkDelete();
+end;
+
+procedure TPasbernateTests.BulkDelete;
+begin
+  SeedBooks();
+  Run('insert into pb_favourites (author_id, book_id) values (1, 4)');
+  AssertEquals(1, Changed('delete from TBook b where b.Author.Name = ''Morante'''));
+  AssertEquals(1, FBooks.CreateQuery('delete TBook where Pages = :pages').SetInteger('pages', 5).Execute());
+  AssertEquals(0, Changed('delete TBook as b where b.id = 77'));
+  { the rows of the same table decide, as they were before }
+  AssertEquals(2, Changed('delete from TBook b where exists (select x.id from TBook x where x.id < b.id)'));
+  AssertEquals('Il barone:10:1|', BooksNow());
+  { the rows in the middle of a many-to-many link are not touched }
+  AssertEquals(1, Int(Number('select count(*) from pb_favourites')));
+  AssertEquals(1, FAuthors.CreateQuery('delete TAuthor a where a.Books is not empty').Execute());
+  AssertEquals(1, Int(Number('select count(*) from pb_books')));
+  AssertEquals(1, Changed('delete from TBook'));
+  AssertEquals(0, Changed('delete TBook b'));
+  AssertEquals('', BooksNow());
+  { a class whose key is a text }
+  FCountries.Save(Country('IT', 'Italia', 'EU'));
+  FCountries.Save(Country('FR', 'Francia', 'EU'));
+  FCities.Save(City('Roma', 'IT'));
+  AssertEquals(1, FCities.CreateQuery('update TCity c set c.Country = :code where c.Country.Name = ''Italia''').SetText('code', 'FR').Execute());
+  AssertEquals(1, FCountries.CreateQuery('delete from TCountry c where c.Cities is empty').Execute());
+  AssertEquals(1, Int(Number('select count(*) from pb_countries where code = ''FR''')));
+end;
+
+procedure TPasbernateTests.BulkRulesOnSqlite;
+begin
+  Open(FFolder + '/bulkrules.sqlite');
+  BulkRules();
+end;
+
+{ The fixed filter, the version, what is computed, what is only read, the key, Booleans kept as texts. }
+procedure TPasbernateTests.BulkRules;
+var
+  Long: TOrmSession;
+  Wanted: Int;
+begin
+  SeedBooks();
+  { rows the class does not see are not touched }
+  Long := TOrmSession.Create(FDatabase);
+  AssertEquals(3, Long.CreateQuery('update TLongBook b set b.Title = ''long''').Execute());
+  AssertEquals(1, Long.CreateQuery('delete from TLongBook where id = 4 or id = 1').Execute());
+  AssertEquals('Il barone:10:1|long:20:1|long:30:2|Anonimo:5:0|', BooksNow());
+  AssertEquals(2, FAuthors.CreateQuery('update TAuthor a set a.Note = ''x'' where a.id in (select l.AuthorId from TLongBook l)').Execute());
+  GVersion := 'Pages';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  { the version goes up if it is asked, and only then }
+  AssertEquals(1, Changed('update TBook b set b.Title = ''v'' where b.id = 1'));
+  AssertEquals(2, Changed('update versioned TBook b set b.Title = ''w'' where b.Author.Name = ''Calvino'''));
+  AssertEquals(1, Changed('update versioned TBook set Title = concat(''p'', str(Pages)) where id = 5'));
+  AssertEquals('w:11:1|w:21:1|long:30:2|p5:6:0|', BooksNow());
+  AssertEquals('hql-set-twice: query, column 30: «Pages» is set more than once', QueryFault('update versioned TBook b set b.Pages = 1'));
+  GVersion := '';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  AssertEquals('hql-no-version: query, column 18: «update versioned»: the class TBook has no version', QueryFault('update versioned TBook b set b.Pages = 1'));
+  { what is computed can be read and not written }
+  GFormula := '{alias}.pages * 2';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  AssertEquals('hql-set-computed: query, column 20: «b.Weight» is computed (Formula): it cannot be written',
+    QueryFault('update TBook b set b.Weight = 1'));
+  AssertEquals(1, Changed('update TBook b set b.Pages = b.Weight + 1 where b.Weight = 22'));
+  { a formula that reads the same table }
+  GFormula := '(select count(*) from pb_books other where other.author_id = {alias}.author_id)';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  AssertEquals(4, Changed('update TBook b set b.AuthorId = b.Weight'));
+  AssertEquals('w:23:2|w:21:2|long:30:1|p5:6:1|', BooksNow());
+  GFormula := '';
+  GReadOnly := True;
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  AssertEquals('read-only-class: TBook is read-only: update is refused', QueryFault('update TBook b set b.Pages = 1'));
+  AssertEquals('read-only-class: TBook is read-only: delete is refused', QueryFault('delete TBook'));
+  GReadOnly := False;
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  { empty is not nothing: what is written is what the query says, as in its conditions }
+  AssertEquals(1, FAuthors.CreateQuery('update TAuthor set Note = '''' where id = 1').Execute());
+  AssertEquals(1, Int(Number('select count(*) from pb_authors where note = ''''')));
+  { a Boolean kept as one of two texts }
+  Run('update pb_authors set note = ''yes'', active = 0');
+  Run('update pb_authors set note = null where id = 4');
+  GTrueText := 'yes';
+  GFalseText := 'no';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  AssertEquals(1, FAuthors.CreateQuery('update TAuthor a set a.Active = false where a.id = 1').Execute());
+  AssertEquals(1, FAuthors.CreateQuery('update TAuthor a set a.Active = :active where a.id = 2').SetBoolean('active', False).Execute());
+  AssertEquals(2, Int(Number('select count(*) from pb_authors where note = ''no''')));
+  Wanted := 4;
+  if FOnMysql then
+    { the third row already has that value, and the fourth stays with none }
+    Wanted := 2;
+  AssertEquals(Wanted, FAuthors.CreateQuery('update TAuthor a set a.Active = case when a.id < 3 then true when a.id = 3 then true else a.Active end').Execute());
+  AssertEquals(3, Int(Number('select count(*) from pb_authors where note = ''yes''')));
+  AssertEquals(1, FAuthors.CreateQuery('update TAuthor a set a.Active = case when a.Name = ''Calvino'' then false else true end where a.id = 1').Execute());
+  AssertEquals(1, Int(Number('select count(*) from pb_authors where note = ''no''')));
+  GTrueText := '';
+  GFalseText := '';
+  OrmMappingsChanged();
+end;
+
+procedure TPasbernateTests.BulkSessionOnSqlite;
+begin
+  Open(FFolder + '/bulksession.sqlite');
+  BulkSession();
+end;
+
+procedure TPasbernateTests.BulkWork;
+begin
+  FWorkBook.Title := 'written first';
+  { the change of the object is in the table when the statement looks for it }
+  AssertEquals(1, Changed('update TBook b set b.Pages = 77 where b.Title = ''written first'''));
+  AssertFalse(FBooks.Contains(FWorkBook));
+end;
+
+procedure TPasbernateTests.BulkFailingWork;
+begin
+  AssertEquals(4, Changed('delete from TBook b where b.id > 1'));
+  raise Exception.Create('stop');
+end;
+
+procedure TPasbernateTests.BulkSession;
+var
+  Mine, Again: TBook;
+  Long: TObject;
+  Owner: TAuthor;
+  Everything: TOrmSession;
+  Message: string;
+begin
+  SeedBooks();
+  { the objects of the table are forgotten, by whatever class they were read; the others stay }
+  Everything := TOrmSession.Create(FDatabase);
+  Mine := TBook(FBooks.Require(2));
+  Long := Everything.Get('TLongBook', 2);
+  Owner := TAuthor(FAuthors.Require(1));
+  AssertEquals(1, Changed('update TBook b set b.Title = ''new'' where b.id = 2'));
+  AssertFalse(FBooks.Contains(Mine));
+  AssertTrue(Everything.Get('TLongBook', 2) <> Long);
+  AssertTrue(FAuthors.Contains(Owner));
+  AssertEquals('Il visconte', Mine.Title);
+  Again := TBook(FBooks.Require(2));
+  AssertTrue(Again <> Mine);
+  AssertEquals('new', Again.Title);
+  { the forgotten object is not written any more }
+  Mine.Title := 'never';
+  AssertEquals(0, FBooks.Flush());
+  { outside a transaction nothing is written unless asked: a change is not lost in silence }
+  Again.Title := 'mine';
+  AssertEquals('hql-change-pending: TBookDao.Execute: TBook 2 has changes that are not written yet, and the session is about to forget it: '
+    + 'call Flush first, or run it in a transaction', ExecuteFault(FBooks.CreateQuery('update TBook b set b.Pages = 1')));
+  AssertEquals(0, Int(Number('select count(*) from pb_books where pages = 1')));
+  AssertTrue(FBooks.Contains(Again));
+  { a change of another class does not matter }
+  AssertEquals(1, FBooks.Flush());
+  Owner.Note := 'waiting';
+  AssertEquals(1, Changed('update TBook b set b.Pages = 21 where b.id = 2'));
+  AssertEquals('TAuthor 1 (Note)', OrmIdentityMapOf(FDatabase).Unwritten());
+  AssertEquals(1, FAuthors.Flush());
+  { removed and not deleted yet }
+  Again := TBook(FBooks.Require(2));
+  FBooks.Remove(Again);
+  AssertTrue(Pos('hql-change-pending', ExecuteFault(FBooks.CreateQuery('delete TBook where id = 5'))) = 0);
+  FBooks.Clear();
+  { in a transaction: what is not written yet is written before }
+  FWorkBook := TBook(FBooks.Require(1));
+  FDatabase.Transact('main', @BulkWork);
+  AssertEquals('written first:77:1|mine:21:1|La storia:30:2|Il deserto:40:3|Anonimo:5:0|', BooksNow());
+  Message := '';
+  try
+    FDatabase.Transact('main', @BulkFailingWork);
+  except
+    on E: Exception do
+      Message := E.Message;
+  end;
+  AssertEquals('stop', Message);
+  AssertEquals(5, Int(Number('select count(*) from pb_books')));
+  { a statement the database refuses: nothing is forgotten }
+  Mine := TBook(FBooks.Require(1));
+  Owner := TAuthor(FAuthors.Require(1));
+  Message := '';
+  try
+    FAuthors.CreateQuery('update TAuthor a set a.Name = ''same''').Execute();
+  except
+    on E: EOrmData do
+      Message := E.Message;
+  end;
+  AssertTrue(Message <> '');
+  AssertTrue(FAuthors.Contains(Owner));
+  { a database that is being read only refuses, and says so }
+  FConnection.BeginReadOnly();
+  Message := '';
+  try
+    Changed('update TBook b set b.Pages = 1');
+  except
+    on E: EOrmData do
+      Message := E.Message;
+  end;
+  FConnection.Rollback();
+  AssertTrue(Message <> '');
+  AssertEquals(0, Int(Number('select count(*) from pb_books where pages = 1')));
+  { a list with a cascade that holds objects the statement made old: they are not written back }
+  GCascade := 'all';
+  GOrphans := True;
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  Owner := TAuthor(FAuthors.Require(1));
+  FAuthors.LoadChildren(Owner, 'Books');
+  AssertEquals(2, Owner.Books.Count);
+  AssertEquals(1, Changed('update TBook b set b.Title = ''moved'', b.Author = 2 where b.id = 1'));
+  AssertEquals(1, Changed('delete TBook b where b.id = 2'));
+  Again := TBook(FBooks.Require(1));
+  Owner.Note := 'again';
+  Owner.Books.Add(Book('added', 0, 9));
+  AssertEquals(2, FAuthors.Flush());
+  AssertEquals('moved:77:2|La storia:30:2|Il deserto:40:3|Anonimo:5:0|added:9:1|', BooksNow());
+  { a list that has changed and is not written: its owner cannot be forgotten }
+  Owner.Books.Add(Book('one more', 0, 9));
+  AssertTrue(Pos('hql-change-pending: TAuthorDao.Execute: TAuthor 1 ', ExecuteFault(FAuthors.CreateQuery('update TAuthor set Note = ''n'''))) = 0);
+  GCascade := '';
+  GOrphans := False;
+  OrmMappingsChanged();
+end;
+
+procedure TPasbernateTests.BulkFaultsOnSqlite;
+begin
+  Open(FFolder + '/bulkfaults.sqlite');
+  BulkFaults();
+end;
+
+procedure TPasbernateTests.BulkFaults;
+var
+  Update: string;
+begin
+  Update := 'update TBook b set ';
+  AssertEquals('hql-set-path: query, column 20: «set b.Author.Name»: what is set is a property or a linked object of the class itself',
+    QueryFault(Update + 'b.Author.Name = ''x'''));
+  AssertEquals('hql-set-path: query, column 20: «set b»: what is set is a property or a linked object of the class itself', QueryFault(Update + 'b = 1'));
+  AssertEquals('hql-set-path', FaultCode(FAuthors, 'update TAuthor a set a.Books = null'));
+  AssertEquals('hql-set-key: query, column 20: «b.id» is the key: it cannot change', QueryFault(Update + 'b.id = 7'));
+  AssertEquals('hql-set-twice: query, column 33: «Pages» is set more than once', QueryFault(Update + 'b.Pages = 1, pages = 2'));
+  AssertEquals('hql-set-twice', FaultCode(FBooks, Update + 'b.Author = 1, b.AuthorId = 2'));
+  AssertEquals('hql-no-property: query, column 20: the class TBook has no property «Titel»', QueryFault(Update + 'b.Titel = 1'));
+  AssertEquals('hql-type: query, column 30: an integer and a text do not go together', QueryFault(Update + 'b.Pages = ''x'''));
+  AssertEquals('hql-type', FaultCode(FBooks, Update + 'b.Pages = b.Title'));
+  AssertEquals('hql-type: query, column 38: an integer and a number with decimals do not go together', QueryFault(Update + 'b.Pages = b.Pages * 0.5'));
+  AssertEquals('hql-type', FaultCode(FBooks, Update + 'b.Pages = 0.5'));
+  AssertEquals('hql-type', FaultCode(FBooks, Update + 'b.Author = b'));
+  AssertEquals('hql-aggregate-where', FaultCode(FBooks, Update + 'b.Pages = max(b.Pages)'));
+  AssertEquals('hql-not-value', FaultCode(FBooks, Update + 'b.Pages = (b.Pages > 1)'));
+  AssertEquals('hql-wrong-class', FaultCode(FBooks, 'delete TAuthor'));
+  AssertEquals('hql-syntax: query, column 19: expected «set», found «where»', QueryFault('update TBook      where b.id = 1'));
+  AssertEquals('hql-syntax: query, column 27: expected «=», found the end of the query', QueryFault('update TBook b set b.Pages'));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'update TBook b join b.Author a set b.Pages = 1'));
+  AssertEquals('hql-syntax', FaultCode(FBooks, Update + 'b.Pages = 1 order by b.id'));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'delete from TBook b where b.id = 1 limit 1'));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'insert into TBook (Title) values (''x'')'));
+  { each thing with its own method }
+  AssertEquals('hql-change: TBookDao: the query is an «update» or a «delete»: it is run with Execute, and has no rows to read, to count or to cut',
+    RunFault(FBooks.CreateQuery('delete TBook')));
+  AssertEquals('hql-not-change: TBookDao: Execute is for an «update» or a «delete»: this query is read with List, First, Rows or FirstRow',
+    ExecuteFault(FBooks.CreateQuery('from TBook')));
+  AssertEquals('hql-param-missing', Copy(ExecuteFault(FBooks.CreateQuery(Update + 'b.Pages = :pages')), 0, 17));
+  { with a name in the mapping }
+  GBrokenQuery := 'update TBook b set b.Pages = b.Pages + :more';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  AssertTrue(FBooks.Save(Book('x', 1, 1)) > 0);
+  AssertEquals(1, FBooks.NamedQuery('broken').SetInteger('more', 4).Execute());
+  AssertEquals('x:5:1|', BooksNow());
+  GBrokenQuery := '';
+  OrmMappingsChanged();
+end;
+
+procedure TPasbernateTests.JoinedListsOnSqlite;
+begin
+  Open(FFolder + '/joinedlists.sqlite');
+  JoinedLists();
+end;
+
+{ A left join on a list, many to many, with a condition; "distinct" and the order. }
+procedure TPasbernateTests.JoinedLists;
+var
+  Joined: TOrmSession;
+begin
+  SeedBooks();
+  Run('insert into pb_favourites (author_id, book_id) values (1, 1)');
+  Run('insert into pb_favourites (author_id, book_id) values (1, 3)');
+  Run('insert into pb_favourites (author_id, book_id) values (1, 4)');
+  Run('insert into pb_favourites (author_id, book_id) values (2, 1)');
+  { an item that does not satisfy the condition is not a row more }
+  AssertEquals('Calvino:La storia|Calvino:Il deserto|Morante:nil|Buzzati:nil|Calandra:nil|', Mixed(FAuthors.CreateQuery(
+    'select a, f from TAuthor a left join a.Favourites f with f.Pages > 15 order by a.id, f.id')));
+  AssertEquals(5, Int(FAuthors.CreateQuery('from TAuthor a left join a.Favourites f on f.Pages > 15').Count()));
+  AssertEquals('Calvino:3|Morante:1|Buzzati:0|Calandra:0|', Table(FAuthors.CreateQuery(
+    'select a.Name, count(f) from TAuthor a left join a.Favourites f group by a.id, a.Name order by a.id')));
+  AssertEquals('Calvino:Calvino|Morante:null|Buzzati:null|Calandra:null|', Table(FAuthors.CreateQuery(
+    'select a.Name, w.Name from TAuthor a left join a.Favourites f with f.Pages < 15 and a.id = 1 left join f.Author w order by a.id')));
+  { the same for the fixed filter of the class of the list }
+  GWhere := 'Pages > 15';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  AssertEquals('Calvino:La storia|Calvino:Il deserto|Morante:nil|Buzzati:nil|Calandra:nil|', Mixed(FAuthors.CreateQuery(
+    'select a, f from TAuthor a left join a.Favourites f order by a.id, f.id')));
+  GWhere := '';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  { distinct objects are as many as List gives, whatever orders them }
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery('select distinct a from TAuthor a join a.Favourites f order by a.Name')));
+  AssertEquals('Il deserto, Il barone, Il visconte, La storia', Shelf(FBooks.CreateQuery(
+    'select distinct b from TBook b join b.Author w join w.Books o order by b.Author.Name, w.Name, b.Title')));
+  AssertEquals('hql-distinct-order', FaultCode(FAuthors, 'select distinct a from TAuthor a join a.Favourites f order by f.Title'));
+  AssertEquals('hql-distinct-order', FaultCode(FAuthors, 'select distinct a from TAuthor a join a.Books b order by lower(b.Title), a.Name'));
+  AssertEquals('hql-distinct-order', FaultCode(FAuthors, 'select distinct a from TAuthor a join a.Favourites f order by f.Author.Name'));
+  AssertEquals('hql-distinct-order', FaultCode(FAuthors, 'select distinct a from TAuthor a join TBook b on b.Author = a order by b.Title'));
+  AssertEquals('hql-distinct-order', FaultCode(FBooks, 'select distinct b from TBook b right join b.Author a order by a.Name'));
+  { the linked object is one for each }
+  AssertEquals('Il barone, Il visconte, La storia, Il deserto, Anonimo', Shelf(FBooks.CreateQuery(
+    'select distinct b from TBook b left join b.Author a order by a.id nulls last, b.id')));
+  AssertEquals('hql-distinct-order: query, column 72: with «select distinct» the order is a property of the objects selected, or of one they are linked to: '
+    + 'f.Title can have several for each of them (use «group by» and order by its min or max)',
+    QueryFault('select distinct b from TBook b join b.Author a join a.Books f order by f.Title'));
+  { the way that is suggested }
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery(
+    'select a from TAuthor a join a.Favourites f group by a order by max(f.Title) desc')));
+  Joined := TOrmSession.Create(FDatabase);
+  AssertEquals(2, Int(Joined.CreateQuery('select distinct a from TAuthor a join a.Favourites f').Count()));
 end;
 
 procedure TPasbernateTests.SubqueriesOnSqlite;

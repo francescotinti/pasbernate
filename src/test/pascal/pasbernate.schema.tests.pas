@@ -28,6 +28,9 @@ type
     procedure NewUnitOfWork;
     procedure Constraints(const Address: string);
     procedure TheSession;
+    function Teachers(Session: TOrmSession): string;
+    procedure BulkChanges;
+    function ReadOnlyFault(Session: TOrmSession): string;
     procedure TheDraft;
     procedure OnServer(const Variable: string);
   protected
@@ -380,8 +383,97 @@ begin
   for Index := 0 to Script.Count - 1 do
     Run(Script[Index]);
   TheSession();
+  DropTables();
+  for Index := 0 to Script.Count - 1 do
+    Run(Script[Index]);
+  BulkChanges();
   TheDraft();
   DropTables();
+end;
+
+function TSchemaTests.Teachers(Session: TOrmSession): string;
+var
+  Found: TList<TObject>;
+  Index: Int;
+  Each: TTeacher;
+begin
+  Found := TList<TObject>.Create();
+  Session.CreateQuery('from TTeacher t order by t.id').List(Found);
+  Result := '';
+  for Index := 0 to Found.Count - 1 do
+  begin
+    Each := TTeacher(Found[Index]);
+    Result := Result + Each.Name + ':' + IntToStr(Each.SchoolId) + ':' + IntToStr(Each.MentorId) + '|';
+  end;
+end;
+
+{ "update" and "delete" on a table that points to itself, on a Boolean kept as Y or N, on an enumeration,
+  with the constraints of real tables. }
+procedure TSchemaTests.BulkChanges;
+var
+  Session: TOrmSession;
+  Refused: string;
+begin
+  NewUnitOfWork();
+  Session := TOrmSession.Create(FDatabase);
+  Run('insert into ps_schools (id, name) values (1, ''Galilei'')');
+  Run('insert into ps_schools (id, name) values (2, ''Volta'')');
+  Run('insert into ps_teachers (id, name, school_id) values (1, ''a'', 1)');
+  Run('insert into ps_teachers (id, name, school_id, mentor_id) values (2, ''b'', 2, 1)');
+  Run('insert into ps_teachers (id, name, school_id, mentor_id) values (3, ''c'', 2, 2)');
+  Run('insert into ps_teachers (id, name, school_id, mentor_id) values (4, ''d'', 2, 3)');
+  Run('insert into ps_subjects (code, title) values (''MAT'', ''Matematica'')');
+  Run('insert into ps_courses (id, subject_code, level, open, starts) values (1, ''MAT'', ''clFirst'', ''Y'', ''2026-09-14'')');
+  Run('insert into ps_courses (id, subject_code, level, open, starts) values (2, ''MAT'', ''clSecond'', ''N'', ''2026-10-01'')');
+  { the name of the mentor as it was, not as the statement has just made it }
+  AssertEquals(3, Session.CreateQuery('update TTeacher t set t.Name = t.Mentor.Name where t.Mentor.id is not null').Execute());
+  AssertEquals('a:1:0|a:2:1|b:2:2|c:2:3|', Teachers(Session));
+  AssertEquals(1, Session.CreateQuery('update TTeacher t set t.Name = t.Mentor.Mentor.School.Name, t.School = t.Mentor.Mentor.School '
+    + 'where t.Mentor.Mentor.School.Name like ''Gal%''').Execute());
+  AssertEquals('a:1:0|a:2:1|Galilei:1:2|c:2:3|', Teachers(Session));
+  AssertEquals(1, Session.CreateQuery('delete TTeacher t where t.Mentor.Mentor.Mentor.id = 1').Execute());
+  AssertEquals(2, Session.CreateQuery('update TTeacher t set t.Mentor = null where t.Mentor is not null').Execute());
+  AssertEquals('a:1:0|a:2:0|Galilei:1:0|', Teachers(Session));
+  { a table in the middle, from both sides }
+  Run('insert into ps_course_teachers (course_id, teacher_id) values (1, 2)');
+  AssertEquals(1, Session.CreateQuery('update TCourse c set c.Open = false where exists (select t.id from TCourse x join x.Teachers t where x.id = c.id)').Execute());
+  AssertEquals(1, Session.CreateQuery('update TTeacher t set t.Name = ''teaches'' where exists (select c.id from TCourse c where t member of c.Teachers)').Execute());
+  { Y and N, from a comparison turned into a value and from another row; an enumeration by what the table has }
+  AssertEquals(2, Session.CreateQuery('update TCourse c set c.Open = case when c.Level = ''clFirst'' then true else coalesce(c.Open, true) end, '
+    + 'c.Level = :level, c.Starts = (select min(x.Starts) from TCourse x)').SetText('level', 'clSecond').Execute());
+  AssertEquals(1, Int(Number('select count(*) from ps_courses where id = 1 and open = ''Y'' and level = ''clSecond'' and starts = ''2026-09-14''')));
+  AssertEquals(1, Int(Number('select count(*) from ps_courses where id = 2 and open = ''N'' and level = ''clSecond'' and starts = ''2026-09-14''')));
+  AssertEquals(1, Int(Session.CreateQuery('from TCourse c where c.Open and c.Level = ''clSecond''').Count()));
+  { what the database refuses is an error of the host, and nothing changes }
+  Refused := '';
+  try
+    Session.CreateQuery('delete from TTeacher').Execute();
+  except
+    on E: EOrmData do
+      Refused := E.Message;
+  end;
+  AssertTrue(Refused <> '');
+  Refused := '';
+  try
+    Session.CreateQuery('update TTeacher t set t.School = null').Execute();
+  except
+    on E: EOrmData do
+      Refused := E.Message;
+  end;
+  AssertTrue(Refused <> '');
+  AssertEquals(3, Int(Number('select count(*) from ps_teachers where school_id is not null')));
+  AssertEquals('read-only-class', ReadOnlyFault(Session));
+end;
+
+function TSchemaTests.ReadOnlyFault(Session: TOrmSession): string;
+begin
+  Result := '';
+  try
+    Session.CreateQuery('update TSchoolName s set s.Name = ''x''');
+  except
+    on E: EOrmMapping do
+      Result := E.Fault;
+  end;
 end;
 
 { The usual work on tables with constraints; the library checks nothing, the database does. }

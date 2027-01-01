@@ -33,6 +33,7 @@ so that the code reads familiar.
 | `Disjunction`, `Projections` | `AnyOf(group)`; `CountBy`, `SumOf`, `SumFloatOf`, `CountFiltered` |
 | `Example`, `Criteria` | `TOrmExample`: a sample object plus `WhereText`, `WhereInteger`, `WhereNull`, `OrderBy`…; `'Author.Name'` goes through a `Reference` (one link, a left join: Hibernate's alias on an association) |
 | `session.createQuery("from Cat c where …")` (HQL) | `Dao.CreateQuery('from TCat c where …')`: see *The query language* below |
+| `query.executeUpdate()` | `Dao.CreateQuery('update TCat c set … where …').Execute()`, and `delete`: see *Changing many rows* below |
 | `FlushMode.AUTO` | inside a transaction a query for managed objects flushes first |
 | transaction commit flushes | `Database.Transact('main', @Work)`: flush, commit; an exception rolls back and clears the session |
 | reflection, proxies, bytecode enhancement | none: Blaise has no reflection. Each class has a **descriptor** (`TOrmClass`) that lists its properties and reads and writes them |
@@ -276,7 +277,12 @@ session, like those of `Query`.
   (`on` is the word of JPQL, `with` the one of Hibernate: the same thing, a condition more),
   for a linked object or for a list (many to many too). A joined list gives **one row per item**,
   as in HQL: an author with two books that match comes twice; `select distinct a from TAuthor a
-  join a.Books b where …` gives each author once (and `Count` counts them once).
+  join a.Books b where …` gives each author once (and `Count` counts them once). With `distinct` the
+  objects are ordered by what is one for each of them: their properties, a linked object. `order by b.Title` there
+  is refused (`hql-distinct-order`; PostgreSQL refuses it too): an author has several. Say which one:
+  `select a from TAuthor a join a.Books b group by a order by min(b.Title)`.
+  In a `left join` what does not satisfy the condition is not joined, and whoever has nothing left comes
+  once, with nothing beside: for a many-to-many list too.
 - Several classes, with no link between them: `from TBook b, TAuthor a where b.Author = a`, the same with
   `cross join` (every row with every row), and a class joined on a condition, `from TAuthor a left join
   TBook b on b.Author = a and b.Pages > 100` (without `on` it is an error: there is `cross join` for that).
@@ -465,7 +471,8 @@ Where it differs from HQL, on purpose:
 | several entities and no `select`: the result type says which ones | the objects of the first class |
 | `join fetch` with several entities selected | only with the objects of the class of the query alone |
 | subqueries | in conditions (`in`, `exists`, one value, `all`, `any`, `some`, `every`) and among the values of `select`; not in `from` (derived tables, `lateral`) nor in `order by`; no `order by` or `limit` inside; there an object selected is its key |
-| `update`, `delete`, polymorphic queries | not there |
+| `update [versioned]`, `delete` | there, with the differences said in *Changing many rows* |
+| `insert … select`, `insert … values`, `on conflict`, polymorphic queries | not there |
 | `like` and the case of letters | as the database does, like HQL: SQLite (for the letters from a to z), MySQL and MariaDB ignore it, PostgreSQL does not. `ilike` ignores it everywhere |
 
 The words `on`, `limit`, `offset`, `nulls`, `escape` and `ilike` are not reserved: a class can have a
@@ -473,6 +480,41 @@ property called `Limit`, and an alias can still be called like one of them. `lim
 the clause when a number or a parameter follows; `on` after the path of a join is the condition when
 what follows can start one. `case` too is a name unless a value or `when` follows, `local` and
 `current` unless `date`, `time`, `datetime` or `timestamp` do.
+
+**Changing many rows.** `update` and `delete` change rows without reading them as objects:
+
+    Books.CreateQuery('update TBook b set b.Pages = b.Pages + :more, b.Title = upper(b.Title) where b.Author.Name = :name')
+      .SetInteger('more', 1).SetText('name', 'Calvino').Execute();                 // executeUpdate: how many rows
+    Books.CreateQuery('update versioned TBook b set b.Author = :who where b.id in :ids')…
+    Books.CreateQuery('delete from TBook b where not exists (from TOrderLine l where l.Book = b)').Execute();
+
+- `update [versioned] Class [[as] alias] set property = value, … [where …]`, `delete [from] Class [[as]
+  alias] [where …]`. To the right of `=` and in `where` goes all that goes in a query: `case`, functions, parameters,
+  lists, subqueries (on the same table too), paths with dots (`b.Author.Name`, NULL where there is no
+  author) and lists (`a.Books is empty`). No `join`, `order by` or `limit`.
+- What is set is a property of the class, or a linked object by its key: `b.Author = :who`, `b.Author =
+  null`. Not the key, not a computed property, not a property of a linked object, and nothing twice.
+- All the values are read from the rows as they were: `set b.A = b.B, b.B = b.A` exchanges them, and a subquery
+  sees none of the changes, on every database. Where a database would do otherwise (MySQL and MariaDB assign from left
+  to right, and MySQL refuses a subquery on the table that changes; on SQLite a subquery sees the rows already
+  changed) the values are worked out in a derived table first. On SQLite this takes `update … from`, 3.33 or later.
+- Values are written as conditions compare them: as the column has them. An enumeration by its name or its number, a
+  property with a converter by the value of the column (nothing checks that it is a good one), a Boolean with `true` and
+  `false` also when it is kept as two texts. `EmptyIsNull` is for the properties of objects: here `''` and `0` are written
+  as they are, and NULL is `null` or `SetNull`. A value with decimals does not go into a whole number:
+  `cast(… as Integer)`.
+- The version of a class goes up only with `update versioned` (as in HQL): without it, who has read the row does
+  not notice. A class that is `ReadOnly` refuses both; the rows outside its fixed filter (`Where`) are not touched.
+- **Nothing cascades**, as in HQL: `delete` touches neither the linked rows nor the rows in the middle of a
+  many-to-many link. Foreign keys, if there are, have their say.
+- **The objects already read.** In a transaction `Execute` first writes what is pending (`Flush`), like a query.
+  Afterwards the session forgets (`Evict`) the objects of that table, whatever class they were read by:
+  reading those rows again gives new objects, as they are now. An object you still hold, or that is in a list or in
+  a property of another one, stays as it was, and is not written any more, by a cascade either. Outside a transaction
+  nothing is written by itself: if one of the objects to forget has changes, it is an error
+  (`hql-change-pending`), and not a change lost. Objects of other units of work know nothing.
+- The number is the one the database gives: in an `update` MySQL and MariaDB count the rows that changed, not those
+  that already had those values (with `versioned` they all change).
 
 **Queries with a name.** A class can declare its queries with the mapping, as Hibernate's named
 queries:
@@ -852,7 +894,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (49 tests)
+    ./build.sh            # compiles and runs the tests: OK (55 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary

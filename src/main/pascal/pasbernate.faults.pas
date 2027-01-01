@@ -233,6 +233,15 @@ initialization
   GEnglish.Add('hql-not-entities', '%1: the query selects values, not objects: read it with Rows or FirstRow');
   GEnglish.Add('hql-not-values', '%1: the query gives objects, not values: read it with List or First');
   GEnglish.Add('hql-count-grouped', '%1: Count is for a query that gives objects, alone or with values beside them: this one selects only values');
+  GEnglish.Add('hql-distinct-order', 'query, column %1: with «select distinct» the order is a property of the objects selected, or of one they are linked to: %2 can have several for each of them (use «group by» and order by its min or max)');
+  GEnglish.Add('hql-change', '%1: the query is an «update» or a «delete»: it is run with Execute, and has no rows to read, to count or to cut');
+  GEnglish.Add('hql-not-change', '%1: Execute is for an «update» or a «delete»: this query is read with List, First, Rows or FirstRow');
+  GEnglish.Add('hql-change-pending', '%1.Execute: %2 has changes that are not written yet, and the session is about to forget it: call Flush first, or run it in a transaction');
+  GEnglish.Add('hql-set-path', 'query, column %1: «set %2»: what is set is a property or a linked object of the class itself');
+  GEnglish.Add('hql-set-key', 'query, column %1: «%2» is the key: it cannot change');
+  GEnglish.Add('hql-set-computed', 'query, column %1: «%2» is computed (Formula): it cannot be written');
+  GEnglish.Add('hql-set-twice', 'query, column %1: «%2» is set more than once');
+  GEnglish.Add('hql-no-version', 'query, column %1: «update versioned»: the class %2 has no version');
   GEnglish.Add('hql-row-object', 'the value %1 of the row is not an object');
   GEnglish.Add('hql-row-name', 'the row has no value named «%1»');
   GEnglish.Add('named-query', '%1: the query «%2»: %3');

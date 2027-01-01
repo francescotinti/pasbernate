@@ -315,6 +315,13 @@ type
     FAll: TList<TOrmTracked>;
     FCount: Int;
     FFormulaValues: TDictionary<string, TOrmBound>;
+    { the objects ForgetTable let go, by class and key: one that is still in the list of a managed object is
+      not written by the cascade, which would put back what the statement changed }
+    FLoose: TOrderedDictionary<string, TOrmTracked>;
+    function IsLoose(Plan: TOrmPlan; Entity: TObject; const Key: string): Boolean;
+    function SameTable(Found: TOrmTracked; Plan: TOrmPlan): Boolean;
+    { True if a link that Flush follows has something to write. }
+    function LinksPending(Found: TOrmTracked): Boolean;
     function ChangedColumns(Found: TOrmTracked): TList<Int>;
     function CascadeLink(Db: TOrmDatabase; Found: TOrmTracked; Link: TOrmLink): Int;
     procedure RemoveChildren(Db: TOrmDatabase; Found: TOrmTracked);
@@ -352,6 +359,12 @@ type
     procedure BeforeCommit(Db: TOrmDatabase; const Conn: string);
     procedure AfterRollback(const Conn: string);
     function Unwritten: string;
+    { The first managed object of the table of this class that has something Flush would write ("TBook 7"),
+      or ''. }
+    function PendingOn(Plan: TOrmPlan): string;
+    { The objects of the table of this class, whatever class reads it, are no longer managed: the rows have
+      changed behind them. }
+    procedure ForgetTable(Plan: TOrmPlan);
   end;
 
   TOrmDao = class
@@ -400,6 +413,8 @@ type
       prefix, and managed from here on: nil if the row has none. }
     function ReadObject(Table: THqlTable; const Prefix: string): TObject;
     function CountComposed(const Sql: string; Bound: TList<TOrmBound>): Int64;
+    { Runs a statement that changes the rows of the table of this class: how many. }
+    function ExecuteComposed(const Sql: string; Bound: TList<TOrmBound>): Int;
     { The rows of a statement that selects values, each named col_0, col_1… }
     procedure ReadValues(const Sql: string; Bound: TList<TOrmBound>; Columns: TList<THqlPiece>; Names: TList<String>;
       Offset, Limit: Int64; Into: TList<TOrmRow>);
@@ -644,6 +659,9 @@ type
     Independent, IsRoot: Boolean;
     { a row can have nothing here: a left join, or something before a right join }
     MayMiss: Boolean;
+    { a row of the class of the query can go with several of these: the items of a list, a class of its own,
+      whatever is linked to them }
+    Many: Boolean;
     { the rows are grouped by this object: all its columns are in the "group by" }
     Grouped: Boolean;
   end;
@@ -689,7 +707,10 @@ type
     dots goes through linked objects (b.Author.Name): the linked table is joined with a left
     join, so a row with no linked object is not lost; "id" is the key whatever its name, and
     b.Author.id needs no join. Numbers, texts between quotes, true and false can be written in
-    the text: like the parameters, they never reach the SQL, they are bound. }
+    the text: like the parameters, they never reach the SQL, they are bound.
+
+    And "update [versioned] Class [as] [alias] set property = value, … [where …]" and "delete [from] Class
+    [as] [alias] [where …]", run with Execute: there a path with dots is a subquery, not a join. }
   TOrmHql = class
   private
     FDao: TOrmDao;
@@ -715,6 +736,8 @@ type
     { translating the fixed filter of a class: values are written in the text, parameters are those of the formulas }
     FFilter: Boolean;
     FNoAggregates: Boolean;
+    { translating an "update" or a "delete": the one table it can name is t0 (see EnterLink) }
+    FChanging: Boolean;
     { the same value, written twice in a query that groups, is one parameter (see Translated) }
     FShare: Boolean;
     { MySQL and MariaDB: what the rows are grouped by, when there are values in it; and whether it is being
@@ -736,7 +759,7 @@ type
     function ClassTable(const Name: string; At: Int): THqlTable;
     { True if what is joined is a class and not a link. }
     function NamesClass(Join: THqlJoin): Boolean;
-    procedure AddJoin(Table: THqlTable; Join: THqlJoin; const Middle, Linked: string);
+    procedure AddJoin(Table: THqlTable; Join: THqlJoin; const Middle, MiddleOn, Linked: string);
     { Where a path that is an object leads (a, b.Author, b.Author.Country), joined if it was not; nil if it
       is not an object of this query. }
     function ObjectOf(Node: THqlNode): THqlTable;
@@ -813,7 +836,18 @@ type
     procedure RowsWanted(out Offset, Limit: Int64);
     function NewAlias: string;
     function SubqueryOf(Sub: THqlStatement; At: Int; Existing: Boolean; out Selected: THqlPiece): string;
+    function StartMain: THqlTable;
     function Translated(Counting: Boolean): string;
+    function EnterLink(Node: THqlNode; Index: Int; Link: TOrmLink): THqlNode;
+    function LeaveLink(Link: TOrmLink; const What: string): string;
+    { True in an "update" or a "delete", outside its subqueries. }
+    function AtTopOfChange: Boolean;
+    function AssignedColumn(Path: THqlNode; out Target: THqlPiece): TOrmColumn;
+    function AssignedValue(Node: THqlNode; Target: THqlPiece; out Direct: Boolean): string;
+    function ChangeSql: string;
+    procedure NeedReading;
+    { "select distinct a … order by": what orders the objects must be one for each of them. }
+    procedure NeedOneForEach(Node: THqlNode; const Sql: string);
   public
     constructor Create(Dao: TOrmDao; Statement: THqlStatement; Dialect: TOrmDialect);
     { A query that can only be checked (Check): there is no DAO, hence no database. }
@@ -857,6 +891,13 @@ type
       group by a", "select b, b.Author …"): its rows, added to Into; or the first one (nil if none). }
     procedure Rows(Into: TList<TOrmRow>);
     function FirstRow: TOrmRow;
+    { Runs an "update" or a "delete" (Hibernate's executeUpdate): how many rows it changed, as the database
+      counts them (MySQL and MariaDB leave out of an "update" the rows that already had those values).
+      In a transaction what is not written yet is written before, as for a query. The objects of that
+      table the session manages are then forgotten (Evict): whoever reads those rows again has them as
+      they are now. Objects with changes not written yet, outside a transaction, are an error and not
+      a loss. Nothing cascades: no linked row and no row in the middle of a many-to-many link is touched. }
+    function Execute: Int;
   end;
 
 { The entity session of a database session: created the first time it is asked for. }
@@ -2343,6 +2384,33 @@ begin
   end;
 end;
 
+function TOrmDao.ExecuteComposed(const Sql: string; Bound: TList<TOrmBound>): Int;
+var
+  Index: Int;
+  Pending: string;
+begin
+  Result := 0;
+  if Db().InTransaction(Plan().Database) then
+    Entities().Flush(Db(), Plan().Database);
+  { outside a transaction nothing is written unless asked: what would be lost is said }
+  Pending := Entities().PendingOn(Plan());
+  if Pending <> '' then
+    raise OrmFault('hql-change-pending', [Title(), Pending]);
+  try
+    PrepareSql(Db(), Plan().Database, Sql);
+    for Index := 0 to Bound.Count - 1 do
+      BindValue(Bound[Index].Param, Bound[Index].Kind, Bound[Index].Value, Bound[Index].What);
+    Result := Db().Execute();
+  except
+    on E: Exception do
+    begin
+      Db().Translate(E);
+      raise;
+    end;
+  end;
+  Entities().ForgetTable(Plan());
+end;
+
 procedure TOrmDao.ReadValues(const Sql: string; Bound: TList<TOrmBound>; Columns: TList<THqlPiece>; Names: TList<String>;
   Offset, Limit: Int64; Into: TList<TOrmRow>);
 var
@@ -2707,6 +2775,7 @@ end;
 function TOrmHql.SetFirst(Offset: Int64): TOrmHql;
 begin
   Result := Self;
+  NeedReading();
   if Offset < 0 then
     raise OrmFault('negative-range', [FTitle]);
   FFirst := Offset;
@@ -2715,6 +2784,7 @@ end;
 function TOrmHql.SetMax(Limit: Int64): TOrmHql;
 begin
   Result := Self;
+  NeedReading();
   if Limit < 0 then
     raise OrmFault('negative-range', [FTitle]);
   FMax := Limit;
@@ -2740,6 +2810,7 @@ begin
   Result.Link := Link;
   Result.Fetched := False;
   Result.MayMiss := True;
+  Result.Many := Parent.Many;
   { a path with dots never loses a row: a left join }
   Result.JoinSql := ' left join ' + Result.Plan.Table + ' ' + Result.Alias + ' on ' + Result.Alias + '.' + Result.Plan.Key.Column
     + ' = ' + Parent.Alias + '.' + Parent.Plan.ColumnOf(Link.By).Column + OrmAndFilter(Result.Plan, Result.Alias + '.');
@@ -3142,7 +3213,9 @@ var
   Related: TOrmPlan;
   RelatedClass: TOrmClass;
   Item: THqlPiece;
-  Only: string;
+  Only, OwnerKey: string;
+  Through: TOrmLink;
+  Index: Int;
 
   { " and <the key of the item> = <the member>", or nothing }
   function Is_(const KeySql: string): string;
@@ -3155,7 +3228,27 @@ var
 begin
   if Node.Kind <> hnPath then
     raise Stop('hql-not-list', Node.Position, '', '');
-  LinkAt(Node, Owner, Link);
+  Through := nil;
+  if AtTopOfChange() then
+  begin
+    { the list of a linked object, in an "update" or a "delete": the key of its owner is read on its own }
+    StartOf(Node, Index);
+    if Node.Names.Count - Index > 1 then
+      Through := FPlan.LinkOf(Node.Names[Index]);
+    if (Through <> nil) and Through.IsList then
+      Through := nil;
+  end;
+  if Through <> nil then
+  begin
+    LinkAt(EnterLink(Node, Index, Through), Owner, Link);
+    { "in" and not "=": MariaDB turns an "exists" with equalities into an "in", and there has no place for a query }
+    OwnerKey := ' in ' + LeaveLink(Through, Owner.Alias + '.' + Owner.Plan.Key.Column);
+  end
+  else
+  begin
+    LinkAt(Node, Owner, Link);
+    OwnerKey := ' = ' + Owner.Alias + '.' + Owner.Plan.Key.Column;
+  end;
   if not Link.IsList then
     raise Stop('hql-not-list', Node.Position, Link.Nested.Name, '');
   Related := RelatedPlan(Owner.Plan, Link, RelatedClass);
@@ -3173,15 +3266,15 @@ begin
     Only := Written(Member, Item);
   end;
   if (Link.Through <> '') and (Related.Where = '') then
-    Exit('(select ' + What + ' from ' + Link.Through + ' e where e.' + Link.OwnColumn + ' = ' + Owner.Alias + '.'
-      + Owner.Plan.Key.Column + Is_('e.' + Link.OtherColumn) + ')');
+    Exit('(select ' + What + ' from ' + Link.Through + ' e where e.' + Link.OwnColumn + OwnerKey
+      + Is_('e.' + Link.OtherColumn) + ')');
   { the items the class of the list does not see are not items }
   if Link.Through <> '' then
     Exit('(select ' + What + ' from ' + Link.Through + ' e join ' + Related.Table + ' ei on ei.' + Related.Key.Column + ' = e.'
-      + Link.OtherColumn + ' where e.' + Link.OwnColumn + ' = ' + Owner.Alias + '.' + Owner.Plan.Key.Column
+      + Link.OtherColumn + ' where e.' + Link.OwnColumn + OwnerKey
       + OrmAndFilter(Related, 'ei.') + Is_('ei.' + Related.Key.Column) + ')');
-  Result := '(select ' + What + ' from ' + Related.Table + ' e where e.' + Related.ColumnOf(Link.By).Column + ' = ' + Owner.Alias
-    + '.' + Owner.Plan.Key.Column + OrmAndFilter(Related, 'e.') + Is_('e.' + Related.Key.Column) + ')';
+  Result := '(select ' + What + ' from ' + Related.Table + ' e where e.' + Related.ColumnOf(Link.By).Column + OwnerKey
+    + OrmAndFilter(Related, 'e.') + Is_('e.' + Related.Key.Column) + ')';
 end;
 
 { A join written in the query: a linked object, the items of a list (one row per item), a class. }
@@ -3190,7 +3283,7 @@ var
   Owner, Table: THqlTable;
   Link: TOrmLink;
   Index: Int;
-  Middle, Linked, Path: string;
+  Middle, MiddleOn, Linked, Path: string;
   OfClass: Boolean;
 begin
   OfClass := NamesClass(Join);
@@ -3210,15 +3303,16 @@ begin
     Table.Name := Join.Alias;
     Table.Alias := NewAlias();
     Table.IsRoot := Join.IsRoot;
+    Table.Many := True;
     if Join.IsCross or Join.IsRoot then
       { "cross join" and the comma bind in a way of their own on each database: a join whose condition always
         holds is the same on all }
-      AddJoin(Table, Join, '', Always(True))
+      AddJoin(Table, Join, '', '', Always(True))
     else
     begin
       if Join.Extra = nil then
         raise Stop('hql-join-on', Join.Path.Position, Join.Path.Names[0], '');
-      AddJoin(Table, Join, '', '');
+      AddJoin(Table, Join, '', '', '');
     end;
     Exit;
   end;
@@ -3255,8 +3349,11 @@ begin
   Table.Parent := Owner;
   Table.Link := Link;
   Table.Fetched := Join.Fetch;
+  { after a right join there can be rows with nothing of the class of the query, each with its own }
+  Table.Many := Link.IsList or Owner.Many or Join.IsRight;
   Table.Path := '';
   Middle := '';
+  MiddleOn := '';
   if not Link.IsList then
   begin
     { a path with dots through the same link finds this table, if it is the first for that link and holds
@@ -3274,19 +3371,17 @@ begin
     Linked := Table.Alias + '.' + Table.Plan.ColumnOf(Link.By).Column + ' = ' + Owner.Alias + '.' + Owner.Plan.Key.Column
   else
   begin
-    Middle := ' join ';
-    if not Join.Inner then
-      Middle := ' left join ';
-    Middle := Middle + Link.Through + ' ' + Table.Alias + 'j on ' + Table.Alias + 'j.' + Link.OwnColumn + ' = ' + Owner.Alias + '.'
-      + Owner.Plan.Key.Column;
+    Middle := Link.Through + ' ' + Table.Alias + 'j';
+    MiddleOn := Table.Alias + 'j.' + Link.OwnColumn + ' = ' + Owner.Alias + '.' + Owner.Plan.Key.Column;
     Linked := Table.Alias + '.' + Table.Plan.Key.Column + ' = ' + Table.Alias + 'j.' + Link.OtherColumn;
   end;
-  AddJoin(Table, Join, Middle, Linked);
+  AddJoin(Table, Join, Middle, MiddleOn, Linked);
 end;
 
-{ The SQL of a join: Middle comes before it (the table in the middle of a many-to-many link), Linked is
-  the condition of the link ('' if there is no link). The fixed filter of the class is a condition more. }
-procedure TOrmHql.AddJoin(Table: THqlTable; Join: THqlJoin; const Middle, Linked: string);
+{ The SQL of a join: Middle and MiddleOn are the table in the middle of a many-to-many link and its
+  condition ('' for the others), Linked is the condition of the link ('' if there is no link). The fixed
+  filter of the class is a condition more. }
+procedure TOrmHql.AddJoin(Table: THqlTable; Join: THqlJoin; const Middle, MiddleOn, Linked: string);
 var
   Index, Before: Int;
   Word, Condition, Own: string;
@@ -3301,7 +3396,7 @@ var
   end;
 
 begin
-  Condition := Linked;
+  Condition := '';
   Own := OrmFilterSql(Table.Plan, Table.Alias + '.');
   Word := ' join ';
   Table.Declared := True;
@@ -3340,7 +3435,24 @@ begin
     if FTables.Count <> Before then
       raise Stop('hql-with-path', Join.Extra.Position, '', '');
   end;
-  Table.JoinSql := Middle + Word + Table.Plan.Table + ' ' + Table.Alias + ' on ' + Condition;
+  Table.JoinSql := Table.Plan.Table + ' ' + Table.Alias + ' on ' + Linked;
+  if (Middle <> '') and not Join.Inner and (Condition <> '') then
+  begin
+    { the row in the middle and the item go together or not at all: joined one after the other, a row whose
+      item does not satisfy the condition would stay, with no item }
+    Table.JoinSql := ' left join (' + Middle + ' join ' + Table.JoinSql + ') on ' + MiddleOn + ' and ' + Condition;
+    Exit;
+  end;
+  if (Linked <> '') and (Condition <> '') then
+    Condition := ' and ' + Condition;
+  Table.JoinSql := Word + Table.JoinSql + Condition;
+  if Middle <> '' then
+  begin
+    Word := ' join ';
+    if not Join.Inner then
+      Word := ' left join ';
+    Table.JoinSql := Word + Middle + ' on ' + MiddleOn + Table.JoinSql;
+  end;
 end;
 
 function TOrmHql.Fetches: TList<THqlTable>;
@@ -3363,6 +3475,7 @@ var
   Link: TOrmLink;
   Related: TOrmPlan;
   RelatedClass: TOrmClass;
+  Rest: THqlNode;
   AsKey: Boolean;
 begin
   Result := THqlPiece.Create();
@@ -3440,6 +3553,14 @@ begin
         Result.Column := Related.Key;
         Exit;
       end;
+    end;
+    if AtTopOfChange() then
+    begin
+      Rest := EnterLink(Node, Index, Link);
+      FEntityAsKey := AsKey;
+      Result := PathOf(Rest);
+      Result.Sql := LeaveLink(Link, Result.Sql);
+      Exit;
     end;
     Current := TableFor(Current, Link);
     Index := Index + 1;
@@ -4690,6 +4811,379 @@ begin
     Result := Again + ' is null, ' + Result;
 end;
 
+{ Everything a translation starts from: no parameters yet, and the class of the statement as t0. }
+function TOrmHql.StartMain: THqlTable;
+begin
+  FTables := TList<THqlTable>.Create();
+  FBound := TList<TOrmBound>.Create();
+  FColumns := TList<THqlPiece>.Create();
+  FNames := TList<String>.Create();
+  FOuter := TList<TList<THqlTable>>.Create();
+  FShare := False;
+  FGroupPrints := nil;
+  FMatchGroups := False;
+  FHasNow := False;
+  FChanging := False;
+  FAliases := 1;
+  Result := THqlTable.Create();
+  Result.Alias := 't0';
+  Result.Name := FStatement.Alias;
+  Result.Path := '';
+  Result.Plan := FPlan;
+  Result.Parent := nil;
+  Result.Link := nil;
+  Result.JoinSql := '';
+  Result.Fetched := False;
+  Result.Declared := True;
+  Result.RelatedClass := OrmClassNamed(FPlan.TypeName);
+  FTables.Add(Result);
+  FMainFilters := TList<String>.Create();
+  if FPlan.Where <> '' then
+    FMainFilters.Add(OrmFilterSql(FPlan, 't0.'));
+end;
+
+{ True if Name is in the text as a whole name, whatever the case. }
+function MentionsName(const Sql, Name: string): Boolean;
+var
+  Where, Wanted: string;
+  Start, Position, Finish: Int;
+begin
+  Result := False;
+  Where := LowerCase(Sql);
+  Wanted := LowerCase(Name);
+  Start := 0;
+  Position := Pos(Wanted, Where);
+  while Position >= 0 do
+  begin
+    Position := Start + Position;
+    Finish := Position + Length(Wanted);
+    if ((Position = 0) or not IsNameByte(Where[Position - 1])) and ((Finish >= Length(Where)) or not IsNameByte(Where[Finish])) then
+      Exit(True);
+    Start := Position + 1;
+    Position := Pos(Wanted, Copy(Where, Start, Length(Where) - Start));
+  end;
+end;
+
+{ The name of a table with no schema before it and no quotes around it. }
+function BareTable(const Table: string): string;
+var
+  Index: Int;
+begin
+  Result := '';
+  for Index := 0 to Length(Table) - 1 do
+    if Table[Index] = '.' then
+      Result := ''
+    else if IsNameByte(Table[Index]) then
+      Result := Result + Copy(Table, Index, 1);
+end;
+
+{ In an "update" or a "delete" there is one table. A path with dots is then a query of its own, which reads
+  the linked object of the row ("(select t1.name from authors t1 where t1.id = t0.author_id)"): nothing
+  where a left join would have nothing. EnterLink opens it, and gives the rest of the path, to be resolved
+  from the linked object; LeaveLink closes it. }
+function TOrmHql.EnterLink(Node: THqlNode; Index: Int; Link: TOrmLink): THqlNode;
+var
+  Table: THqlTable;
+  RelatedClass: TOrmClass;
+  Step: Int;
+begin
+  Table := THqlTable.Create();
+  { not a name a query can have }
+  Table.Name := '#';
+  Table.Alias := NewAlias();
+  Table.Path := '';
+  Table.Plan := RelatedPlan(FTables[0].Plan, Link, RelatedClass);
+  Table.RelatedClass := RelatedClass;
+  Table.Parent := nil;
+  Table.Link := nil;
+  Table.JoinSql := '';
+  Table.Declared := True;
+  FOuter.Add(FTables);
+  FTables := TList<THqlTable>.Create();
+  FTables.Add(Table);
+  Result := THqlNode.Create(hnPath, Node.Position);
+  Result.Names.Add('#');
+  for Step := Index + 1 to Node.Names.Count - 1 do
+    Result.Names.Add(Node.Names[Step]);
+end;
+
+function TOrmHql.LeaveLink(Link: TOrmLink; const What: string): string;
+var
+  Table: THqlTable;
+  Index: Int;
+begin
+  Table := FTables[0];
+  Result := '(select ' + What + ' from ' + Table.Plan.Table + ' ' + Table.Alias;
+  for Index := 1 to FTables.Count - 1 do
+    Result := Result + FTables[Index].JoinSql;
+  Result := Result + ' where ' + Table.Alias + '.' + Table.Plan.Key.Column + ' = t0.' + FPlan.ColumnOf(Link.By).Column
+    + OrmAndFilter(Table.Plan, Table.Alias + '.') + ')';
+  FTables := FOuter[FOuter.Count - 1];
+  FOuter.Delete(FOuter.Count - 1);
+end;
+
+function TOrmHql.AtTopOfChange: Boolean;
+begin
+  Result := FChanging and (FOuter.Count = 0);
+end;
+
+{ What an assignment writes into: the column of a property, or of a link to one object. Target is what the
+  value is compared with, to see that it fits. }
+function TOrmHql.AssignedColumn(Path: THqlNode; out Target: THqlPiece): TOrmColumn;
+var
+  Index: Int;
+  Link: TOrmLink;
+  Related: TOrmPlan;
+  RelatedClass: TOrmClass;
+  Whole: string;
+begin
+  Whole := Path.Names[0];
+  for Index := 1 to Path.Names.Count - 1 do
+    Whole := Whole + '.' + Path.Names[Index];
+  StartOf(Path, Index);
+  if Path.Names.Count - Index <> 1 then
+    raise Stop('hql-set-path', Path.Position, Whole, '');
+  Target := THqlPiece.Create();
+  Target.Position := Path.Position;
+  Target.IsValue := False;
+  Result := FPlan.ColumnOf(Path.Names[Index]);
+  if (Result = nil) and (LowerCase(Path.Names[Index]) = 'id') then
+    Result := FPlan.Key;
+  if Result <> nil then
+  begin
+    Target.Kind := Result.Prop.Kind;
+    Target.Column := Result;
+  end
+  else
+  begin
+    Link := FPlan.LinkOf(Path.Names[Index]);
+    if Link = nil then
+      raise Stop('hql-no-property', Path.Position, FPlan.TypeName, Path.Names[Index]);
+    if Link.IsList then
+      raise Stop('hql-set-path', Path.Position, Whole, '');
+    { a linked object: its key, in the column of the link }
+    Related := RelatedPlan(FPlan, Link, RelatedClass);
+    Result := FPlan.ColumnOf(Link.By);
+    Target.Kind := Related.Key.Prop.Kind;
+    Target.Column := Related.Key;
+    Target.EntityName := Related.TypeName;
+    Target.EntityTable := Related.Table;
+  end;
+  if Result = FPlan.Key then
+    raise Stop('hql-set-key', Path.Position, Whole, '');
+  if Result.Formula <> '' then
+    raise Stop('hql-set-computed', Path.Position, Whole, '');
+end;
+
+{ The SQL of what is assigned. Direct: nothing of the row is read to know it. }
+function TOrmHql.AssignedValue(Node: THqlNode; Target: THqlPiece; out Direct: Boolean): string;
+var
+  Piece, Whole: THqlPiece;
+  TrueText, FalseText, IsTrue: string;
+
+  { true or false as the column keeps it }
+  function Stored(Value: Boolean): string;
+  var
+    Item: THqlPiece;
+  begin
+    Item := THqlPiece.Create();
+    Item.Position := Node.Position;
+    Item.IsValue := True;
+    Item.Kind := okBoolean;
+    Item.Value := OrmBoolean(Value);
+    Result := Written(Item, Target);
+    if FDialect = odMysql then
+    begin
+      { see WrittenAs: MySQL has to be told the type of two parameters with nothing beside }
+      if Target.Column.TrueText <> '' then
+        Result := 'concat(' + Result + ')'
+      else
+        Result := 'cast(' + Result + ' as signed)';
+    end;
+  end;
+
+begin
+  Direct := Node.Kind = hnNull;
+  if Direct then
+    Exit('null');
+  Piece := OperandOf(Node);
+  Direct := Piece.IsValue;
+  NeedTogether(Target, Piece);
+  if Piece.IsValue then
+    Exit(Written(Piece, Target));
+  { PostgreSQL and MySQL would round it, SQLite would keep the decimals in a column of whole numbers }
+  if (Target.Kind = okInteger) and (Piece.Kind = okFloat) then
+    raise Stop('hql-type', Piece.Position, KindWord(okInteger), KindWord(okFloat));
+  Result := Piece.Sql;
+  if (Target.Kind <> okBoolean) or (Piece.Kind <> okBoolean) then
+    Exit;
+  TrueText := '';
+  FalseText := '';
+  if Piece.Column <> nil then
+  begin
+    TrueText := Piece.Column.TrueText;
+    FalseText := Piece.Column.FalseText;
+  end;
+  if (TrueText = Target.Column.TrueText) and (FalseText = Target.Column.FalseText) then
+    Exit;
+  { a Boolean kept in another way }
+  if TrueText = '' then
+    IsTrue := Piece.Sql + ' <> 0'
+  else
+    IsTrue := Piece.Sql + ' = ' + BoundAs(okText, OrmText(TrueText), '');
+  Result := 'case when ' + Piece.Sql + ' is null then null when ' + IsTrue + ' then ' + Stored(True) + ' else ' + Stored(False) + ' end';
+end;
+
+{ The statement of an "update" or a "delete".
+
+  On every database it does what the standard says: all the values and the condition are read from the rows
+  as they were before the statement. Where a database would do otherwise, the rows are chosen and the
+  values worked out first, in a table of its own ("told"), and written afterwards:
+  - MySQL and MariaDB assign from left to right, and an assignment sees the ones before it; and MySQL
+    refuses a query on the table that is being changed;
+  - SQLite works out the values row by row, so a query on the same table sees the rows already changed. }
+function TOrmHql.ChangeSql: string;
+var
+  Main: THqlTable;
+  Columns, Lowered, Values: TList<String>;
+  Directs: TList<Boolean>;
+  Target: THqlPiece;
+  Column: TOrmColumn;
+  Index, Inner: Int;
+  Direct, Updating, Before: Boolean;
+  Conditions, Pairs, Told, Prefix, Own, Key, Text: string;
+begin
+  Updating := FStatement.Action = haUpdate;
+  Main := StartMain();
+  FChanging := True;
+  FNoAggregates := True;
+  if Updating then
+    NeedWritable(FPlan, 'update')
+  else
+    NeedWritable(FPlan, 'delete');
+  Key := Main.Plan.Key.Column;
+  Own := BareTable(FPlan.Table);
+  Columns := TList<String>.Create();
+  Lowered := TList<String>.Create();
+  Values := TList<String>.Create();
+  Directs := TList<Boolean>.Create();
+  Before := False;
+  if FStatement.Versioned and (FPlan.Version = nil) then
+    raise Stop('hql-no-version', FStatement.ClassPosition, FPlan.TypeName, '');
+  for Index := 0 to FStatement.Assignments.Count - 1 do
+  begin
+    Column := AssignedColumn(FStatement.Assignments[Index].Path, Target);
+    if (Lowered.IndexOf(LowerCase(Column.Column)) >= 0) or (FStatement.Versioned and (Column = FPlan.Version)) then
+      raise Stop('hql-set-twice', FStatement.Assignments[Index].Path.Position, Column.Prop.Name, '');
+    Text := AssignedValue(FStatement.Assignments[Index].Value, Target, Direct);
+    if FDialect = odMysql then
+      for Inner := 0 to Columns.Count - 1 do
+        Before := Before or MentionsName(Text, Columns[Inner]);
+    Columns.Add(Column.Column);
+    Lowered.Add(LowerCase(Column.Column));
+    Values.Add(Text);
+    Directs.Add(Direct);
+    if FDialect <> odPostgres then
+      Before := Before or MentionsName(Text, Own);
+  end;
+  Conditions := '';
+  for Index := 0 to FMainFilters.Count - 1 do
+  begin
+    if Conditions <> '' then
+      Conditions := Conditions + ' and ';
+    Conditions := Conditions + FMainFilters[Index];
+  end;
+  if FStatement.Where <> nil then
+  begin
+    if Conditions <> '' then
+      Conditions := Conditions + ' and ';
+    Conditions := Conditions + '(' + ConditionOf(FStatement.Where) + ')';
+  end;
+  if Conditions <> '' then
+    Conditions := ' where ' + Conditions;
+  if (FDialect = odMysql) or ((FDialect = odSqlite) and Updating) then
+    Before := Before or MentionsName(Conditions, Own);
+  Prefix := '';
+  if FDialect = odMysql then
+    Prefix := 't0.';
+  Pairs := '';
+  Told := '(select t0.' + Key + ' as set_key';
+  for Index := 0 to Columns.Count - 1 do
+  begin
+    if Index > 0 then
+      Pairs := Pairs + ', ';
+    Pairs := Pairs + Prefix + Columns[Index] + ' = ';
+    if Before and not Directs[Index] then
+    begin
+      Told := Told + ', ' + Values[Index] + ' as set_' + IntToStr(Index);
+      Pairs := Pairs + 'told.set_' + IntToStr(Index);
+    end
+    else
+      Pairs := Pairs + Values[Index];
+  end;
+  { last: on MySQL whoever reads the version has read it by now }
+  if FStatement.Versioned then
+    Pairs := Pairs + ', ' + Prefix + FPlan.Version.Column + ' = t0.' + FPlan.Version.Column + ' + 1';
+  Told := Told + ' from ' + FPlan.Table + ' t0' + Conditions;
+  { a limit, or the database could put this query and the one around it together again }
+  if FDialect = odMysql then
+    Told := Told + ' limit 18446744073709551615';
+  Told := Told + ') told';
+  if Updating then
+  begin
+    Result := 'update ' + FPlan.Table + ' as t0';
+    if not Before then
+      Exit(Result + ' set ' + Pairs + Conditions);
+    if FDialect = odMysql then
+      Exit(Result + ' join ' + Told + ' on told.set_key = t0.' + Key + ' set ' + Pairs);
+    Exit(Result + ' set ' + Pairs + ' from ' + Told + ' where told.set_key = t0.' + Key);
+  end;
+  if FDialect <> odMysql then
+    Exit('delete from ' + FPlan.Table + ' as t0' + Conditions);
+  Result := 'delete t0 from ' + FPlan.Table + ' as t0';
+  if Before then
+    Result := Result + ' join ' + Told + ' on told.set_key = t0.' + Key
+  else
+    Result := Result + Conditions;
+end;
+
+function TOrmHql.Execute: Int;
+var
+  Sql: string;
+begin
+  if FStatement.Action = haSelect then
+    raise OrmFault('hql-not-change', [FTitle]);
+  Sql := ChangeSql();
+  Result := FDao.ExecuteComposed(Sql, FBound);
+end;
+
+procedure TOrmHql.NeedOneForEach(Node: THqlNode; const Sql: string);
+var
+  Index, Step: Int;
+  Named: string;
+begin
+  for Index := 0 to FTables.Count - 1 do
+    if FTables[Index].Many and MentionsName(Sql, FTables[Index].Alias) then
+    begin
+      { it would be one more column of what is distinct, and an object would be there once for each of its values }
+      Named := FTables[Index].Name;
+      if Node.Kind = hnPath then
+      begin
+        Named := Node.Names[0];
+        for Step := 1 to Node.Names.Count - 1 do
+          Named := Named + '.' + Node.Names[Step];
+      end;
+      raise Stop('hql-distinct-order', Node.Position, Named, '');
+    end;
+end;
+
+{ What reads rows is not for an "update" or a "delete". }
+procedure TOrmHql.NeedReading;
+begin
+  if FStatement.Action <> haSelect then
+    raise OrmFault('hql-change', [FTitle]);
+end;
+
 function TOrmHql.Translated(Counting: Boolean): string;
 var
   Index, Named: Int;
@@ -4700,33 +5194,10 @@ var
   Entities, Objects, Wrapped: Boolean;
   Sorted: THqlNode;
 begin
+  NeedReading();
   Extra := '';
   Entities := IsEntityQuery();
-  FTables := TList<THqlTable>.Create();
-  FBound := TList<TOrmBound>.Create();
-  FColumns := TList<THqlPiece>.Create();
-  FNames := TList<String>.Create();
-  FOuter := TList<TList<THqlTable>>.Create();
-  FShare := False;
-  FGroupPrints := nil;
-  FMatchGroups := False;
-  FHasNow := False;
-  FAliases := 1;
-  Main := THqlTable.Create();
-  Main.Alias := 't0';
-  Main.Name := FStatement.Alias;
-  Main.Path := '';
-  Main.Plan := FPlan;
-  Main.Parent := nil;
-  Main.Link := nil;
-  Main.JoinSql := '';
-  Main.Fetched := False;
-  Main.Declared := True;
-  Main.RelatedClass := OrmClassNamed(FPlan.TypeName);
-  FTables.Add(Main);
-  FMainFilters := TList<String>.Create();
-  if FPlan.Where <> '' then
-    FMainFilters.Add(OrmFilterSql(FPlan, 't0.'));
+  Main := StartMain();
   { joins and "where" look at the rows one by one: count, sum and the like have no place there }
   FNoAggregates := True;
   FListFetches := TList<String>.Create();
@@ -4848,6 +5319,7 @@ begin
               One := FColumns[Inner].KeyName;
         if Entities and FStatement.Distinct then
         begin
+          NeedOneForEach(Sorted, Piece.Sql);
           { with distinct a database wants what orders the rows among what is selected }
           Extra := Extra + ', ' + Piece.Sql + ' as ord_' + IntToStr(Index);
           One := 'ord_' + IntToStr(Index);
@@ -4950,7 +5422,10 @@ begin
     Exit;
   FChecking := True;
   try
-    Translated(False);
+    if FStatement.Action = haSelect then
+      Translated(False)
+    else
+      ChangeSql();
   finally
     FChecking := False;
   end;
@@ -4996,6 +5471,7 @@ var
   Sql: string;
   Offset, Limit: Int64;
 begin
+  NeedReading();
   if IsEntityQuery() then
     raise OrmFault('hql-not-values', [FTitle]);
   Sql := Translated(False);
@@ -5010,6 +5486,7 @@ var
   Offset, Limit: Int64;
 begin
   Result := nil;
+  NeedReading();
   if IsEntityQuery() then
     raise OrmFault('hql-not-values', [FTitle]);
   Found := TList<TOrmRow>.Create();
@@ -5829,6 +6306,7 @@ begin
   FAll := TList<TOrmTracked>.Create();
   FCount := 0;
   FFormulaValues := TDictionary<string, TOrmBound>.Create();
+  FLoose := TOrderedDictionary<string, TOrmTracked>.Create();
 end;
 
 procedure TOrmIdentityMap.SetFormulaValue(const Name: string; Kind: TOrmKind; const Value: TOrmValue);
@@ -6034,7 +6512,7 @@ begin
     if Child = nil then
       Exit;
     ChildKey := OrmKeyOf(Child, Related.Key);
-    if (ChildKey = '') or IsNewWithTextKey(Db, Related, ChildKey) then
+    if not IsLoose(Related, Child, ChildKey) and ((ChildKey = '') or IsNewWithTextKey(Db, Related, ChildKey)) then
     begin
       ChildKey := InsertRow(Db, Related, Child);
       Track(Related, Child, ChildKey);
@@ -6053,8 +6531,13 @@ begin
   for Index := 0 to OwnClass.ItemCount(Found.Entity, Link.Nested.LowerName) - 1 do
   begin
     Child := OwnClass.Item(Found.Entity, Link.Nested.LowerName, Index);
-    OrmStore(Child, Match.Prop, OrmKeyValue(Found.Plan.Key.Prop.Kind, Found.Key));
     ChildKey := OrmKeyOf(Child, Related.Key);
+    if IsLoose(Related, Child, ChildKey) then
+    begin
+      After.Add(ChildKey);
+      Continue;
+    end;
+    OrmStore(Child, Match.Prop, OrmKeyValue(Found.Plan.Key.Prop.Kind, Found.Key));
     if (ChildKey = '') or IsNewWithTextKey(Db, Related, ChildKey) then
     begin
       ChildKey := InsertRow(Db, Related, Child);
@@ -6315,7 +6798,96 @@ procedure TOrmIdentityMap.Clear;
 begin
   FAll := TList<TOrmTracked>.Create();
   FByKey := TOrderedDictionary<string, TOrmTracked>.Create();
+  FLoose := TOrderedDictionary<string, TOrmTracked>.Create();
   FCount := 0;
+end;
+
+function TOrmIdentityMap.IsLoose(Plan: TOrmPlan; Entity: TObject; const Key: string): Boolean;
+var
+  Found: TOrmTracked;
+begin
+  Found := nil;
+  Result := (Key <> '') and FLoose.TryGetValue(NameOf(Plan.TypeName, Key), Found) and (Found <> nil) and (Found.Entity = Entity);
+end;
+
+function TOrmIdentityMap.SameTable(Found: TOrmTracked; Plan: TOrmPlan): Boolean;
+begin
+  Result := not Found.Gone and (LowerCase(Found.Plan.Table) = LowerCase(Plan.Table))
+    and (LowerCase(Found.Plan.Database) = LowerCase(Plan.Database));
+end;
+
+function TOrmIdentityMap.LinksPending(Found: TOrmTracked): Boolean;
+var
+  Index, Position: Int;
+  Link: TOrmLink;
+  Related: TOrmPlan;
+  RelatedClass, OwnClass: TOrmClass;
+  Before, After: TList<String>;
+  Child: TObject;
+  ItemKey: string;
+begin
+  Result := False;
+  if Found.Plan.ReadOnly then
+    Exit;
+  OwnClass := OrmClassNamed(Found.Plan.TypeName);
+  for Index := 0 to Found.Plan.Links.Count - 1 do
+  begin
+    Link := Found.Plan.Links[Index];
+    if (Link.Through = '') and (Link.Cascade = '') then
+      Continue;
+    Related := RelatedPlan(Found.Plan, Link, RelatedClass);
+    if not Link.IsList then
+    begin
+      Child := OwnClass.Child(Found.Entity, Link.Nested.LowerName);
+      if (Child <> nil) and (OrmKeyOf(Child, Related.Key) <> OrmKeyOf(Found.Entity, Found.Plan.ColumnOf(Link.By))) then
+        Exit(True);
+      Continue;
+    end;
+    Before := nil;
+    if not Found.Known.TryGetValue(Link.Nested.LowerName, Before) then
+      Continue;
+    After := TList<String>.Create();
+    for Position := 0 to OwnClass.ItemCount(Found.Entity, Link.Nested.LowerName) - 1 do
+    begin
+      ItemKey := OrmKeyOf(OwnClass.Item(Found.Entity, Link.Nested.LowerName, Position), Related.Key);
+      if (ItemKey = '') or (Before.IndexOf(ItemKey) < 0) then
+        Exit(True);
+      After.Add(ItemKey);
+    end;
+    if (Link.Through <> '') or Link.Orphans then
+      for Position := 0 to Before.Count - 1 do
+        if After.IndexOf(Before[Position]) < 0 then
+          Exit(True);
+  end;
+end;
+
+function TOrmIdentityMap.PendingOn(Plan: TOrmPlan): string;
+var
+  Index: Int;
+  Found: TOrmTracked;
+begin
+  Result := '';
+  for Index := 0 to FAll.Count - 1 do
+  begin
+    Found := FAll[Index];
+    if SameTable(Found, Plan) and (Found.Removed or (ChangedColumns(Found).Count > 0) or LinksPending(Found)) then
+      Exit(Found.Plan.TypeName + ' ' + Found.Key);
+  end;
+end;
+
+procedure TOrmIdentityMap.ForgetTable(Plan: TOrmPlan);
+var
+  Index: Int;
+  Found: TOrmTracked;
+begin
+  for Index := 0 to FAll.Count - 1 do
+  begin
+    Found := FAll[Index];
+    if not SameTable(Found, Plan) then
+      Continue;
+    FLoose[NameOf(Found.Plan.TypeName, Found.Key)] := Found;
+    Forget(Found.Plan.TypeName, Found.Key);
+  end;
 end;
 
 function TOrmIdentityMap.Count: Int;

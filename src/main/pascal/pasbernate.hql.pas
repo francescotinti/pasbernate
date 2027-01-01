@@ -4,6 +4,8 @@
     select distinct a from TAuthor a join a.Books b where b.Pages > 100
     select a.Name, count(b), max(b.Pages) as longest from TAuthor a left join a.Books b group by a.Name having count(b) > 0
     select a, count(b) from TAuthor a join TBook b on b.Author = a group by a
+    update TBook b set b.Pages = b.Pages + 1, b.Title = :title where b.Author.Name = 'Calvino'
+    delete from TBook b where b.Pages = 0
 
   This unit only reads the text and builds its tree (HqlParse): it knows nothing of classes,
   tables or databases. Whoever translates the tree into SQL is the DAO (pasbernate.core), which
@@ -115,10 +117,26 @@ type
     Extra: THqlNode;
   end;
 
-  { A query, read. }
+  { What a statement does: it reads, or it changes rows without reading them. }
+  THqlAction = (haSelect, haUpdate, haDelete);
+
+  { One "property = value" of an "update". }
+  THqlAssignment = class
+  public
+    Path: THqlNode;
+    { an hnNull for "= null" }
+    Value: THqlNode;
+  end;
+
+  { A query, read. An "update" has the class, the alias, Assignments and Where; a "delete" the class, the
+    alias and Where. }
   THqlStatement = class
   public
     Source: string;
+    Action: THqlAction;
+    { "update versioned": the version of the rows goes up }
+    Versioned: Boolean;
+    Assignments: TList<THqlAssignment>;
     { what comes after "select" (empty if there is no select), and whether "distinct" was written }
     Selected: TList<THqlSelected>;
     Distinct: Boolean;
@@ -199,6 +217,10 @@ type
     function ParseCharacter: THqlNode;
     function StartsCase: Boolean;
     function OneOf(const Names: array of string): string;
+    function NewStatement(Nested: Boolean): THqlStatement;
+    procedure ParseTarget(Into: THqlStatement);
+    function ParseUpdate: THqlStatement;
+    function ParseDelete: THqlStatement;
     function ParseQuery(Nested: Boolean): THqlStatement;
     procedure ParseSelect(Into: THqlStatement);
     function StartsLimit: Boolean;
@@ -1079,7 +1101,72 @@ begin
   FNext := 0;
   FStatement := nil;
   Tokenize();
-  Result := ParseQuery(False);
+  if AcceptWord('update') then
+    Result := ParseUpdate()
+  else if AcceptWord('delete') then
+    Result := ParseDelete()
+  else
+    Result := ParseQuery(False);
+end;
+
+{ The class whose rows change, and its alias. }
+procedure THqlParser.ParseTarget(Into: THqlStatement);
+begin
+  if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
+    raise Stopped(OrmFaultText('hql-word-class', ['']));
+  Into.ClassPosition := Peek().Position;
+  Into.EntityName := Take().Text;
+  if AcceptWord('as') then
+  begin
+    if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
+      raise Stopped(OrmFaultText('hql-word-alias', ['']));
+    Into.Alias := Take().Lower;
+  end
+  else if (Peek().Kind = htWord) and not IsReserved(Peek().Lower) and not ((Into.Action = haUpdate) and IsWord('set')) then
+    Into.Alias := Take().Lower;
+end;
+
+{ After "update": "[versioned] Class [[as] alias] set path = value, … [where condition]". }
+function THqlParser.ParseUpdate: THqlStatement;
+var
+  Item: THqlAssignment;
+begin
+  Result := NewStatement(False);
+  Result.Action := haUpdate;
+  { a word of the language only when a class follows }
+  Result.Versioned := IsWord('versioned') and (FTokens[FNext + 1].Kind = htWord) and not IsWordAfter('set') and not IsWordAfter('as');
+  if Result.Versioned then
+    Take();
+  ParseTarget(Result);
+  NeedWord('set');
+  repeat
+    Item := THqlAssignment.Create();
+    if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
+      raise Stopped(OrmFaultText('hql-word-name', ['']));
+    Item.Path := ParsePrimary();
+    if Item.Path.Kind <> hnPath then
+      raise StoppedAt(Item.Path.Position, OrmFaultText('hql-word-name', ['']), '«' + Item.Path.Text + '»');
+    NeedSymbol('=');
+    Item.Value := ParseValue();
+    Result.Assignments.Add(Item);
+  until not AcceptSymbol(',');
+  if AcceptWord('where') then
+    Result.Where := ParseOr();
+  if Peek().Kind <> htEnd then
+    raise Stopped(OrmFaultText('hql-word-end', ['']));
+end;
+
+{ After "delete": "[from] Class [[as] alias] [where condition]". }
+function THqlParser.ParseDelete: THqlStatement;
+begin
+  Result := NewStatement(False);
+  Result.Action := haDelete;
+  AcceptWord('from');
+  ParseTarget(Result);
+  if AcceptWord('where') then
+    Result.Where := ParseOr();
+  if Peek().Kind <> htEnd then
+    raise Stopped(OrmFaultText('hql-word-end', ['']));
 end;
 
 { "select …": at the start, or after everything but the order, as HQL allows. }
@@ -1179,13 +1266,13 @@ begin
     Result.Extra := ParseOr();
 end;
 
-{ A query: the whole text, or (Nested) one between parentheses inside another. A nested one gives
-  no objects and is not ordered: no "fetch", no "order by"; it stops at its closing parenthesis. }
-function THqlParser.ParseQuery(Nested: Boolean): THqlStatement;
-var
-  Item: THqlOrder;
+{ A statement with nothing in it; a nested one shares the parameters of the one it is in. }
+function THqlParser.NewStatement(Nested: Boolean): THqlStatement;
 begin
   Result := THqlStatement.Create();
+  Result.Action := haSelect;
+  Result.Versioned := False;
+  Result.Assignments := TList<THqlAssignment>.Create();
   Result.CheckedFor := 0;
   Result.Source := FSource;
   Result.Alias := '';
@@ -1205,6 +1292,15 @@ begin
   Result.Groups := TList<THqlNode>.Create();
   Result.Having := nil;
   Result.Joins := TList<THqlJoin>.Create();
+end;
+
+{ A query: the whole text, or (Nested) one between parentheses inside another. A nested one gives
+  no objects and is not ordered: no "fetch", no "order by"; it stops at its closing parenthesis. }
+function THqlParser.ParseQuery(Nested: Boolean): THqlStatement;
+var
+  Item: THqlOrder;
+begin
+  Result := NewStatement(Nested);
   if AcceptWord('select') then
     ParseSelect(Result);
   NeedWord('from');
