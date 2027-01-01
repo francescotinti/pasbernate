@@ -192,6 +192,9 @@ initialization
   GEnglish.Add('hql-word-quote', 'the closing quote');
   GEnglish.Add('hql-word-param', 'the name of a parameter');
   GEnglish.Add('hql-word-query', 'a word of the query');
+  GEnglish.Add('hql-word-comment', 'the end of the comment («*/»)');
+  GEnglish.Add('hql-word-escape', 'a text between quotes or a parameter');
+  GEnglish.Add('hql-word-rows', 'a whole number or a parameter');
   GEnglish.Add('hql-word-value', 'a value (a property, a number, a text, a parameter)');
   GEnglish.Add('hql-word-name', 'the name of a property');
   GEnglish.Add('hql-word-class', 'the name of a class');
@@ -215,6 +218,7 @@ initialization
   GEnglish.Add('hql-alias-twice', 'query, column %1: the alias «%2» is already taken');
   GEnglish.Add('hql-join-value', 'query, column %1: «%2» is not a linked object or a list: it cannot be joined');
   GEnglish.Add('hql-fetch-list', 'query, column %1: the list «%2» is fetched only from the class of the query, and without «with»');
+  GEnglish.Add('hql-fetch-with', 'query, column %1: «join fetch» of «%2» takes no condition: it would leave empty a link that is there (write it in «where»)');
   GEnglish.Add('hql-fetch-parent', 'query, column %1: «join fetch» starts from the class of the query or from an object fetched before');
   GEnglish.Add('hql-with-path', 'query, column %1: the condition after «with» names only properties of the classes already joined');
   GEnglish.Add('hql-not-list', 'query, column %1: a list is expected here (alias.List)');
@@ -230,6 +234,7 @@ initialization
   GEnglish.Add('where-filter', '%1: the fixed filter «%2»: %3');
   GEnglish.Add('where-own', 'a fixed filter looks only at the properties of its own class, not through a link');
   GEnglish.Add('where-value', 'in a fixed filter a value is a whole number, true or false: anything else is a parameter (:name), given once for the unit of work');
+  GEnglish.Add('where-refused', 'there is no place for «%1» in a fixed filter');
   GEnglish.Add('formula-param', 'formula: the parameter «%1» has no value (it is given once for the unit of work: FormulaInteger, FormulaText, FormulaDate)');
   GEnglish.Add('formula-not-stored', '%1: «%2» is computed (Formula): it cannot be the key or the column of a link');
   GEnglish.Add('length-not-text', '%1: the property «%2» has a length, but its column is not a text');
@@ -244,6 +249,9 @@ initialization
   GEnglish.Add('schema-not-entity', 'schema: «%1» is not a mapped class (nobody describes it, or it declares no table)');
   GEnglish.Add('schema-two-types', 'schema: the column %2 of the table %1 is %3 for one class and %4 for another');
   GEnglish.Add('hql-param-unknown', 'the query has no parameter «:%1»');
+  GEnglish.Add('hql-list-param', 'query, column %1: the parameter «:%2» is a list: it goes only after «in»');
+  GEnglish.Add('hql-escape', 'query, column %1: after «escape» goes one character, and with «ilike» not a letter');
+  GEnglish.Add('hql-order-position', 'query, column %1: «order by %2»: a number here is the position, from 1, of what is selected');
   GEnglish.Add('hql-param-missing', 'the parameter «:%1» of the query has no value');
   GEnglish.Add('hql-kind-text', 'a text');
   GEnglish.Add('hql-kind-integer', 'an integer');

@@ -21,9 +21,12 @@ type
   THqlNodeKind = (
     { values }
     hnPath, hnInteger, hnFloat, hnText, hnBoolean, hnNull, hnParam, hnFunction, hnAggregate, hnNegate, hnArithmetic,
-    hnSubquery, hnQuantified,
+    hnConcat, hnSubquery, hnQuantified,
     { conditions }
-    hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsEmpty, hnAnd, hnOr, hnNot, hnExists, hnMember);
+    hnCompare, hnLike, hnIn, hnBetween, hnIsNull, hnIsTrue, hnIsEmpty, hnAnd, hnOr, hnNot, hnExists, hnMember);
+
+  { Where the rows with no value go in an "order by": as the database does, or as it was written. }
+  THqlNulls = (hoNullsAsDatabase, hoNullsFirst, hoNullsLast);
 
   THqlStatement = class;
 
@@ -33,16 +36,19 @@ type
     hnBoolean     IntValue (0, 1)   hnParam  Text (the name, lowercase)
     hnFunction    Text (the name, lowercase), Children (the arguments)
     hnAggregate   Text (count, sum, min, max, avg), Children[0] (none for count of all), Distinct
-    hnNegate      Children[0]
-    hnArithmetic  Text (+ - * /), Children[0], Children[1]
+    hnNegate      Text (+ -), Children[0]
+    hnArithmetic  Text (+ - * / %), Children[0], Children[1]
+    hnConcat      Children[0], Children[1] (two texts joined: ||)
     hnCompare     Text (= <> < <= > >=), Children[0], Children[1]
-    hnLike        Children[0], Children[1], Negated
+    hnLike        Text (like, ilike), Children[0], Children[1], Children[2] if there is an "escape", Negated
     hnSubquery    Sub (a query between parentheses, used as a value)
     hnQuantified  Sub, Text (all, any): every row or some row of the query, at the right of a comparison
     hnExists      Sub
-    hnIn          Children[0] and then the values of the list (or one hnSubquery), Negated
+    hnIn          Children[0] and then the values of the list (none, or one hnSubquery), Negated; an hnParam
+                  among them can be a list of values, known only when the query is run
     hnBetween     Children[0], Children[1] (low), Children[2] (high), Negated
     hnIsNull      Children[0], Negated
+    hnIsTrue      Children[0], IntValue (1: is true, 0: is false), Negated
     hnIsEmpty     Children[0] (the path of a list), Negated
     hnMember      Children[0] (an object or its key), Children[1] (the path of a list), Negated
     hnAnd, hnOr   Children[0], Children[1]       hnNot  Children[0] }
@@ -68,16 +74,17 @@ type
   public
     Value: THqlNode;
     Descending: Boolean;
+    Nulls: THqlNulls;
   end;
 
-  { One thing selected: a value and, after "as", its name (lowercase; '' if none). }
+  { One thing selected: a value and its name, with or without "as" (lowercase; '' if none). }
   THqlSelected = class
   public
     Value: THqlNode;
     Name: string;
   end;
 
-  { A join written in the query: "[inner | left [outer]] join [fetch] path [[as] alias] [with condition]". }
+  { A join written in the query: "[inner | left [outer]] join [fetch] path [[as] alias] [with | on condition]". }
   THqlJoin = class
   public
     Position: Int;
@@ -111,6 +118,8 @@ type
     { nil if there is no "where" }
     Where: THqlNode;
     Orders: TList<THqlOrder>;
+    { "limit" and "offset": an hnInteger or an hnParam; nil if they are not there }
+    Limit, Offset: THqlNode;
     { the names of the parameters, lowercase, each once, in order of appearance; a subquery shares
       the list of the query it is in }
     Params: TList<String>;
@@ -165,11 +174,17 @@ type
     function ParseAnd: THqlNode;
     function ParseNot: THqlNode;
     function ParseComparison: THqlNode;
+    function ParseValue: THqlNode;
     function ParseSum: THqlNode;
     function ParseProduct: THqlNode;
     function ParseUnary: THqlNode;
     function ParsePrimary: THqlNode;
     function ParseQuery(Nested: Boolean): THqlStatement;
+    procedure ParseSelect(Into: THqlStatement);
+    function StartsLimit: Boolean;
+    function StartsAlias: Boolean;
+    function StartsJoinCondition: Boolean;
+    function ParseRowNumber: THqlNode;
     function StartsQuery: Boolean;
     function ParseSubquery(NodeKind: THqlNodeKind; At: Int): THqlNode;
   public
@@ -193,7 +208,7 @@ end;
 function THqlNode.IsCondition: Boolean;
 begin
   Result := (Kind = hnCompare) or (Kind = hnLike) or (Kind = hnIn) or (Kind = hnBetween) or (Kind = hnIsNull)
-    or (Kind = hnIsEmpty) or (Kind = hnAnd) or (Kind = hnOr) or (Kind = hnNot) or (Kind = hnExists) or (Kind = hnMember);
+    or (Kind = hnIsTrue) or (Kind = hnIsEmpty) or (Kind = hnAnd) or (Kind = hnOr) or (Kind = hnNot) or (Kind = hnExists) or (Kind = hnMember);
 end;
 
 function IsLetter(Sign: Byte): Boolean;
@@ -259,6 +274,17 @@ begin
       Continue;
     end;
     Start := Index;
+    if Copy(FSource, Index, 2) = '/*' then
+    begin
+      (* a comment: it ends at the first closing sign, and counts as a space *)
+      Index := Index + 2;
+      while (Index < Length(FSource)) and (Copy(FSource, Index, 2) <> '*/') do
+        Index := Index + 1;
+      if Index >= Length(FSource) then
+        raise StoppedAt(Start, OrmFaultText('hql-word-comment', ['']), OrmFaultText('hql-word-end', ['']));
+      Index := Index + 2;
+      Continue;
+    end;
     if IsLetter(Sign) then
     begin
       while (Index < Length(FSource)) and (IsLetter(FSource[Index]) or IsDigit(FSource[Index])) do
@@ -332,13 +358,13 @@ begin
     else
     begin
       Two := Copy(FSource, Index, 2);
-      if (Two = '<>') or (Two = '!=') or (Two = '<=') or (Two = '>=') then
+      if (Two = '<>') or (Two = '!=') or (Two = '<=') or (Two = '>=') or (Two = '||') then
       begin
         Add(htSymbol, Two);
         Index := Index + 2;
       end
       else if (Sign = '(') or (Sign = ')') or (Sign = ',') or (Sign = '.') or (Sign = '=') or (Sign = '<') or (Sign = '>')
-        or (Sign = '+') or (Sign = '-') or (Sign = '*') or (Sign = '/') then
+        or (Sign = '+') or (Sign = '-') or (Sign = '*') or (Sign = '/') or (Sign = '%') then
       begin
         Add(htSymbol, Copy(FSource, Index, 1));
         Index := Index + 1;
@@ -409,13 +435,57 @@ begin
     raise Stopped('«' + Symbol + '»');
 end;
 
-{ The words that cannot be an alias: after the class, one of these starts the next part. }
+{ The words that cannot be an alias: after the class, one of these starts the next part. The words of
+  the language that came later (on, limit, offset, nulls, escape, ilike) are not among them: they are
+  told from a name by what follows (StartsLimit, StartsJoinCondition) or by where they are. }
 function THqlParser.IsReserved(const Lower: string): Boolean;
 begin
   Result := (Lower = 'where') or (Lower = 'order') or (Lower = 'group') or (Lower = 'having') or (Lower = 'join')
     or (Lower = 'inner') or (Lower = 'left') or (Lower = 'right') or (Lower = 'full') or (Lower = 'fetch')
     or (Lower = 'with') or (Lower = 'as') or (Lower = 'from') or (Lower = 'select') or (Lower = 'and') or (Lower = 'or')
     or (Lower = 'not');
+end;
+
+{ "limit" and "offset" are the clause when a number or a parameter follows, which an alias never has. }
+function THqlParser.StartsLimit: Boolean;
+begin
+  Result := (IsWord('limit') or IsWord('offset')) and (FNext + 1 < FTokens.Count)
+    and ((FTokens[FNext + 1].Kind = htInteger) or (FTokens[FNext + 1].Kind = htParam));
+end;
+
+{ A name given with no "as". }
+function THqlParser.StartsAlias: Boolean;
+begin
+  Result := (Peek().Kind = htWord) and not IsReserved(Peek().Lower) and not StartsLimit();
+end;
+
+{ "on" after the path of a join: it opens the condition, unless what follows cannot be the start of one
+  ("join b.Author on where on.Rating > 4": there it is the alias). }
+function THqlParser.StartsJoinCondition: Boolean;
+var
+  After: THqlToken;
+begin
+  Result := False;
+  if not IsWord('on') then
+    Exit;
+  After := FTokens[FNext + 1];
+  case After.Kind of
+    htEnd: Result := False;
+    htSymbol: Result := (After.Text = '(') or (After.Text = '-') or (After.Text = '+');
+    htWord:
+      begin
+        Result := not IsReserved(After.Lower) or (After.Lower = 'not');
+        { "on on a.Rating > 4": the alias, then the condition; "on on.Rating > 4": the condition }
+        if (After.Lower = 'on') and (FNext + 2 < FTokens.Count) and (FTokens[FNext + 2].Text <> '.') then
+          Result := False;
+        { "on limit 10": the alias, then the clause }
+        if ((After.Lower = 'limit') or (After.Lower = 'offset')) and (FNext + 2 < FTokens.Count)
+            and ((FTokens[FNext + 2].Kind = htInteger) or (FTokens[FNext + 2].Kind = htParam)) then
+          Result := False;
+      end;
+  else
+    Result := True;
+  end;
 end;
 
 function THqlParser.Pair(NodeKind: THqlNodeKind; At: Int; Left, Right: THqlNode): THqlNode;
@@ -471,7 +541,7 @@ var
   Symbol: string;
   Negated: Boolean;
 begin
-  Left := ParseSum();
+  Left := ParseValue();
   Result := Left;
   At := Peek().Position;
   if Peek().Kind = htSymbol then
@@ -497,7 +567,7 @@ begin
         Result := Pair(hnCompare, At, Left, Right);
       end
       else
-        Result := Pair(hnCompare, At, Left, ParseSum());
+        Result := Pair(hnCompare, At, Left, ParseValue());
       if Symbol = '!=' then
         Symbol := '<>';
       Result.Text := Symbol;
@@ -512,25 +582,38 @@ begin
     Result.Negated := AcceptWord('not');
     if AcceptWord('empty') then
       Result.Kind := hnIsEmpty
+    else if IsWord('true') or IsWord('false') then
+    begin
+      Result.Kind := hnIsTrue;
+      Result.IntValue := Ord(Take().Lower = 'true');
+    end
     else
       NeedWord('null');
     Exit;
   end;
-  Negated := IsWord('not') and (IsWordAfter('like') or IsWordAfter('in') or IsWordAfter('between') or IsWordAfter('member'));
+  Negated := IsWord('not') and (IsWordAfter('like') or IsWordAfter('ilike') or IsWordAfter('in') or IsWordAfter('between') or IsWordAfter('member'));
   if Negated then
     Take();
   if AcceptWord('member') then
   begin
     { x member of a.Books: x is one of the items of the list }
     AcceptWord('of');
-    Result := Pair(hnMember, At, Left, ParseSum());
+    Result := Pair(hnMember, At, Left, ParseValue());
     Result.Negated := Negated;
     Exit;
   end;
-  if AcceptWord('like') then
+  if IsWord('like') or IsWord('ilike') then
   begin
-    Result := Pair(hnLike, At, Left, ParseSum());
+    Symbol := Take().Lower;
+    Result := Pair(hnLike, At, Left, ParseValue());
+    Result.Text := Symbol;
     Result.Negated := Negated;
+    if AcceptWord('escape') then
+    begin
+      if (Peek().Kind <> htText) and (Peek().Kind <> htParam) then
+        raise Stopped(OrmFaultText('hql-word-escape', ['']));
+      Result.Children.Add(ParsePrimary());
+    end;
   end
   else if AcceptWord('in') then
   begin
@@ -542,20 +625,29 @@ begin
       { x in elements(a.Books): the same as member of }
       Take();
       Take();
-      Result := Pair(hnMember, At, Left, ParseSum());
+      Result := Pair(hnMember, At, Left, ParseValue());
       Result.Negated := Negated;
       NeedSymbol(')');
       Exit;
     end;
+    if Peek().Kind = htParam then
+    begin
+      { in :ids: the parameter is the list }
+      Result.Children.Add(ParsePrimary());
+      Exit;
+    end;
     NeedSymbol('(');
+    { in (): a list with nothing in it }
+    if AcceptSymbol(')') then
+      Exit;
     if StartsQuery() then
       { in (select …): the values are the rows of a subquery }
       Result.Children.Add(ParseSubquery(hnSubquery, Peek().Position))
     else
     begin
-      Result.Children.Add(ParseSum());
+      Result.Children.Add(ParseValue());
       while AcceptSymbol(',') do
-        Result.Children.Add(ParseSum());
+        Result.Children.Add(ParseValue());
     end;
     NeedSymbol(')');
   end
@@ -564,9 +656,22 @@ begin
     Result := THqlNode.Create(hnBetween, At);
     Result.Negated := Negated;
     Result.Children.Add(Left);
-    Result.Children.Add(ParseSum());
+    Result.Children.Add(ParseValue());
     NeedWord('and');
-    Result.Children.Add(ParseSum());
+    Result.Children.Add(ParseValue());
+  end;
+end;
+
+{ A value: "||" joins texts, and binds less than + and - (as in HQL). }
+function THqlParser.ParseValue: THqlNode;
+var
+  At: Int;
+begin
+  Result := ParseSum();
+  while IsSymbol('||') do
+  begin
+    At := Take().Position;
+    Result := Pair(hnConcat, At, Result, ParseSum());
   end;
 end;
 
@@ -591,7 +696,7 @@ var
   Symbol: string;
 begin
   Result := ParseUnary();
-  while IsSymbol('*') or IsSymbol('/') do
+  while IsSymbol('*') or IsSymbol('/') or IsSymbol('%') do
   begin
     At := Peek().Position;
     Symbol := Take().Text;
@@ -604,6 +709,15 @@ function THqlParser.ParseUnary: THqlNode;
 var
   At: Int;
 begin
+  if IsSymbol('+') then
+  begin
+    { +x is x, which must be a number }
+    At := Take().Position;
+    Result := THqlNode.Create(hnNegate, At);
+    Result.Text := '+';
+    Result.Children.Add(ParseUnary());
+    Exit;
+  end;
   if IsSymbol('-') then
   begin
     At := Take().Position;
@@ -616,6 +730,7 @@ begin
     begin
       Result := Pair(hnNegate, At, Result, nil);
       Result.Children.Delete(1);
+      Result.Text := '-';
     end;
     Result.Position := At;
     Exit;
@@ -671,7 +786,7 @@ begin
           Take();
           Take();
           Result := THqlNode.Create(hnIsEmpty, Token.Position);
-          Result.Children.Add(ParseSum());
+          Result.Children.Add(ParseValue());
           Result.Negated := True;
           NeedSymbol(')');
         end
@@ -694,7 +809,7 @@ begin
           else
           begin
             Result.Distinct := AcceptWord('distinct');
-            Result.Children.Add(ParseSum());
+            Result.Children.Add(ParseValue());
           end;
           NeedSymbol(')');
         end
@@ -705,9 +820,9 @@ begin
           Result.Text := Token.Lower;
           if not IsSymbol(')') then
           begin
-            Result.Children.Add(ParseSum());
+            Result.Children.Add(ParseValue());
             while AcceptSymbol(',') do
-              Result.Children.Add(ParseSum());
+              Result.Children.Add(ParseValue());
           end;
           NeedSymbol(')');
         end
@@ -765,13 +880,42 @@ begin
   Result := ParseQuery(False);
 end;
 
+{ "select …": at the start, or after everything but the order, as HQL allows. }
+procedure THqlParser.ParseSelect(Into: THqlStatement);
+var
+  Chosen: THqlSelected;
+begin
+  Into.Distinct := AcceptWord('distinct');
+  repeat
+    Chosen := THqlSelected.Create();
+    Chosen.Value := ParseValue();
+    Chosen.Name := '';
+    if AcceptWord('as') then
+    begin
+      if Peek().Kind <> htWord then
+        raise Stopped(OrmFaultText('hql-word-alias', ['']));
+      Chosen.Name := Take().Lower;
+    end
+    else if StartsAlias() then
+      Chosen.Name := Take().Lower;
+    Into.Selected.Add(Chosen);
+  until not AcceptSymbol(',');
+end;
+
+{ What follows "limit" and "offset". }
+function THqlParser.ParseRowNumber: THqlNode;
+begin
+  if (Peek().Kind <> htInteger) and (Peek().Kind <> htParam) then
+    raise Stopped(OrmFaultText('hql-word-rows', ['']));
+  Result := ParsePrimary();
+end;
+
 { A query: the whole text, or (Nested) one between parentheses inside another. A nested one gives
   no objects and is not ordered: no "fetch", no "order by"; it stops at its closing parenthesis. }
 function THqlParser.ParseQuery(Nested: Boolean): THqlStatement;
 var
   Item: THqlOrder;
   Joined: THqlJoin;
-  Chosen: THqlSelected;
 begin
   Result := THqlStatement.Create();
   Result.CheckedFor := 0;
@@ -779,6 +923,8 @@ begin
   Result.Alias := '';
   Result.Where := nil;
   Result.Orders := TList<THqlOrder>.Create();
+  Result.Limit := nil;
+  Result.Offset := nil;
   if Nested then
     Result.Params := FStatement.Params
   else
@@ -792,21 +938,7 @@ begin
   Result.Having := nil;
   Result.Joins := TList<THqlJoin>.Create();
   if AcceptWord('select') then
-  begin
-    Result.Distinct := AcceptWord('distinct');
-    repeat
-      Chosen := THqlSelected.Create();
-      Chosen.Value := ParseSum();
-      Chosen.Name := '';
-      if AcceptWord('as') then
-      begin
-        if Peek().Kind <> htWord then
-          raise Stopped(OrmFaultText('hql-word-alias', ['']));
-        Chosen.Name := Take().Lower;
-      end;
-      Result.Selected.Add(Chosen);
-    until not AcceptSymbol(',');
-  end;
+    ParseSelect(Result);
   NeedWord('from');
   if (Peek().Kind <> htWord) or IsReserved(Peek().Lower) then
     raise Stopped(OrmFaultText('hql-word-class', ['']));
@@ -818,7 +950,7 @@ begin
       raise Stopped(OrmFaultText('hql-word-alias', ['']));
     Result.Alias := Take().Lower;
   end
-  else if (Peek().Kind = htWord) and not IsReserved(Peek().Lower) then
+  else if StartsAlias() then
     Result.Alias := Take().Lower;
   while IsWord('join') or IsWord('inner') or IsWord('left') do
   begin
@@ -851,12 +983,12 @@ begin
       Joined.AliasPosition := Peek().Position;
       Joined.Alias := Take().Lower;
     end
-    else if (Peek().Kind = htWord) and not IsReserved(Peek().Lower) then
+    else if StartsAlias() and not StartsJoinCondition() then
     begin
       Joined.AliasPosition := Peek().Position;
       Joined.Alias := Take().Lower;
     end;
-    if AcceptWord('with') then
+    if AcceptWord('with') or AcceptWord('on') then
       Joined.Extra := ParseOr();
     Result.Joins.Add(Joined);
   end;
@@ -866,11 +998,13 @@ begin
   begin
     NeedWord('by');
     repeat
-      Result.Groups.Add(ParseSum());
+      Result.Groups.Add(ParseValue());
     until not AcceptSymbol(',');
   end;
   if AcceptWord('having') then
     Result.Having := ParseOr();
+  if (Result.Selected.Count = 0) and AcceptWord('select') then
+    ParseSelect(Result);
   if Nested then
     Exit;
   if AcceptWord('order') then
@@ -878,14 +1012,33 @@ begin
     NeedWord('by');
     repeat
       Item := THqlOrder.Create();
-      Item.Value := ParseSum();
+      Item.Value := ParseValue();
       Item.Descending := False;
+      Item.Nulls := hoNullsAsDatabase;
       if AcceptWord('desc') then
         Item.Descending := True
       else
         AcceptWord('asc');
+      if AcceptWord('nulls') then
+        if AcceptWord('first') then
+          Item.Nulls := hoNullsFirst
+        else
+        begin
+          if not IsWord('last') then
+            raise Stopped('«first», «last»');
+          Take();
+          Item.Nulls := hoNullsLast;
+        end;
       Result.Orders.Add(Item);
     until not AcceptSymbol(',');
+  end;
+  if AcceptWord('limit') then
+    Result.Limit := ParseRowNumber();
+  if AcceptWord('offset') then
+  begin
+    Result.Offset := ParseRowNumber();
+    if not AcceptWord('rows') then
+      AcceptWord('row');
   end;
   if Peek().Kind <> htEnd then
     raise Stopped(OrmFaultText('hql-word-end', ['']));

@@ -204,6 +204,12 @@ type
     Param, What: string;
     Kind: TOrmKind;
     Value: TOrmValue;
+    { a parameter of a written query given with SetNull; or a list of values, of numbers or of texts
+      (the one that is not nil) }
+    IsNull: Boolean;
+    Integers: TList<Int>;
+    Texts: TList<String>;
+    function IsList: Boolean;
   end;
 
   { A linked object a query goes through: its table is joined (left join) under an alias. }
@@ -629,6 +635,8 @@ type
     Column: TOrmColumn;
     IsValue: Boolean;
     Value: TOrmValue;
+    { a value that is NULL (SetNull): it goes with any type }
+    IsNull: Boolean;
     Position: Int;
     { for an object compared by its key (b.Author = a): its class and its table }
     EntityName, EntityTable: string;
@@ -639,11 +647,13 @@ type
     a name the query does not have is an error.
 
     What the language has: "[select [distinct] alias] from Class [as] [alias]", joins
-    ("[inner | left] join [fetch] alias.Link [[as] alias] [with condition]": a linked object or
+    ("[inner | left] join [fetch] alias.Link [[as] alias] [with | on condition]": a linked object or
     a list, many to many too), "is [not] empty" and size() on a list, "select" of values with
-    count, sum, min, max, avg, "group by" and "having" (read with Rows), "where" with = <> != < <= > >=, [not] like,
-    [not] in (…), [not] between … and …, is [not] null, and, or, not, parentheses, + - * /,
-    the functions lower, upper, trim, length, coalesce; "order by" with asc and desc; a query between
+    count, sum, min, max, avg, "group by" and "having" (read with Rows), "where" with = <> != < <= > >=,
+    [not] like and ilike with "escape", [not] in (…) and in :list, [not] between … and …, is [not] null,
+    a Boolean alone, is [not] true and false, and, or, not, parentheses, + - * / %, ||,
+    the functions lower, upper, trim, length, coalesce; "order by" with asc, desc, nulls first and nulls
+    last, or the position of what is selected; "limit" and "offset"; comments; a query between
     parentheses in a condition ("x in (select …)", "exists (…)", "x = (select max(…) …)"), which can
     name the aliases of the query around it. A path with
     dots goes through linked objects (b.Author.Name): the linked table is joined with a left
@@ -658,6 +668,7 @@ type
     FStatement: THqlStatement;
     FDialect: TOrmDialect;
     FValues: TList<TOrmBound>;
+    { given by SetFirst and SetMax; -1: not given, what the text says counts }
     FFirst, FMax: Int64;
     { while translating }
     FTables: TList<THqlTable>;
@@ -685,6 +696,7 @@ type
     function IsEntityQuery: Boolean;
     function Stop(const Fault: string; At: Int; const First, Second: string): EOrmMapping;
     function KindWord(Kind: TOrmKind): string;
+    function Given(const Name: string): TOrmBound;
     function Put(const Name: string; Kind: TOrmKind; const Value: TOrmValue): TOrmHql;
     function TableFor(Parent: THqlTable; Link: TOrmLink): THqlTable;
     { The table a path starts from, and the index of the first name to resolve in it. }
@@ -704,6 +716,20 @@ type
     procedure NeedTogether(Left, Right: THqlPiece);
     function IsNumber(Piece: THqlPiece): Boolean;
     function ConditionOf(Node: THqlNode): string;
+    { A Boolean as a condition: "value = true". }
+    function TruthOf(Node: THqlNode): string;
+    { "is [not] true", "is [not] false": never unknown. }
+    function IsTrueOf(Node: THqlNode): string;
+    function InListOf(Node: THqlNode): string;
+    function EscapeOf(Node: THqlNode; IgnoreCase: Boolean): string;
+    { What is not known before the query is run: a parameter while only names and types are checked. }
+    function IsOpen(Piece: THqlPiece): Boolean;
+    { One item of "order by", with its direction and the place of the rows with no value. Again: the
+      same value written a second time, for a database that has no "nulls first". }
+    function OrderedBy(Order: THqlOrder; const Sql, Again: string): string;
+    { How many rows to skip and to take: SetFirst and SetMax, or what the text says; -1 no limit. }
+    function RowNumberOf(Node: THqlNode; Asked: Int64; const Clause: string): Int64;
+    procedure RowsWanted(out Offset, Limit: Int64);
     function NewAlias: string;
     function SubqueryOf(Sub: THqlStatement; At: Int; Existing: Boolean; out Selected: THqlPiece): string;
     function Translated(Counting: Boolean): string;
@@ -723,7 +749,14 @@ type
     function SetTime(const Name: string; const Value: TTime): TOrmHql;
     function SetDateTime(const Name: string; const Value: TDateTime): TOrmHql;
     function SetInstant(const Name: string; const Value: TInstant): TOrmHql;
-    { Paging, as Hibernate's setFirstResult and setMaxResults: how many rows to skip, how many to take. }
+    { NULL, whatever the type: no comparison with it is true, ":name is null" is. }
+    function SetNull(const Name: string): TOrmHql;
+    { A list of values, for "in :name" and "in (:name)" only (Hibernate's setParameterList). The values
+      are copied. An empty list: "in" is false for every row, "not in" is true. }
+    function SetIntegers(const Name: string; Values: TList<Int>): TOrmHql;
+    function SetTexts(const Name: string; Values: TList<String>): TOrmHql;
+    { Paging, as Hibernate's setFirstResult and setMaxResults: how many rows to skip, how many to take.
+      Each one takes the place of the "offset" or the "limit" written in the text. }
     function SetFirst(Offset: Int64): TOrmHql;
     function SetMax(Limit: Int64): TOrmHql;
     { Names, types and literals are checked without running anything: the parameters need no
@@ -2339,6 +2372,20 @@ end;
 
 { ---- a query written as text ---- }
 
+function TOrmBound.IsList: Boolean;
+begin
+  Result := (Integers <> nil) or (Texts <> nil);
+end;
+
+{ A condition that does not depend on the row. }
+function Always(Holds: Boolean): string;
+begin
+  if Holds then
+    Result := '1 = 1'
+  else
+    Result := '1 = 0';
+end;
+
 constructor TOrmHql.Create(Dao: TOrmDao; Statement: THqlStatement; Dialect: TOrmDialect);
 begin
   FDao := Dao;
@@ -2347,7 +2394,7 @@ begin
   FStatement := Statement;
   FDialect := Dialect;
   FValues := TList<TOrmBound>.Create();
-  FFirst := 0;
+  FFirst := -1;
   FMax := -1;
   FChecking := False;
   FFilter := False;
@@ -2361,7 +2408,7 @@ begin
   FStatement := Statement;
   FDialect := odSqlite;
   FValues := TList<TOrmBound>.Create();
-  FFirst := 0;
+  FFirst := -1;
   FMax := -1;
   FChecking := False;
   FFilter := False;
@@ -2388,9 +2435,19 @@ begin
   end;
 end;
 
-function TOrmHql.Put(const Name: string; Kind: TOrmKind; const Value: TOrmValue): TOrmHql;
+{ The value given to a parameter (its name in lowercase), or nil. }
+function TOrmHql.Given(const Name: string): TOrmBound;
 var
   Index: Int;
+begin
+  Result := nil;
+  for Index := 0 to FValues.Count - 1 do
+    if FValues[Index].Param = Name then
+      Result := FValues[Index];
+end;
+
+function TOrmHql.Put(const Name: string; Kind: TOrmKind; const Value: TOrmValue): TOrmHql;
+var
   Item: TOrmBound;
   Lower: string;
 begin
@@ -2398,10 +2455,7 @@ begin
   Lower := LowerCase(Name);
   if FStatement.Params.IndexOf(Lower) < 0 then
     raise OrmFault('hql-param-unknown', [Name]);
-  Item := nil;
-  for Index := 0 to FValues.Count - 1 do
-    if FValues[Index].Param = Lower then
-      Item := FValues[Index];
+  Item := Given(Lower);
   if Item = nil then
   begin
     Item := TOrmBound.Create();
@@ -2411,6 +2465,39 @@ begin
   end;
   Item.Kind := Kind;
   Item.Value := Value;
+  Item.IsNull := False;
+  Item.Integers := nil;
+  Item.Texts := nil;
+end;
+
+function TOrmHql.SetNull(const Name: string): TOrmHql;
+begin
+  Result := Put(Name, okOther, OrmInteger(0));
+  Given(LowerCase(Name)).IsNull := True;
+end;
+
+function TOrmHql.SetIntegers(const Name: string; Values: TList<Int>): TOrmHql;
+var
+  Index: Int;
+  Copied: TList<Int>;
+begin
+  Copied := TList<Int>.Create();
+  for Index := 0 to Values.Count - 1 do
+    Copied.Add(Values[Index]);
+  Result := Put(Name, okInteger, OrmInteger(0));
+  Given(LowerCase(Name)).Integers := Copied;
+end;
+
+function TOrmHql.SetTexts(const Name: string; Values: TList<String>): TOrmHql;
+var
+  Index: Int;
+  Copied: TList<String>;
+begin
+  Copied := TList<String>.Create();
+  for Index := 0 to Values.Count - 1 do
+    Copied.Add(Values[Index]);
+  Result := Put(Name, okText, OrmText(''));
+  Given(LowerCase(Name)).Texts := Copied;
 end;
 
 function TOrmHql.SetText(const Name, Value: string): TOrmHql;
@@ -2749,6 +2836,10 @@ begin
   end;
   if Join.Fetch then
   begin
+    { a condition would leave empty a link that is there, and the object is the session's: whoever
+      reads it later would see it with no linked object }
+    if Join.Extra <> nil then
+      raise Stop('hql-fetch-with', Join.Path.Position, Link.Nested.Name, '');
     if (Owner <> FTables[0]) and not Owner.Fetched then
       raise Stop('hql-fetch-parent', Join.Path.Position, '', '');
   end;
@@ -2903,6 +2994,8 @@ var
 begin
   if not Piece.IsValue then
     Exit(Piece.Sql);
+  if Piece.IsNull then
+    Exit('null');
   { while checking, a parameter has no value yet: it goes with anything }
   if Piece.Kind = okOther then
   begin
@@ -2919,7 +3012,7 @@ begin
       Value := OrmFloat(Value.IntValue * 1.0);
       Kind := okFloat;
     end
-    else if Kind <> Against.Kind then
+    else if (Kind <> Against.Kind) and (Against.Kind <> okOther) then
       raise Stop('hql-type', Piece.Position, KindWord(Against.Kind), KindWord(Kind));
     if Against.Column <> nil then
     begin
@@ -2948,6 +3041,9 @@ end;
 procedure TOrmHql.NeedTogether(Left, Right: THqlPiece);
 begin
   if Left.IsValue or Right.IsValue then
+    Exit;
+  { while checking, what comes from a parameter alone (-:n, coalesce(:a, :b)) has no type yet }
+  if (Left.Kind = okOther) or (Right.Kind = okOther) then
     Exit;
   { two objects: of the same table }
   if (Left.EntityTable <> '') and (Right.EntityTable <> '') and (LowerCase(Left.EntityTable) <> LowerCase(Right.EntityTable)) then
@@ -3016,14 +3112,14 @@ begin
       begin
         Result.IsValue := True;
         Result.Sql := Node.Text;
-        Item := nil;
-        for Index := 0 to FValues.Count - 1 do
-          if FValues[Index].Param = Node.Text then
-            Item := FValues[Index];
+        Item := Given(Node.Text);
         if Item <> nil then
         begin
+          if Item.IsList() then
+            raise Stop('hql-list-param', Node.Position, Node.Text, '');
           Result.Kind := Item.Kind;
           Result.Value := Item.Value;
+          Result.IsNull := Item.IsNull;
         end
         else if FChecking then
           Result.Kind := okOther
@@ -3065,7 +3161,10 @@ begin
       begin
         Left := ValueOf(Node.Children[0]);
         if not IsNumber(Left) then
-          raise Stop('hql-type', Node.Position, '«-»', KindWord(Left.Kind));
+          raise Stop('hql-type', Node.Position, '«' + Node.Text + '»', KindWord(Left.Kind));
+        { +x is x, and NULL has no sign }
+        if (Node.Text = '+') or Left.IsNull then
+          Exit(Left);
         Result.Kind := Left.Kind;
         Result.Sql := '(-' + Written(Left, nil) + ')';
       end;
@@ -3077,11 +3176,34 @@ begin
           raise Stop('hql-type', Left.Position, '«' + Node.Text + '»', KindWord(Left.Kind));
         if not IsNumber(Right) then
           raise Stop('hql-type', Right.Position, '«' + Node.Text + '»', KindWord(Right.Kind));
+        { the remainder is for whole numbers: with decimals PostgreSQL refuses it and SQLite cuts them }
+        if (Node.Text = '%') and (Left.Kind = okFloat) then
+          raise Stop('hql-type', Left.Position, '«%»', KindWord(Left.Kind));
+        if (Node.Text = '%') and (Right.Kind = okFloat) then
+          raise Stop('hql-type', Right.Position, '«%»', KindWord(Right.Kind));
         if (Left.Kind = okFloat) or (Right.Kind = okFloat) then
           Result.Kind := okFloat
         else
           Result.Kind := okInteger;
         Result.Sql := '(' + Written(Left, nil) + ' ' + Node.Text + ' ' + Written(Right, nil) + ')';
+      end;
+    hnConcat:
+      begin
+        { a fixed filter is translated once for every database, and this one is not the same on all }
+        if FFilter then
+          raise OrmFault('where-refused', ['||']);
+        Left := ValueOf(Node.Children[0]);
+        Right := ValueOf(Node.Children[1]);
+        if (Left.Kind <> okText) and not (Left.IsValue and (Left.Kind = okOther)) then
+          raise Stop('hql-type', Left.Position, '«||»', KindWord(Left.Kind));
+        if (Right.Kind <> okText) and not (Right.IsValue and (Right.Kind = okOther)) then
+          raise Stop('hql-type', Right.Position, '«||»', KindWord(Right.Kind));
+        Result.Kind := okText;
+        { on MySQL and MariaDB «||» is «or» }
+        if FDialect = odMysql then
+          Result.Sql := 'concat(' + Written(Left, nil) + ', ' + Written(Right, nil) + ')'
+        else
+          Result.Sql := '(' + Written(Left, nil) + ' || ' + Written(Right, nil) + ')';
       end;
     hnFunction:
       begin
@@ -3128,7 +3250,11 @@ begin
             if (Reference <> nil) and (Pieces[Index] <> Reference) then
               NeedTogether(Reference, Pieces[Index]);
           if Reference <> nil then
-            Result.Kind := Reference.Kind
+          begin
+            { as the column is stored: a Boolean kept as two texts is still one }
+            Result.Kind := Reference.Kind;
+            Result.Column := Reference.Column;
+          end
           else
             Result.Kind := Pieces[0].Kind;
           Result.Sql := 'coalesce(';
@@ -3149,11 +3275,174 @@ begin
   end;
 end;
 
+function TOrmHql.IsOpen(Piece: THqlPiece): Boolean;
+begin
+  Result := Piece.IsValue and (Piece.Kind = okOther) and not Piece.IsNull;
+end;
+
+function TrueValue(Wanted: Boolean; At: Int): THqlPiece;
+begin
+  Result := THqlPiece.Create();
+  Result.Position := At;
+  Result.IsValue := True;
+  Result.Kind := okBoolean;
+  Result.Value := OrmBoolean(Wanted);
+end;
+
+function TOrmHql.TruthOf(Node: THqlNode): string;
+var
+  Piece: THqlPiece;
+begin
+  Piece := ValueOf(Node);
+  if Piece.IsNull then
+    Exit('1 = null');
+  if IsOpen(Piece) and not FFilter then
+    Exit(Always(True));
+  if Piece.Kind <> okBoolean then
+    raise Stop('hql-not-condition', Node.Position, '', '');
+  if Piece.IsValue then
+    Exit(Always(Piece.Value.IntValue <> 0));
+  Result := Piece.Sql + ' = ' + Written(TrueValue(True, Node.Position), Piece);
+end;
+
+function TOrmHql.IsTrueOf(Node: THqlNode): string;
+var
+  Piece: THqlPiece;
+  Wanted: Boolean;
+begin
+  Wanted := Node.IntValue <> 0;
+  Piece := ValueOf(Node.Children[0]);
+  if Piece.IsNull then
+    Exit(Always(Node.Negated));
+  if IsOpen(Piece) and not FFilter then
+    Exit(Always(True));
+  if Piece.Kind <> okBoolean then
+    raise Stop('hql-type', Piece.Position, '«is true»', KindWord(Piece.Kind));
+  if Piece.IsValue then
+    Exit(Always(((Piece.Value.IntValue <> 0) = Wanted) <> Node.Negated));
+  Result := Piece.Sql + ' = ' + Written(TrueValue(Wanted, Node.Position), Piece);
+  { where no «not» is around, unknown and false both drop the row: the plain comparison is enough, and
+    an index serves it }
+  if Node.Negated then
+    Result := 'case when ' + Result + ' then 1 else 0 end = 0'
+  else if FNotDepth > 0 then
+    Result := 'case when ' + Result + ' then 1 else 0 end = 1';
+end;
+
+{ After «escape»: one character, always as a parameter. }
+function TOrmHql.EscapeOf(Node: THqlNode; IgnoreCase: Boolean): string;
+var
+  Piece: THqlPiece;
+  Index, Characters: Int;
+  Letter: Boolean;
+  Sign: Byte;
+begin
+  Piece := ValueOf(Node);
+  if not IsOpen(Piece) then
+  begin
+    Characters := 0;
+    Letter := False;
+    if not Piece.IsNull and (Piece.Kind = okText) then
+      for Index := 0 to Length(Piece.Value.Text) - 1 do
+      begin
+        Sign := Piece.Value.Text[Index];
+        { the bytes after the first one of a character are between 128 and 191 }
+        if (Sign < 128) or (Sign > 191) then
+          Characters := Characters + 1;
+        if (Sign > 127) or ((Sign >= Ord('a')) and (Sign <= Ord('z'))) or ((Sign >= Ord('A')) and (Sign <= Ord('Z'))) then
+          Letter := True;
+      end;
+    { with «ilike» the pattern is put in lowercase where the database has no «ilike»: a letter would change }
+    if (Characters <> 1) or (IgnoreCase and Letter) then
+      raise Stop('hql-escape', Node.Position, '', '');
+  end;
+  Result := ' escape ' + Written(Piece, nil);
+end;
+
+{ x in (a, b), x in :list: the list is written out here, a parameter for each value; the tree, which
+  is shared, is not touched. }
+function TOrmHql.InListOf(Node: THqlNode): string;
+var
+  Index, Inner, Before: Int;
+  Left, Piece: THqlPiece;
+  Values: TList<THqlPiece>;
+  Item: TOrmBound;
+  Builder: TStringBuilder;
+
+  procedure AddOne(Kind: TOrmKind; const Value: TOrmValue);
+  begin
+    Piece := THqlPiece.Create();
+    Piece.Position := Node.Children[Index].Position;
+    Piece.IsValue := True;
+    Piece.Kind := Kind;
+    Piece.Value := Value;
+    Values.Add(Piece);
+  end;
+
+begin
+  Before := FBound.Count;
+  Left := OperandOf(Node.Children[0]);
+  Values := TList<THqlPiece>.Create();
+  for Index := 1 to Node.Children.Count - 1 do
+  begin
+    Item := nil;
+    if Node.Children[Index].Kind = hnParam then
+      Item := Given(Node.Children[Index].Text);
+    if (Item <> nil) and (Item.Integers <> nil) then
+      for Inner := 0 to Item.Integers.Count - 1 do
+        AddOne(okInteger, OrmInteger(Item.Integers[Inner]))
+    else if (Item <> nil) and (Item.Texts <> nil) then
+      for Inner := 0 to Item.Texts.Count - 1 do
+        AddOne(okText, OrmText(Item.Texts[Inner]))
+    else
+      Values.Add(OperandOf(Node.Children[Index]));
+  end;
+  if Values.Count = 0 then
+  begin
+    { only SQLite accepts «in ()». Nothing is in an empty list, whatever is at the left: what that
+      side had to bind is no longer in the statement }
+    while FBound.Count > Before do
+      FBound.Delete(FBound.Count - 1);
+    Exit(Always(Node.Negated));
+  end;
+  Builder := TStringBuilder.Create();
+  Left.Sql := Written(Left, nil);
+  { from here on it is a bound value like any other piece }
+  Left.IsValue := False;
+  Builder.Append(Left.Sql);
+  if Node.Negated then
+    Builder.Append(' not');
+  Builder.Append(' in (');
+  for Index := 0 to Values.Count - 1 do
+  begin
+    NeedTogether(Left, Values[Index]);
+    if Index > 0 then
+      Builder.Append(', ');
+    Builder.Append(Written(Values[Index], Left));
+  end;
+  Builder.Append(')');
+  Result := Builder.ToString();
+end;
+
+{ A date never assigned is sent as NULL (TOrmDatabase.ParamDate). }
+function IsNoDate(Piece: THqlPiece): Boolean;
+var
+  Day: TDate;
+begin
+  Result := False;
+  if Piece.Kind = okDate then
+    Day := Piece.Value.Date
+  else if Piece.Kind = okDateTime then
+    Day := Piece.Value.DateTime.Date
+  else
+    Exit;
+  Result := (Day.Year = 0) and (Day.Month = 0) and (Day.Day = 0);
+end;
+
 function TOrmHql.ConditionOf(Node: THqlNode): string;
 var
-  Index: Int;
   Left, Right, High: THqlPiece;
-  LeftSql, FirstSql, SecondSql: string;
+  LeftSql, FirstSql, SecondSql, Word: string;
 
   { Left and Right as SQL, each bound as the other wants it. }
   procedure Both;
@@ -3174,7 +3463,7 @@ var
 begin
   Result := '';
   if not Node.IsCondition() then
-    raise Stop('hql-not-condition', Node.Position, '', '');
+    Exit(TruthOf(Node));
   case Node.Kind of
     hnAnd:
       Result := '(' + ConditionOf(Node.Children[0]) + ' and ' + ConditionOf(Node.Children[1]) + ')';
@@ -3242,14 +3531,23 @@ begin
         Left := ValueOf(Node.Children[0]);
         Right := ValueOf(Node.Children[1]);
         if not Left.IsValue and (Left.Kind <> okText) then
-          raise Stop('hql-type', Left.Position, '«like»', KindWord(Left.Kind));
+          raise Stop('hql-type', Left.Position, '«' + Node.Text + '»', KindWord(Left.Kind));
         if not Right.IsValue and (Right.Kind <> okText) then
-          raise Stop('hql-type', Right.Position, '«like»', KindWord(Right.Kind));
+          raise Stop('hql-type', Right.Position, '«' + Node.Text + '»', KindWord(Right.Kind));
         Both();
+        Word := ' ' + Node.Text + ' ';
+        if (Node.Text = 'ilike') and (FDialect <> odPostgres) then
+        begin
+          { only PostgreSQL has it }
+          FirstSql := 'lower(' + FirstSql + ')';
+          SecondSql := 'lower(' + SecondSql + ')';
+          Word := ' like ';
+        end;
         if Node.Negated then
-          Result := FirstSql + ' not like ' + SecondSql
-        else
-          Result := FirstSql + ' like ' + SecondSql;
+          Word := ' not' + Word;
+        Result := FirstSql + Word + SecondSql;
+        if Node.Children.Count = 3 then
+          Result := Result + EscapeOf(Node.Children[2], Node.Text = 'ilike');
       end;
     hnMember:
       begin
@@ -3260,6 +3558,8 @@ begin
       end;
     hnIn:
       begin
+        if (Node.Children.Count <> 2) or (Node.Children[1].Kind <> hnSubquery) then
+          Exit(InListOf(Node));
         Left := OperandOf(Node.Children[0]);
         LeftSql := Written(Left, nil);
         if Left.IsValue then
@@ -3268,26 +3568,13 @@ begin
           Left.IsValue := False;
           Left.Sql := LeftSql;
         end;
+        { the rows of a subquery: it brings its own parentheses }
+        Right := ValueOf(Node.Children[1]);
+        NeedTogether(Left, Right);
         Result := LeftSql;
         if Node.Negated then
           Result := Result + ' not';
-        if (Node.Children.Count = 2) and (Node.Children[1].Kind = hnSubquery) then
-        begin
-          { the rows of a subquery: it brings its own parentheses }
-          Right := ValueOf(Node.Children[1]);
-          NeedTogether(Left, Right);
-          Exit(Result + ' in ' + Right.Sql);
-        end;
-        Result := Result + ' in (';
-        for Index := 1 to Node.Children.Count - 1 do
-        begin
-          Right := OperandOf(Node.Children[Index]);
-          NeedTogether(Left, Right);
-          if Index > 1 then
-            Result := Result + ', ';
-          Result := Result + Written(Right, Left);
-        end;
-        Result := Result + ')';
+        Result := Result + ' in ' + Right.Sql;
       end;
     hnBetween:
       begin
@@ -3307,6 +3594,8 @@ begin
           Result := Result + ' not';
         Result := Result + ' between ' + Written(Right, Left) + ' and ' + Written(High, Left);
       end;
+    hnIsTrue:
+      Result := IsTrueOf(Node);
     hnIsEmpty:
       begin
         Result := 'exists ' + ItemsOf(Node.Children[0], '1');
@@ -3316,6 +3605,10 @@ begin
     hnIsNull:
       begin
         Left := OperandOf(Node.Children[0]);
+        { a value is NULL or not before the database is asked: «:name is null or …» is common, and
+          PostgreSQL does not know the type of a parameter that is only looked at this way }
+        if Left.IsValue and not (FFilter and IsOpen(Left)) then
+          Exit(Always(IsOpen(Left) or ((Left.IsNull or IsNoDate(Left)) <> Node.Negated)));
         Result := Written(Left, nil);
         if Node.Negated then
           Result := Result + ' is not null'
@@ -3340,11 +3633,41 @@ begin
   end;
 end;
 
+{ count, sum and the like, not inside a subquery. }
+function HasAggregate(Node: THqlNode): Boolean;
+var
+  Index: Int;
+begin
+  Result := Node.Kind = hnAggregate;
+  for Index := 0 to Node.Children.Count - 1 do
+    Result := Result or HasAggregate(Node.Children[Index]);
+end;
+
+function TOrmHql.OrderedBy(Order: THqlOrder; const Sql, Again: string): string;
+begin
+  Result := Sql;
+  if Order.Descending then
+    Result := Result + ' desc';
+  if Order.Nulls = hoNullsAsDatabase then
+    Exit;
+  if FDialect <> odMysql then
+  begin
+    if Order.Nulls = hoNullsFirst then
+      Result := Result + ' nulls first'
+    else
+      Result := Result + ' nulls last';
+  end
+  else if Order.Nulls = hoNullsFirst then
+    Result := Again + ' is null desc, ' + Result
+  else
+    Result := Again + ' is null, ' + Result;
+end;
+
 function TOrmHql.Translated(Counting: Boolean): string;
 var
-  Index, Inner, Named: Int;
+  Index, Named: Int;
   Main, Table: THqlTable;
-  Conditions, Order, Selected, From, Extra, Grouping, One: string;
+  Conditions, Order, Selected, From, Extra, Grouping, One, Again: string;
   Piece: THqlPiece;
   Entities: Boolean;
   Sorted: THqlNode;
@@ -3424,8 +3747,31 @@ begin
       { a name given with "as" in the select can order the rows }
       if not Entities and (Sorted.Kind = hnPath) and (Sorted.Names.Count = 1) then
         Named := FNames.IndexOf(LowerCase(Sorted.Names[0]));
+      { a whole number is the position, from 1, of what is selected }
+      if Sorted.Kind = hnInteger then
+      begin
+        if (Sorted.IntValue < 1) or (Entities and (Sorted.IntValue > 1))
+            or (not Entities and (Sorted.IntValue > FStatement.Selected.Count)) then
+          raise Stop('hql-order-position', Sorted.Position, IntToStr(Sorted.IntValue), '');
+        if not Entities then
+          Named := Int(Sorted.IntValue) - 1;
+      end;
+      Again := '';
       if Named >= 0 then
-        One := 'col_' + IntToStr(Named)
+      begin
+        One := 'col_' + IntToStr(Named);
+        Again := One;
+        { MariaDB does not let the name of a count or a sum be used inside an expression }
+        if (FDialect = odMysql) and (FStatement.Orders[Index].Nulls <> hoNullsAsDatabase)
+            and HasAggregate(FStatement.Selected[Named].Value) then
+          Again := Written(ValueOf(FStatement.Selected[Named].Value), nil);
+      end
+      else if Sorted.Kind = hnInteger then
+      begin
+        { the object itself: its key }
+        One := 't0.' + Main.Plan.Key.Column;
+        Again := One;
+      end
       else
       begin
         Piece := ValueOf(Sorted);
@@ -3437,13 +3783,15 @@ begin
           { with distinct a database wants what orders the rows among what is selected }
           Extra := Extra + ', ' + Piece.Sql + ' as ord_' + IntToStr(Index);
           One := 'ord_' + IntToStr(Index);
-        end;
+          Again := One;
+        end
+        else if (FDialect = odMysql) and (FStatement.Orders[Index].Nulls <> hoNullsAsDatabase) then
+          { translated again: what it binds needs parameters of its own }
+          Again := ValueOf(Sorted).Sql;
       end;
-      if FStatement.Orders[Index].Descending then
-        One := One + ' desc';
       if Order <> '' then
         Order := Order + ', ';
-      Order := Order + One;
+      Order := Order + OrderedBy(FStatement.Orders[Index], One, Again);
     end;
     { the key last: rows that are equal for the order asked always come in the same sequence }
     if Entities and (Grouping = '') then
@@ -3481,6 +3829,10 @@ function TOrmHql.FilterSql: string;
 var
   Start: string;
 begin
+  if FStatement.Selected.Count > 0 then
+    raise OrmFault('where-refused', ['select']);
+  if (FStatement.Limit <> nil) or (FStatement.Offset <> nil) then
+    raise OrmFault('where-refused', ['limit']);
   FChecking := True;
   FFilter := True;
   try
@@ -3513,32 +3865,66 @@ begin
     FStatement.CheckedFor := OrmMappingGeneration() + 1;
 end;
 
+function TOrmHql.RowNumberOf(Node: THqlNode; Asked: Int64; const Clause: string): Int64;
+var
+  Item: TOrmBound;
+begin
+  if Asked >= 0 then
+    Exit(Asked);
+  if Node = nil then
+    Exit(-1);
+  if Node.Kind = hnInteger then
+    Exit(Node.IntValue);
+  Item := Given(Node.Text);
+  if Item = nil then
+    raise OrmFault('hql-param-missing', [Node.Text]);
+  if Item.IsList() then
+    raise Stop('hql-list-param', Node.Position, Node.Text, '');
+  if Item.Kind <> okInteger then
+    raise Stop('hql-type', Node.Position, '«' + Clause + '»', KindWord(Item.Kind));
+  if Item.Value.IntValue < 0 then
+    raise OrmFault('negative-range', [FTitle]);
+  Result := Item.Value.IntValue;
+end;
+
+procedure TOrmHql.RowsWanted(out Offset, Limit: Int64);
+begin
+  Limit := RowNumberOf(FStatement.Limit, FMax, 'limit');
+  Offset := RowNumberOf(FStatement.Offset, FFirst, 'offset');
+  if Offset < 0 then
+    Offset := 0;
+  { the databases have no «offset» without a «limit» that is the same for all }
+  if (Limit < 0) and (Offset > 0) then
+    Limit := 4611686018427387904;
+end;
+
 procedure TOrmHql.Rows(Into: TList<TOrmRow>);
 var
   Sql: string;
+  Offset, Limit: Int64;
 begin
   if IsEntityQuery() then
     raise OrmFault('hql-not-values', [FTitle]);
   Sql := Translated(False);
-  if (FMax < 0) and (FFirst = 0) then
-    FDao.ReadValues(Sql, FBound, FColumns, FNames, 0, -1, Into)
-  else if FMax < 0 then
-    FDao.ReadValues(Sql, FBound, FColumns, FNames, FFirst, 4611686018427387904, Into)
-  else
-    FDao.ReadValues(Sql, FBound, FColumns, FNames, FFirst, FMax, Into);
+  RowsWanted(Offset, Limit);
+  FDao.ReadValues(Sql, FBound, FColumns, FNames, Offset, Limit, Into);
 end;
 
 function TOrmHql.FirstRow: TOrmRow;
 var
   Found: TList<TOrmRow>;
   Sql: string;
+  Offset, Limit: Int64;
 begin
   Result := nil;
   if IsEntityQuery() then
     raise OrmFault('hql-not-values', [FTitle]);
   Found := TList<TOrmRow>.Create();
   Sql := Translated(False);
-  FDao.ReadValues(Sql, FBound, FColumns, FNames, FFirst, 1, Found);
+  RowsWanted(Offset, Limit);
+  if Limit = 0 then
+    Exit;
+  FDao.ReadValues(Sql, FBound, FColumns, FNames, Offset, 1, Found);
   if Found.Count > 0 then
     Result := Found[0];
 end;
@@ -3558,17 +3944,14 @@ var
   Sql: string;
   Found: TList<TObject>;
   Index: Int;
+  Offset, Limit: Int64;
 begin
   if not IsEntityQuery() then
     raise OrmFault('hql-not-entities', [FTitle]);
   Sql := Translated(False);
   Found := TList<TObject>.Create();
-  if (FMax < 0) and (FFirst = 0) then
-    FDao.ReadComposed(Sql, FBound, Fetches(), 0, -1, Found)
-  else if FMax < 0 then
-    FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, 4611686018427387904, Found)
-  else
-    FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, FMax, Found);
+  RowsWanted(Offset, Limit);
+  FDao.ReadComposed(Sql, FBound, Fetches(), Offset, Limit, Found);
   ReadLists(Found);
   for Index := 0 to Found.Count - 1 do
     Into.Add(Found[Index]);
@@ -3578,13 +3961,17 @@ function TOrmHql.First: TObject;
 var
   Found: TList<TObject>;
   Sql: string;
+  Offset, Limit: Int64;
 begin
   Result := nil;
   if not IsEntityQuery() then
     raise OrmFault('hql-not-entities', [FTitle]);
   Found := TList<TObject>.Create();
   Sql := Translated(False);
-  FDao.ReadComposed(Sql, FBound, Fetches(), FFirst, 1, Found);
+  RowsWanted(Offset, Limit);
+  if Limit = 0 then
+    Exit;
+  FDao.ReadComposed(Sql, FBound, Fetches(), Offset, 1, Found);
   ReadLists(Found);
   if Found.Count > 0 then
     Result := Found[0];

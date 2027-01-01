@@ -198,6 +198,12 @@ type
     function Writers(Query: TOrmHql): string;
     function QueryFault(const Text: string): string;
     function FaultCode(Dao: TOrmDao; const Text: string): string;
+    function Ints(const Values: array of Int): TList<Int>;
+    function Texts(const Values: array of string): TList<String>;
+    function RunFault(Query: TOrmHql): string;
+    procedure QueryLists;
+    procedure QuerySyntax;
+    procedure QueryBooleans;
     procedure QueryJoins;
     procedure Subqueries;
     procedure Measure;
@@ -234,6 +240,9 @@ type
     procedure ManyToManyOnSqlite;
     procedure NeedOnSqlite;
     procedure QueryLanguageOnSqlite;
+    procedure QueryListsOnSqlite;
+    procedure QuerySyntaxOnSqlite;
+    procedure QueryBooleansOnSqlite;
     procedure QueryJoinsOnSqlite;
     procedure SubqueriesOnSqlite;
     procedure QueryValuesOnSqlite;
@@ -2019,6 +2028,12 @@ begin
   Open(Address);
   QueryLanguage();
   Open(Address);
+  QueryLists();
+  Open(Address);
+  QuerySyntax();
+  Open(Address);
+  QueryBooleans();
+  Open(Address);
   QueryJoins();
   Open(Address);
   QueryValues();
@@ -3008,6 +3023,350 @@ begin
   AssertEquals('the row has no value named «pages»', Message);
 end;
 
+procedure TPasbernateTests.QueryListsOnSqlite;
+begin
+  Open(FFolder + '/lists.sqlite');
+  QueryLists();
+end;
+
+procedure TPasbernateTests.QuerySyntaxOnSqlite;
+begin
+  Open(FFolder + '/syntax.sqlite');
+  QuerySyntax();
+end;
+
+procedure TPasbernateTests.QueryBooleansOnSqlite;
+begin
+  Open(FFolder + '/booleans.sqlite');
+  QueryBooleans();
+end;
+
+function TPasbernateTests.Ints(const Values: array of Int): TList<Int>;
+var
+  Index: Int;
+begin
+  Result := TList<Int>.Create();
+  for Index := 0 to High(Values) do
+    Result.Add(Values[Index]);
+end;
+
+function TPasbernateTests.Texts(const Values: array of string): TList<String>;
+var
+  Index: Int;
+begin
+  Result := TList<String>.Create();
+  for Index := 0 to High(Values) do
+    Result.Add(Values[Index]);
+end;
+
+{ The message of a query that is refused only when it is run. }
+function TPasbernateTests.RunFault(Query: TOrmHql): string;
+var
+  Found: TList<TObject>;
+begin
+  Result := '';
+  Found := TList<TObject>.Create();
+  try
+    Query.List(Found);
+  except
+    on E: EOrmMapping do
+      Result := E.Fault + ': ' + E.Message;
+  end;
+end;
+
+{ The query language: a list as a parameter, and NULL. }
+procedure TPasbernateTests.QueryLists;
+var
+  Query: TOrmHql;
+  Given, Nothing: TList<Int>;
+  Index: Int;
+  Message: string;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('Anonimo', 0, 5)) > 0);
+  NewUnitOfWork();
+  { with the parentheses and without; not in }
+  AssertEquals('Il barone, La storia', Shelf(FBooks.CreateQuery('from TBook b where b.id in :ids').SetIntegers('ids', Ints([1, 3]))));
+  AssertEquals('Il barone, La storia', Shelf(FBooks.CreateQuery('from TBook b where b.id in (:IDS)').SetIntegers('ids', Ints([3, 1, 3]))));
+  AssertEquals('Il visconte, Anonimo', Shelf(FBooks.CreateQuery('from TBook b where b.id not in :ids').SetIntegers('ids', Ints([1, 3]))));
+  AssertEquals('La storia, Anonimo', Shelf(FBooks.CreateQuery('from TBook b where b.Title in :titles')
+    .SetTexts('titles', Texts(['Anonimo', 'La storia', 'L''altro, ''']))));
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Author.Name not in (:names)').SetTexts('names', Texts(['Calvino']))));
+  { one value; a list among single values; two lists; the same list twice; a list against a number with decimals }
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b where b.id in :ids').SetIntegers('ids', Ints([3]))));
+  AssertEquals('Il visconte', Shelf(FBooks.CreateQuery('from TBook b where b.id in :one').SetInteger('one', 2)));
+  AssertEquals('Il barone, Il visconte, Anonimo', Shelf(FBooks.CreateQuery('from TBook b where b.id in (1, :ids, :one)')
+    .SetIntegers('ids', Ints([4])).SetInteger('one', 2)));
+  AssertEquals('Il visconte, La storia', Shelf(FBooks.CreateQuery('from TBook b where b.Pages > 10 and (b.id in :ids or b.Author.id in :ids)')
+    .SetIntegers('ids', Ints([2]))));
+  AssertEquals(0, Int(FAuthors.CreateQuery('from TAuthor a where a.Rating in :ratings').SetIntegers('ratings', Ints([4, 5])).Count()));
+  { an object by its key; a value written at the left }
+  AssertEquals('Il barone, Il visconte', Shelf(FBooks.CreateQuery('from TBook b where b.Author in :who').SetIntegers('who', Ints([1, 3]))));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b where 7 in :ids').SetIntegers('ids', Ints([7, 8])).Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b where :one in (1, 2)').SetInteger('one', 2).Count()));
+  { in a subquery and in a having }
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery(
+    'from TAuthor a where a.id in (select b.Author.id from TBook b where b.Pages in :pages)').SetIntegers('pages', Ints([30, 31]))));
+  AssertEquals('Calvino:2|', Table(FAuthors.CreateQuery(
+    'select a.Name, count(b) from TAuthor a join a.Books b group by a.Name having count(b) in :counts').SetIntegers('counts', Ints([2, 3]))));
+  { nothing is in an empty list, and everything is out of it, a book with no author too }
+  Nothing := TList<Int>.Create();
+  AssertEquals('', Shelf(FBooks.CreateQuery('from TBook b where b.id in :ids').SetIntegers('ids', Nothing)));
+  AssertEquals(0, Int(FBooks.CreateQuery('from TBook b where b.id in (:ids)').SetIntegers('ids', Nothing).Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b where b.Author.Name not in :names').SetTexts('names', TList<String>.Create()).Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b where not (b.id in :ids)').SetIntegers('ids', Nothing).Count()));
+  AssertEquals('Il barone', Shelf(FBooks.CreateQuery('from TBook b where b.Pages + 1 in :ids or b.Pages = :pages')
+    .SetIntegers('ids', Nothing).SetInteger('pages', 10)));
+  AssertEquals(0, Int(FBooks.CreateQuery('from TBook b where b.id in ()').Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b where b.id not in ()').Count()));
+  { the same query with lists of different lengths: the tree is not written; the list given is copied }
+  Query := FBooks.CreateQuery('from TBook b where b.id in :ids');
+  Given := Ints([1]);
+  Query.SetIntegers('ids', Given);
+  Given.Add(2);
+  AssertEquals('Il barone', Shelf(Query));
+  AssertEquals('Il barone, Il visconte', Shelf(Query.SetIntegers('ids', Given)));
+  AssertEquals('Anonimo', Shelf(Query.SetInteger('ids', 4)));
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b where b.id in :ids').SetIntegers('ids', Ints([3]))));
+  { a long one }
+  Given := TList<Int>.Create();
+  for Index := 2 to 600 do
+    Given.Add(Index);
+  AssertEquals('Il visconte, La storia, Anonimo', Shelf(Query.SetIntegers('ids', Given)));
+  AssertEquals('Il barone', Shelf(FBooks.CreateQuery('from TBook b where b.id not in :ids').SetIntegers('ids', Given)));
+  { NULL: no comparison is true, and «is null» says it is; the same query with a value }
+  Query := FBooks.CreateQuery('from TBook b where (:name is null or b.Author.Name = :name) and b.Pages >= 10');
+  AssertEquals('Il barone, Il visconte, La storia', Shelf(Query.SetNull('name')));
+  AssertEquals('La storia', Shelf(Query.SetText('name', 'Morante')));
+  AssertEquals(0, Int(FBooks.CreateQuery('from TBook b where b.Pages = :pages').SetNull('pages').Count()));
+  AssertEquals(0, Int(FBooks.CreateQuery('from TBook b where not (b.Pages = :pages)').SetNull('pages').Count()));
+  AssertEquals(0, Int(FBooks.CreateQuery('from TBook b where b.Pages not in (1, :pages)').SetNull('pages').Count()));
+  AssertEquals(1, Int(FBooks.CreateQuery('from TBook b where b.id in :ids or b.id = 1').SetNull('ids').Count()));
+  AssertEquals(0, Int(FAuthors.CreateQuery('from TAuthor a where a.Born > :day or :flag or a.Name like :name')
+    .SetNull('day').SetNull('flag').SetNull('name').Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b where coalesce(:title, b.Title) = b.Title').SetNull('title').Count()));
+  AssertEquals(0, Int(FBooks.CreateQuery('from TBook b where :title is not null').SetNull('title').Count()));
+  AssertEquals(4, Int(FBooks.CreateQuery('from TBook b where :title is not null').SetText('title', '').Count()));
+  AssertEquals(0, Int(FBooks.CreateQuery('from TBook b where lower(:title) = b.Title or -:n = b.Pages or b.Title || :title = b.Title')
+    .SetNull('title').SetNull('n').Count()));
+  { a date never given is NULL, as it is when it is written }
+  AssertEquals(4, Int(FAuthors.CreateQuery('from TAuthor a where :day is null').SetDate('day', Author('x', 0, 0.0).Born).Count()));
+  AssertEquals(0, Int(FAuthors.CreateQuery('from TAuthor a where :day is null').SetDate('day', MakeDate(2020, 1, 1)).Count()));
+  { what is refused }
+  AssertEquals('hql-type: query, column 29: an integer and a text do not go together',
+    RunFault(FBooks.CreateQuery('from TBook b where b.id in (:ids)').SetTexts('ids', Texts(['1']))));
+  AssertEquals('hql-list-param: query, column 27: the parameter «:ids» is a list: it goes only after «in»',
+    RunFault(FBooks.CreateQuery('from TBook b where b.id = :ids').SetIntegers('ids', Ints([1]))));
+  AssertEquals('hql-list-param: query, column 18: the parameter «:n» is a list: it goes only after «in»',
+    RunFault(FBooks.CreateQuery('from TBook limit :n').SetIntegers('n', Ints([1]))));
+  Message := '';
+  try
+    FBooks.CreateQuery('from TBook b where b.id in :ids').SetIntegers('numbers', Ints([1]));
+  except
+    on E: EOrmMapping do
+      Message := E.Message;
+  end;
+  AssertEquals('the query has no parameter «:numbers»', Message);
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook b where b.id in b.Pages'));
+end;
+
+{ The query language: the small things of HQL. }
+procedure TPasbernateTests.QuerySyntax;
+var
+  Row: TOrmRow;
+  Query: TOrmHql;
+  Found: TList<TObject>;
+begin
+  SeedAuthors();
+  AssertTrue(FBooks.Save(Book('Il barone', 1, 10)) > 0);
+  AssertTrue(FBooks.Save(Book('Il visconte', 1, 20)) > 0);
+  AssertTrue(FBooks.Save(Book('La storia', 2, 30)) > 0);
+  AssertTrue(FBooks.Save(Book('50% di sconto', 0, 5)) > 0);
+  AssertTrue(FBooks.Save(Book('A_B', 0, 7)) > 0);
+  NewUnitOfWork();
+  { comments, wherever a space can be; not inside a text }
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('/* the long ones */ from TBook b/**/where b.Pages/* * / */> 20 /* ''end */')));
+  AssertEquals(0, Int(FBooks.CreateQuery('from TBook b where b.Title = ''/* x */''').Count()));
+  AssertEquals('hql-syntax: query, column 12: expected the end of the comment («*/»), found the end of the query', QueryFault('from TBook /* where'));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook /*/'));
+  { select after the rest; a name without "as" }
+  AssertEquals('La storia:60|Il visconte:40|', Table(FBooks.CreateQuery(
+    'from TBook b where b.Pages > 10 select b.Title, b.Pages * 2 twice order by twice desc')));
+  AssertEquals('Calvino:2|', Table(FAuthors.CreateQuery(
+    'from TAuthor a join a.Books b group by a.Name having count(b) > 1 select a.Name who, count(b) as many')));
+  AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery('from TAuthor a join a.Books b where b.Pages >= 10 select distinct a')));
+  Row := FBooks.CreateQuery('select b.Title heading, b.Pages from TBook b where b.id = 1').FirstRow();
+  AssertEquals('Il barone', Row.AsText(Row.IndexOf('heading')));
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery('from TAuthor a where a.id in (from TBook b where b.Pages > 20 select b.Author.id)')));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'select b.Title from TBook b select b.Pages'));
+  { the sign plus, the remainder, texts joined }
+  AssertEquals('Il visconte, La storia', Shelf(FBooks.CreateQuery('from TBook b where +b.Pages > +(5 + 5)')));
+  AssertEquals('50% di sconto, A_B', Shelf(FBooks.CreateQuery('from TBook b where b.Pages % 10 <> 0')));
+  AssertEquals('Il visconte:2|La storia:0|', Table(FBooks.CreateQuery('select b.Title, b.Pages % :n from TBook b where b.Pages > 10 order by b.id').SetInteger('n', 3)));
+  AssertEquals('-1|', Table(FBooks.CreateQuery('select (b.Pages - 11) % 3 from TBook b where b.id = 1')));
+  AssertEquals('Il barone by Calvino|Il visconte by Calvino|', Table(FBooks.CreateQuery(
+    'select b.Title || '' by '' || b.Author.Name from TBook b where b.Author.Name || :end = ''Calvino!'' order by b.id').SetText('end', '!')));
+  AssertEquals('hql-type', FaultCode(FBooks, 'from TBook b where b.Title || b.Pages = ''x'''));
+  AssertEquals('hql-type', FaultCode(FBooks, 'from TBook b where +b.Title = ''x'''));
+  AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a.Rating % 2 = 1'));
+  { a value joined with NULL is NULL, on every database }
+  AssertEquals(2, Int(FBooks.CreateQuery('from TBook b where b.Title || b.Author.Name is null').Count()));
+  { like with its escape, and without looking at the case }
+  AssertEquals('50% di sconto', Shelf(FBooks.CreateQuery('from TBook b where b.Title like ''%!%%'' escape ''!''')));
+  AssertEquals('A_B', Shelf(FBooks.CreateQuery('from TBook b where b.Title like :pattern escape :sign').SetText('pattern', '%\_%').SetText('sign', '\')));
+  AssertEquals('A_B', Shelf(FBooks.CreateQuery('from TBook b where b.Title like ''Aè_B'' escape ''è''')));
+  AssertEquals('Il barone, Il visconte, La storia, A_B', Shelf(FBooks.CreateQuery('from TBook b where b.Title not like ''%#%%'' escape ''#''')));
+  AssertEquals('Il barone, Il visconte', Shelf(FBooks.CreateQuery('from TBook b where b.Title ilike ''IL %''')));
+  AssertEquals('La storia, 50% di sconto, A_B', Shelf(FBooks.CreateQuery('from TBook b where b.Title not ilike :pattern').SetText('pattern', 'iL %')));
+  AssertEquals('A_B', Shelf(FBooks.CreateQuery('from TBook b where b.Title ilike ''a|_b'' escape ''|''')));
+  AssertEquals('hql-escape: query, column 47: after «escape» goes one character, and with «ilike» not a letter',
+    QueryFault('from TBook b where b.Title like ''x!!%'' escape ''!!'''));
+  AssertEquals('hql-escape', FaultCode(FBooks, 'from TBook b where b.Title like ''x'' escape '''''));
+  AssertEquals('hql-escape', FaultCode(FBooks, 'from TBook b where b.Title ilike ''x'' escape ''X'''));
+  AssertEquals('hql-escape', Copy(RunFault(FBooks.CreateQuery('from TBook b where b.Title like ''x'' escape :sign').SetText('sign', 'ab')), 0, 10));
+  AssertEquals('hql-type', FaultCode(FBooks, 'from TBook b where b.Pages ilike ''1%'''));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook b where b.Title like ''x'' escape b.Title'));
+  { where the rows with no value go }
+  AssertEquals('Calandra, Buzzati, Morante, Calvino', Writers(FAuthors.CreateQuery('from TAuthor a order by a.Born nulls first')));
+  AssertEquals('Buzzati, Morante, Calvino, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a order by a.Born asc nulls last')));
+  AssertEquals('Calandra, Calvino, Morante, Buzzati', Writers(FAuthors.CreateQuery('from TAuthor a order by a.Born desc nulls first')));
+  AssertEquals('Calvino, Morante, Buzzati, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a order by a.Born desc nulls last')));
+  AssertEquals('Calandra, Buzzati, Morante, Calvino', Writers(FAuthors.CreateQuery(
+    'select distinct a from TAuthor a left join a.Books b order by a.Born nulls first')));
+  AssertEquals('A_B, 50% di sconto, Il visconte, Il barone, La storia', Shelf(FBooks.CreateQuery(
+    'from TBook b order by b.Author.Name || :end nulls first, b.Title desc').SetText('end', 'x')));
+  AssertEquals('Calandra:null|Buzzati:null|Morante:30|Calvino:20|', Table(FAuthors.CreateQuery(
+    'select a.Name, max(b.Pages) as longest from TAuthor a left join a.Books b group by a.Name order by longest desc nulls first, a.Name desc')));
+  AssertEquals('Calvino:20|Morante:30|Buzzati:null|Calandra:null|', Table(FAuthors.CreateQuery(
+    'select a.Name, max(b.Pages) from TAuthor a left join a.Books b group by a.Name order by max(b.Pages) nulls last, 1')));
+  AssertEquals('Calvino:20|Morante:30|Buzzati:null|Calandra:null|', Table(FAuthors.CreateQuery(
+    'select a.Name, (select max(b.Pages) from TBook b where b.Author = a) longest from TAuthor a order by longest nulls last, a.Name')));
+  AssertEquals('null|1906-03-09|1912-03-09|1923-03-09|', Table(FAuthors.CreateQuery('select distinct a.Born from TAuthor a order by a.Born nulls first')));
+  AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a order by a.Born nulls'));
+  { the position of what is selected }
+  AssertEquals('La storia:30|Il visconte:20|', Table(FBooks.CreateQuery('select b.Title, b.Pages from TBook b where b.Pages > 10 order by 2 desc, 1')));
+  AssertEquals('A_B, 50% di sconto', Shelf(FBooks.CreateQuery('from TBook b where b.Pages < 10 order by 1 desc')));
+  AssertEquals('hql-order-position: query, column 44: «order by 3»: a number here is the position, from 1, of what is selected',
+    QueryFault('select b.Title, b.id from TBook b order by 3'));
+  AssertEquals('hql-order-position', FaultCode(FBooks, 'from TBook b order by 2'));
+  AssertEquals('hql-order-position', FaultCode(FBooks, 'select b.Title from TBook b order by 0'));
+  { limit and offset in the text: numbers or parameters; SetMax and SetFirst take their place, one by one }
+  AssertEquals('50% di sconto, A_B', Shelf(FBooks.CreateQuery('from TBook b order by b.Pages limit 2')));
+  Query := FBooks.CreateQuery('from TBook b order by b.Pages limit 2 offset 1');
+  AssertEquals('A_B, Il barone', Shelf(Query));
+  AssertEquals('A_B', TBook(Query.First()).Title);
+  AssertEquals(5, Int(Query.Count()));
+  AssertEquals('A_B, Il barone, Il visconte', Shelf(Query.SetMax(3)));
+  AssertEquals('Il barone, Il visconte, La storia', Shelf(Query.SetFirst(2)));
+  AssertEquals('50% di sconto, A_B', Shelf(FBooks.CreateQuery('from TBook b order by b.Pages limit 2 offset 1').SetFirst(0)));
+  AssertEquals('Il visconte, La storia', Shelf(FBooks.CreateQuery('from TBook b order by b.Pages offset 3 rows')));
+  AssertEquals('Il visconte:20|', Table(FBooks.CreateQuery(
+    'select b.Title, b.Pages from TBook b order by b.Pages limit :many offset :skipped').SetInteger('many', 1).SetInteger('skipped', 3)));
+  AssertEquals('Il visconte', FBooks.CreateQuery('select b.Title from TBook b order by b.Pages offset 3').FirstRow().AsText(0));
+  AssertEquals('Il barone, Il visconte', Shelf(FBooks.CreateQuery('from TBook limit 2')));
+  AssertEquals('', Shelf(FBooks.CreateQuery('from TBook limit 0')));
+  AssertTrue(FBooks.CreateQuery('from TBook limit 0').First() = nil);
+  AssertTrue(FBooks.CreateQuery('select b.Title from TBook b limit 0').FirstRow() = nil);
+  Found := TList<TObject>.Create();
+  FAuthors.CreateQuery('from TAuthor a left join fetch a.Books order by a.Name desc limit 2').List(Found);
+  AssertEquals('Morante 1, Calvino 2', TAuthor(Found[0]).Name + ' ' + IntToStr(TAuthor(Found[0]).Books.Count) + ', '
+    + TAuthor(Found[1]).Name + ' ' + IntToStr(TAuthor(Found[1]).Books.Count));
+  { the words are still names where nothing else is possible }
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook limit where limit.Pages > 20 order by limit.Pages limit 1')));
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook offset join offset.Author nulls where nulls.Rating > 4.6 order by nulls.Name nulls last')));
+  AssertEquals('5:7|', Table(FBooks.CreateQuery('select min(escape.Pages) as limit, 7 ilike from TBook escape order by limit')));
+  { what is refused }
+  AssertEquals('hql-param-missing: the parameter «:many» of the query has no value', RunFault(FBooks.CreateQuery('from TBook limit :many')));
+  AssertEquals('hql-type: query, column 18: «limit» and a text do not go together',
+    RunFault(FBooks.CreateQuery('from TBook limit :many').SetText('many', '3')));
+  AssertEquals('negative-range', Copy(RunFault(FBooks.CreateQuery('from TBook offset :n').SetInteger('n', -1)), 0, 14));
+  AssertEquals('hql-syntax: query, column 34: expected a whole number or a parameter, found «-»', QueryFault('from TBook b order by b.id limit -1'));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook limit 2 order by Pages'));
+  AssertEquals('hql-syntax', FaultCode(FAuthors, 'from TAuthor a where a.id in (select b.id from TBook b limit 1)'));
+  { in a fixed filter: what is the same on every database, and a condition is all it can be }
+  AssertEquals('', FilterFault('Pages % 2 = 1 and Title ilike :title and Pages not in :pages and Pages not in () /* all */'));
+  AssertEquals('TBook: the fixed filter «from TBook where Pages > 1 limit 2»: there is no place for «limit» in a fixed filter', FilterFault('Pages > 1 limit 2'));
+  AssertTrue(Pos('«||»', FilterFault('Title || Title = Title')) >= 0);
+  AssertTrue(Pos('«select»', FilterFault('Pages > 1 select Pages')) >= 0);
+  NewUnitOfWork();
+end;
+
+{ The query language: a Boolean alone, as a number and as two texts; is true, is false. }
+procedure TPasbernateTests.QueryBooleans;
+var
+  Round: Int;
+begin
+  for Round := 1 to 2 do
+  begin
+    Run('delete from pb_authors');
+    NewUnitOfWork();
+    if Round = 2 then
+    begin
+      GTrueText := 'yes';
+      GFalseText := 'no';
+      OrmMappingsChanged();
+    end;
+    SeedAuthors();
+    { Calvino and Morante active, Buzzati not, Calandra nobody knows }
+    if Round = 1 then
+    begin
+      Run('update pb_authors set active = 0 where name = ''Buzzati''');
+      Run('update pb_authors set active = null where name = ''Calandra''');
+    end
+    else
+    begin
+      Run('update pb_authors set note = ''no'' where name = ''Buzzati''');
+      Run('update pb_authors set note = null where name = ''Calandra''');
+    end;
+    NewUnitOfWork();
+    AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery('from TAuthor a where a.Active')));
+    AssertEquals('Buzzati', Writers(FAuthors.CreateQuery('from TAuthor where not Active')));
+    AssertEquals('Morante', Writers(FAuthors.CreateQuery('from TAuthor a where a.Rating > 4.6 and (a.Active)')));
+    AssertEquals('Calvino, Morante, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a where a.Active or a.Born is null')));
+    AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery('from TAuthor a where a.Active is true')));
+    AssertEquals('Buzzati, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a where a.Active is not true')));
+    AssertEquals('Buzzati, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a where not (a.Active is true)')));
+    AssertEquals('Buzzati', Writers(FAuthors.CreateQuery('from TAuthor a where a.Active is false')));
+    AssertEquals('Calvino, Morante, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a where a.Active is not false')));
+    AssertEquals('Buzzati', Writers(FAuthors.CreateQuery('from TAuthor a where not (a.Active is not false)')));
+    AssertEquals('Calvino, Morante, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a where coalesce(a.Active, true)')));
+    AssertEquals('Buzzati, Calandra', Writers(FAuthors.CreateQuery('from TAuthor a where not coalesce(a.Active, :flag)').SetBoolean('flag', False)));
+    AssertEquals('Calvino, Morante', Writers(FAuthors.CreateQuery(
+      'from TAuthor a where (select x.Active from TAuthor x where x.id = a.id)')));
+    { read back as a Boolean, however it is stored }
+    AssertTrue(FAuthors.CreateQuery('select coalesce(a.Active, false) from TAuthor a where a.Name = ''Calvino''').FirstRow().AsBoolean(0));
+    AssertFalse(FAuthors.CreateQuery('select coalesce(a.Active, false) from TAuthor a where a.Name = ''Calandra''').FirstRow().AsBoolean(0));
+  end;
+  GTrueText := '';
+  GFalseText := '';
+  OrmMappingsChanged();
+  NewUnitOfWork();
+  { constants and parameters }
+  AssertEquals(4, Int(FAuthors.CreateQuery('from TAuthor a where true').Count()));
+  AssertEquals(0, Int(FAuthors.CreateQuery('from TAuthor a where not true or false').Count()));
+  AssertEquals(4, Int(FAuthors.CreateQuery('from TAuthor a where :all or a.Name = ''x''').SetBoolean('all', True).Count()));
+  AssertEquals(0, Int(FAuthors.CreateQuery('from TAuthor a where :all is not true').SetBoolean('all', True).Count()));
+  AssertEquals(4, Int(FAuthors.CreateQuery('from TAuthor a where :all is not true').SetNull('all').Count()));
+  AssertEquals(4, Int(FAuthors.CreateQuery('from TAuthor a where false is false and true is not false').Count()));
+  { through a link, in the condition of a join and in having }
+  Run('insert into pb_books (title, author_id, pages) select name, id, 10 from pb_authors');
+  Run('update pb_authors set active = 1');
+  Run('update pb_authors set active = 0 where name = ''Morante''');
+  NewUnitOfWork();
+  AssertEquals('Buzzati, Calandra, Calvino', Shelf(FBooks.CreateQuery('from TBook b where b.Author.Active order by b.Title')));
+  AssertEquals('Morante', Shelf(FBooks.CreateQuery('from TBook b join b.Author a on not a.Active')));
+  AssertEquals('Morante|', Table(FAuthors.CreateQuery('select a.Name from TAuthor a group by a.Name having not max(a.Active)')));
+  { what is refused }
+  AssertEquals('hql-not-condition', FaultCode(FAuthors, 'from TAuthor a where a.Name'));
+  AssertEquals('hql-not-condition', FaultCode(FAuthors, 'from TAuthor a where a.Active and 1'));
+  AssertEquals('hql-type', FaultCode(FAuthors, 'from TAuthor a where a.Name is true'));
+  AssertEquals('hql-not-value', FaultCode(FAuthors, 'from TAuthor a where (a.Rating > 1) is true'));
+  AssertEquals('hql-not-condition', Copy(RunFault(FAuthors.CreateQuery('from TAuthor a where :x').SetInteger('x', 1)), 0, 17));
+end;
+
 procedure TPasbernateTests.QueryJoinsOnSqlite;
 begin
   Open(FFolder + '/joins.sqlite');
@@ -3109,6 +3468,21 @@ begin
   NewUnitOfWork();
   AssertEquals(2, TAuthor(FAuthors.CreateQuery('from TAuthor a left join fetch a.Books where a.id = 1').First()).Books.Count);
   AssertEquals('hql-fetch-list', FaultCode(FAuthors, 'from TAuthor a join fetch a.Books b with b.Pages > 1'));
+  { a condition on a fetched object would give a book with an author as a book without }
+  AssertEquals('hql-fetch-with', FaultCode(FBooks, 'from TBook b left join fetch b.Author a with a.Rating > 4.6'));
+  AssertEquals('hql-fetch-with: query, column 30: «join fetch» of «Author» takes no condition: it would leave empty a link that is there '
+    + '(write it in «where»)', QueryFault('from TBook b left join fetch b.Author a on a.Rating > 4.6'));
+  { on, the word of JPQL, is the same as with }
+  AssertEquals('Buzzati, Calandra', Writers(FAuthors.CreateQuery(
+    'select distinct a from TAuthor a left outer join a.Books b on b.Pages > 15 where b.id is null')));
+  AssertEquals('Morante', Writers(FAuthors.CreateQuery('from TAuthor a join a.Books b on (b.Pages > :least)').SetInteger('least', 25)));
+  AssertEquals(1, Int(FAuthors.CreateQuery('from TAuthor a join a.Books on a.id = 2').Count()));
+  { an alias can still be called on: what follows tells which one it is }
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b join b.Author on where on.Rating > 4.6')));
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b join b.Author on on on.Rating > 4.6')));
+  AssertEquals('La storia', Shelf(FBooks.CreateQuery('from TBook b join b.Author as on with on.Rating > 4.6')));
+  AssertEquals('Il visconte, La storia', Shelf(FBooks.CreateQuery('from TBook on join on.Author a on on.Pages > 15')));
+  AssertEquals('hql-syntax', FaultCode(FBooks, 'from TBook b join b.Author a on'));
   AssertEquals('hql-fetch-list', FaultCode(FBooks, 'from TBook b join fetch b.Author w join fetch w.Books'));
   AssertEquals('hql-alias-twice', FaultCode(FAuthors, 'from TAuthor a join a.Books a'));
   AssertEquals('hql-join-value', FaultCode(FBooks, 'from TBook b join b.Title t'));

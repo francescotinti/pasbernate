@@ -247,16 +247,30 @@ session, like those of `Query`.
 
 - `from Class`, with an alias or without (`from TBook`, `from TBook b`, `from TBook as b`): the
   class is the one of the DAO. Without an alias the properties are named alone. `select b` (or
-  `select distinct b`) may come first.
-- `where`: `= <> != < <= > >=`, `[not] like`, `[not] in (…)`, `[not] between … and …`,
-  `is [not] null`, `and`, `or`, `not`, parentheses, `+ - * /`, and the functions `lower`,
-  `upper`, `trim`, `length`, `coalesce`.
-- Joins written in the query: `[inner | left [outer]] join alias.Link [[as] alias] [with condition]`,
+  `select distinct b`) may come first, or after everything but the order (`from TBook b where …
+  select b.Title order by …`). `/* a comment */` can be wherever a space can.
+- `where`: `= <> != < <= > >=`, `[not] like`, `[not] ilike`, `[not] in (…)`, `[not] between … and …`,
+  `is [not] null`, `is [not] true`, `is [not] false`, `and`, `or`, `not`, parentheses, `+ - * / %`,
+  `||`, and the functions `lower`, `upper`, `trim`, `length`, `coalesce`.
+- A Boolean is a condition by itself: `where a.Active and not b.Sold`, also when it is stored as two
+  texts (`BooleanAs`). With no value (NULL) neither `a.Active` nor `not a.Active` holds; `is true`
+  and its sisters always answer: `a.Active is not true` finds the rows with no value too.
+- `like … escape '!'`: the character that makes a `%` or a `_` of the pattern count for itself (a text
+  of one character, or a parameter). Without it PostgreSQL, MySQL and MariaDB take the backslash as
+  one, SQLite takes none: where the pattern can hold a backslash, say it. `ilike` does not look at
+  the case: on PostgreSQL it is its own `ilike`, elsewhere `lower()` on both sides (on SQLite only
+  the letters from a to z); its `escape` cannot be a letter.
+- `||` joins two texts (`concat` on MySQL and MariaDB, where `||` means «or»); with a NULL the result
+  is NULL on every database. `%` is the remainder of two whole numbers, with the sign of the first;
+  numbers with decimals are refused. `||` binds less than `+`, as in HQL.
+- Joins written in the query: `[inner | left [outer]] join alias.Link [[as] alias] [with | on condition]`
+  (`on` is the word of JPQL, `with` the one of Hibernate: the same thing, a condition more),
   for a linked object or for a list (many to many too). A joined list gives **one row per item**,
   as in HQL: an author with two books that match comes twice; `select distinct a from TAuthor a
   join a.Books b where …` gives each author once (and `Count` counts them once).
 - `join fetch b.Author` (or `left join fetch`): the linked object is read with the row and put in
-  the property, the same object for the same row.
+  the property, the same object for the same row. It takes no condition: an object that does not
+  satisfy it would look like a link that is not there.
 - `join fetch a.Books` (a list, many to many too): the authors come with their books. The list is
   read right after the rows, in one statement for all the authors found, so no author comes twice
   and a page is a page of authors. Without `left`, only the authors that have books.
@@ -285,7 +299,8 @@ session, like those of `Query`.
   `exists elements(a.Books)` is `a.Books is not empty`.
 - Values instead of objects: `select b.Title, b.Pages * 2 as twice from TBook b`, read with
   `Rows(Into)` or `FirstRow()` as `TOrmRow` (`AsText(0)`, `AsInteger(Row.IndexOf('twice'))`,
-  `AsFloat`, `AsBoolean`, `IsNull`). A name given with `as` can be used in `order by`.
+  `AsFloat`, `AsBoolean`, `IsNull`). A name given with `as`, or without (`b.Pages * 2 twice`), can be
+  used in `order by`.
 - `count(*)`, `count(b)`, `count(distinct …)`, `sum`, `min`, `max`, `avg`; `group by` and `having`:
 
       select a.Name, count(b), max(b.Pages) as longest
@@ -294,13 +309,49 @@ session, like those of `Query`.
 
   As in SQL (and in HQL) whatever is selected without count and the like must be in the `group by`:
   the database says so, not the library. `Count()`, `List` and `First` are for queries that give
-  objects.
-- `order by` with `asc` and `desc`; the key is always added last, so equal rows keep one sequence.
+  objects. A number or a text written in the query is another parameter every time it is written, so
+  PostgreSQL and MySQL refuse `select b.Title || 'x', count(*) … group by b.Title || 'x'`: group by the
+  property, and compute in the `select`.
+- `order by` with `asc` and `desc`; the key is always added last, so equal rows keep one sequence. A
+  whole number is the position, from 1, of what is selected (`order by 2 desc`; on objects, 1 is their
+  key). `nulls first` and `nulls last` say where the rows with no value go; without them it is the
+  database that decides: last on PostgreSQL, first on the others (with `desc`, the opposite). MySQL
+  and MariaDB do not have them: they get `x is null` before the order. SQLite has them from 3.30.
+- `limit 10`, `offset 20` (`offset 20 rows`), after the order, each alone or together: a number or a
+  parameter. `SetMax` and `SetFirst` win over them, each over its own: `SetMax(5)` on a query that says
+  `limit 10 offset 20` takes 5 rows from the 21st. `Count` ignores all four, `First` and `FirstRow` read
+  one row (none with a limit of 0). Not in a subquery.
 - A path with dots goes through linked objects, any number of them (`b.Author.Country.Name`).
   `id` is the key whatever its name, and `b.Author.id` needs no join.
 - Parameters by name (`:name`), set with `SetText`, `SetInteger`, `SetFloat`, `SetBoolean`,
   `SetDate`, `SetTime`, `SetDateTime`, `SetInstant`. A value for a name the query does not have, a
   parameter left without a value, a value of the wrong type are errors before the database is touched.
+- A list as a parameter (Hibernate's `setParameterList`), only after `in`: `b.id in :ids`, `b.id in
+  (:ids)`, also among other values:
+
+      Books.CreateQuery('from TBook b where b.id in :ids').SetIntegers('ids', Numbers).List(Found);
+      Books.CreateQuery('from TBook b where b.Title not in :titles').SetTexts('titles', Titles).List(Found);
+
+  `SetIntegers` takes a `TList<Int>`, `SetTexts` a `TList<String>`; the values are copied. With an
+  empty list `in` finds nothing and `not in` finds every row, those with no value included.
+  Each value is a parameter of the statement, so every length is another SQL text: queries with
+  lists of many lengths fill the statements a connection keeps prepared (`StatementCache` of `basedb`),
+  and push out the others. There is also a limit to the parameters of a statement: 65 535 on
+  PostgreSQL, MySQL and MariaDB, 32 766 on SQLite unless it was built with another number; beyond it the
+  database refuses (`EOrmData`). And the time to bind grows faster than the list, because `basedb` finds
+  each parameter by its name, one after the other (measured on 2027-01-01, one machine):
+
+  | values in the list | SQLite | PostgreSQL | MariaDB | MySQL |
+  |---|---|---|---|---|
+  | 100 | 1 ms | 1 ms | under 1 ms | 1 ms |
+  | 500 | 48 ms | 8 ms | 8 ms | 12 ms |
+  | 1 000 | 0.3 s | 29 ms | 30 ms | 30 ms |
+  | 5 000 | 30 s | 0.7 s | 0.7 s | 1.7 s |
+
+  A page of a list is fine; for hundreds of values use a subquery, or cut the list into pieces.
+- `SetNull('name')`: no value, whatever the type. No comparison with it holds, not even under a
+  `not`; `:name is null` does, which gives the optional condition `(:name is null or b.Title =
+  :name)`. `null` written in the text is still only for `is null`.
 - Numbers, `true`, `false` and texts between quotes can be written in the query, as in HQL. They
   never reach the SQL: like the parameters, they are bound.
 - What does not hold is an `EOrmMapping` raised by `CreateQuery`, with the column:
@@ -311,16 +362,25 @@ Where it differs from HQL, on purpose:
 | HQL | Here |
 |---|---|
 | class and property names are case-sensitive | they are not: Pascal names are not |
-| `b.author.name` is an inner join: a book with no author is dropped | a left join: the book stays (in a condition the result is the same, in an `order by` no row is lost) |
+| `b.author.name` is an inner join: a book with no author is dropped, wherever the path is written | a left join: the book stays. In an `order by` or a `select` no row is lost. In a condition the result is the same only when a missing author makes it fail: `b.Author.Name is null` finds the books with no author, and `b.Author.Name = 'X' or b.Pages < 10` the short ones, while in HQL both drop them. To have what HQL does, write `join b.Author a` and use `a` |
 | `true` and `false` need a substitution in the configuration | they are there, also for a Boolean stored as two texts |
 | positional parameters `?` | named only |
 | `right join`, `full join` | not there |
-| `join fetch` of a collection: one statement, the owner once per item unless `distinct`, pages cut in memory | `join fetch a.Books` reads the list right after the rows, once for all the objects found: two statements, each owner once, pages whole. Only from the class of the query, without `with`; the alias of a fetched list cannot be used |
-| `elements()`, `indices()`, `member of` | not there: `is empty`, `size()`, or a join |
+| `join fetch` of a collection: one statement; since version 6 each owner once, and since 7.4 pages are whole | `join fetch a.Books` reads the list right after the rows, once for all the objects found: two statements, each owner once, pages whole. Only from the class of the query, without `with`; the alias of a fetched list cannot be used |
+| `elements()`, `indices()` anywhere | `elements()` only after `in` and `exists`; no `indices()`: a list has no column for the position |
+| `limit` and `offset` in a subquery; `fetch first 10 rows only` | not there |
+| a list of any type as a parameter | whole numbers and texts |
+| `%` between any numbers, a predicate under `is true` | whole numbers only; a Boolean value only |
+| `group by 1`, the position | only in `order by` |
 | `select new …`, a result of `Object[]` with entities inside | values only, as `TOrmRow`; or the objects of the class of the query |
-| subqueries | in conditions (`in`, `exists`, one value, `all`, `any`, `some`, `every`) and among the values of `select`; not in `from` (derived tables, `lateral`) nor in `order by`; no `order by` or `limit` inside; `elements()` only after `in` and `exists` (not `max(elements(…))`, `indices()`); an object is not a value of `select` (`select b.Author`) |
+| subqueries | in conditions (`in`, `exists`, one value, `all`, `any`, `some`, `every`) and among the values of `select`; not in `from` (derived tables, `lateral`) nor in `order by`; no `order by` or `limit` inside; an object is not a value of `select` (`select b.Author`) |
 | `update`, `delete`, several classes after `from`, polymorphic queries | not there |
-| `like` and the case of letters | as the database does (MySQL ignores case) |
+| `like` and the case of letters | as the database does, like HQL: SQLite (for the letters from a to z), MySQL and MariaDB ignore it, PostgreSQL does not. `ilike` ignores it everywhere |
+
+The words `on`, `limit`, `offset`, `nulls`, `escape` and `ilike` are not reserved: a class can have a
+property called `Limit`, and an alias can still be called like one of them. `limit` and `offset` are
+the clause when a number or a parameter follows; `on` after the path of a join is the condition when
+what follows can start one. No query that was accepted before changes its meaning.
 
 **Queries with a name.** A class can declare its queries with the mapping, as Hibernate's named
 queries:
@@ -334,8 +394,9 @@ The text is read once, with the mapping, and its names and types are checked whe
 says its name, instead of failing the day someone uses it.
 
 `HqlParse` (unit `pasbernate.hql`) reads a text into a tree once; `Dao.CreateQueryFor(tree)` makes
-a query from it any number of times: the tree is never written. A query written in the code
-(`CreateQuery`) is read every time: for one that runs often, give it a name.
+a query from it any number of times: the tree is never written. The texts given to `CreateQuery` are
+read once too, and kept (the first 512 different ones of the program, for every thread): a program that
+writes values into its texts, where a parameter belongs, fills that space and is read every time.
 
 ### The schema from the classes
 
@@ -552,6 +613,7 @@ It is written in the query language, on the properties of the class alone (formu
 links), and it is read and checked with the mapping: a name that does not exist stops there, with
 the text and the column. A value in it is a whole number, `true` or `false`; anything else is a
 parameter, given once for the unit of work like those of the formulas (`FormulaDate('today', …)`).
+It is translated once for every database: `||`, `limit`, `offset` and `select` have no place in it.
 
 ## What a subquery costs
 
@@ -693,7 +755,7 @@ A program that has its own database session can skip `pasbernate.basedb` and imp
 The project is built with [PasBuild](https://github.com/graemeg/PasBuild); basedb must be in the local
 PasBuild repository (`pasbuild install` in its folder).
 
-    ./build.sh            # compiles and runs the tests: OK (39 tests)
+    ./build.sh            # compiles and runs the tests: OK (42 tests)
     ./build.sh install    # puts the library in the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are. The tests use a SQLite file in a temporary
